@@ -1,0 +1,17 @@
+cargo-features = ["codegen-backend", "profile-rustflags"]
+
+[workspace]
+resolver = "3"
+
+[package]
+name = "freehand"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[profile.dev]
+codegen-backend = "cranelift"
+debug = "line-tables-only"
+# Let rustc parallelize each crate across the available CPUs.
+rustflags = ["-Zunstable-options", "--jobs-frontend=0"]
