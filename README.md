@@ -1,9 +1,13 @@
 # Freehand for Linux
 
-A Linux terminal coding agent for ChatGPT subscriptions, written in Rust. This is an independent CLI rewrite of
-[Microsoft FreeHand](https://github.com/microsoft/FreeHand/tree/f0e2395f46d07c3b55b51c285fd200db9df9979c).
-It runs the same agent loop in a Ratatui terminal and in scripts. The model has one tool,
-`bash`, and can edit the conversation it receives on the next call.
+A Linux terminal coding agent for ChatGPT subscriptions, written in Rust. This independent
+CLI rewrite of [Microsoft FreeHand](https://github.com/microsoft/FreeHand) runs the same
+agent loop in a Ratatui terminal and in scripts. The model has one tool, `bash`, and can
+edit the conversation it receives on the next call.
+
+**Upstream reference** · [`v0.1.5-22-gf0e2395`](https://github.com/microsoft/FreeHand/tree/f0e2395f46d07c3b55b51c285fd200db9df9979c)
+(2026-12-16) · [Compare with Microsoft’s main branch](https://github.com/microsoft/FreeHand/compare/f0e2395f46d07c3b55b51c285fd200db9df9979c...main)
+· [Feature differences](rust/MAP.md#differences-to-account-for)
 
 **Bash runs with your user permissions, without a sandbox or approval prompts.** It inherits
 your environment by default. Use a disposable container or VM for untrusted work. Trusting

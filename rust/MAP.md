@@ -1,8 +1,7 @@
 # Linux CLI migration
 
-The reference is [Microsoft FreeHand 0.1.5 at f0e2395](https://github.com/microsoft/FreeHand/tree/f0e2395f46d07c3b55b51c285fd200db9df9979c).
-The executable and four library crates run independently of that checkout. The workspace
-uses the original prompt and Bash schema. See [decisions](DECISIONS.md), the
+The executable and four library crates run independently of Microsoft FreeHand. The
+workspace uses the original prompt and Bash schema. See [decisions](DECISIONS.md), the
 [glossary](GLOSSARY.md) and the [test commands](../README.md#development-and-compatibility).
 
 | Rust code | Responsibility | Offline checks |
@@ -12,6 +11,27 @@ uses the original prompt and Bash schema. See [decisions](DECISIONS.md), the
 | [openai](openai) | ChatGPT Responses WebSocket | Incremental requests, prefix checks, dropped sockets, evicted response IDs and cancellation |
 | [tui](tui) | Ratatui interface and input handling | Rendering, keyboard controls, bracketed paste and terminal restoration |
 | [executable](../src) | CLI, interactive controller, MCP and session commands | Offline command replay, local tool calls, interruption, locking, resume and fork |
+
+## Upstream reference
+
+The reference for the Rust port is [Microsoft FreeHand commit `f0e2395`](https://github.com/microsoft/FreeHand/tree/f0e2395f46d07c3b55b51c285fd200db9df9979c)
+dated 2026-12-16. The Python package still reported `0.1.5` even though the checkout
+was 22 commits past the `v0.1.5` tag. Comparing from this commit skips changes
+already present in the reference.
+
+To review new features, run these commands in the Microsoft FreeHand checkout.
+Fetching updates `origin/main` without changing the working tree.
+
+```sh
+base=f0e2395f46d07c3b55b51c285fd200db9df9979c
+git fetch origin
+git log --oneline "$base"..origin/main
+git diff --stat "$base" origin/main -- src/freehand tests
+```
+
+The log covers all upstream changes. The diff focuses on the Python package and
+tests. Check [existing differences](#differences-to-account-for) when deciding
+which changes to bring to the Linux CLI.
 
 ## Verification on Linux
 
