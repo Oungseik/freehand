@@ -61,8 +61,8 @@ catalog was unavailable at sign-in, retry with `freehand models` and use `--mode
 Freehand uses only ChatGPT OAuth. It ignores saved API keys and key environment
 variables for model calls. `status` checks local credentials. `check` opens a real
 WebSocket and sends a short request that uses your plan allowance. Use
-[ChatGPT settings](https://chatgpt.com/settings/usage) to check usage. Local cost
-estimates are based on API rates and do not track your subscription balance.
+[ChatGPT settings](https://chatgpt.com/settings/usage) to check plan usage.
+`freehand stats` shows local model calls and token counts.
 
 ## What travels over the socket
 
@@ -188,7 +188,7 @@ freehand gc --dry-run --days 30
 
 Plain `-p` writes activity to stderr and the final answer to stdout. `--json` writes
 newline-delimited events. The first session event gives its ID and directory. The
-final result includes status, summary and usage. Check the status for budget stops.
+final result includes status, summary and usage. Check `status` for `stopped_max_turns`.
 Ctrl-C returns 130. Sessions resume in their original working directory with a new
 WebSocket connection. A unique session ID prefix works wherever an ID is accepted.
 
@@ -217,9 +217,8 @@ reduce the environment inherited by Bash.
 }
 ```
 
-Other settings include `model`, `service_tier`, `max_turns`, `max_cost_usd`,
-`pricing_per_token`, `context_window`, `request_max_retries`, `stream_max_retries`
-and `stream_idle_timeout_ms`. Dollar limits use the estimated API cost.
+Other settings include `model`, `service_tier`, `max_turns`, `context_window`,
+`request_max_retries`, `stream_max_retries` and `stream_idle_timeout_ms`.
 
 Interrupted replies get up to five retries (`stream_max_retries`); the default idle
 timeout is 300000 ms (`stream_idle_timeout_ms`). Connection attempts and temporary
@@ -277,6 +276,6 @@ cargo build --locked
 PYTHON=/path/to/venv/bin/python rust/compare.sh /path/to/FreeHand target/debug/freehand
 ```
 
-The original FreeHand prompt, tool schema, command templates, context and pricing
+The original FreeHand prompt, tool schema, command templates, context
 tables and branding come from Microsoft FreeHand under the [MIT license](LICENSE).
 Compaction includes adaptations credited in the [Earendil notice](rust/core/data/compaction-LICENSE).

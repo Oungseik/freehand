@@ -307,7 +307,7 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
         }
         Command::Stats { days, by_model } => {
             ensure!(days.is_finite() && days >= 0., "--days must be nonnegative");
-            let mut stats = BTreeMap::<String, (u64, u64, u64, u64, f64)>::new();
+            let mut stats = BTreeMap::<String, (u64, u64, u64, u64)>::new();
             for r in home
                 .list(None)?
                 .into_iter()
@@ -326,15 +326,12 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
                 v.1 += r.meter.input_tokens;
                 v.2 += r.meter.cached_tokens;
                 v.3 += r.meter.output_tokens;
-                v.4 += r.meter.cost_usd;
             }
             println!(
                 "Freehand · sessions active in the last {days} days · lifetime totals per session"
             );
-            for (model, (calls, input, cached, out, cost)) in stats {
-                println!(
-                    "{model}  {calls} calls  {input} in  {cached} cached  {out} out  ${cost:.4} estimated API cost"
-                );
+            for (model, (calls, input, cached, out)) in stats {
+                println!("{model}  {calls} calls  {input} in  {cached} cached  {out} out");
             }
         }
         Command::Gc { days, dry_run } => gc(home, days, dry_run)?,

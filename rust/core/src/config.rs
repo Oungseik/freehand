@@ -53,8 +53,6 @@ pub struct Config {
     #[serde(default)]
     pub max_turns: Option<u64>,
     #[serde(default)]
-    pub max_cost_usd: Option<f64>,
-    #[serde(default)]
     pub progress_updates: bool,
     #[serde(flatten)]
     pub api: Api,
@@ -75,7 +73,6 @@ impl Config {
             "retry_budget_s",
             "unbounded_connection_retries",
             "shell_environment_policy",
-            "max_cost_usd",
             "max_turns",
             "tool_output_max_chars",
             "status_line",
@@ -97,7 +94,6 @@ impl Config {
         for key in [
             "context_window",
             "service_tier",
-            "pricing_per_token",
             "reasoning_effort",
             "image_max_bytes",
         ] {

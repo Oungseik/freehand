@@ -285,8 +285,16 @@ fn shell_edits_context_and_resume_keeps_the_unedited_history() {
     );
     let done = events.last().unwrap();
     assert_eq!(done["summary"], "first answer");
-    assert_eq!(done["usage"]["model_calls"], 2);
-    assert_eq!(done["usage"]["cached_tokens"], 33);
+    assert_eq!(
+        done["usage"],
+        json!({
+            "model_calls": 2,
+            "tool_calls": 1,
+            "input_tokens": 123,
+            "output_tokens": 11,
+            "cached_tokens": 33
+        })
+    );
     assert_eq!(
         fs::read_to_string(sandbox.project.join("task.txt")).unwrap(),
         "alpha\n"

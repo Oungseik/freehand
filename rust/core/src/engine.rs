@@ -80,7 +80,6 @@ pub enum Status {
     Replied,
     Interrupted,
     StoppedMaxTurns,
-    StoppedMaxCost,
     ContextFull,
     Error,
 }
@@ -92,14 +91,13 @@ impl Status {
             Self::Replied => "replied",
             Self::Interrupted => "interrupted",
             Self::StoppedMaxTurns => "stopped_max_turns",
-            Self::StoppedMaxCost => "stopped_max_cost",
             Self::ContextFull => "context_full",
             Self::Error => "error",
         }
     }
     pub fn exit_code(self) -> u8 {
         match self {
-            Self::Done | Self::Replied | Self::StoppedMaxCost | Self::StoppedMaxTurns => 0,
+            Self::Done | Self::Replied | Self::StoppedMaxTurns => 0,
             Self::Interrupted => 130,
             _ => 1,
         }
@@ -319,16 +317,6 @@ impl Session {
             {
                 return Ok((Status::StoppedMaxTurns, format!("max_turns={max} reached")));
             }
-            if let Some(max) = self
-                .config
-                .max_cost_usd
-                .filter(|cap| *cap > 0. && self.meter.cost_usd >= *cap)
-            {
-                return Ok((
-                    Status::StoppedMaxCost,
-                    format!("max_cost_usd={max} reached"),
-                ));
-            }
             self.merge_edit(vec![], run, trace)?;
             if let Some(incoming) = &mut run.incoming {
                 while let Ok(prompt) = incoming.try_recv() {
@@ -364,16 +352,6 @@ impl Session {
             }
             if run.cancel.is_cancelled() {
                 return Ok(stopped());
-            }
-            if let Some(max) = self
-                .config
-                .max_cost_usd
-                .filter(|c| *c > 0. && self.meter.cost_usd >= *c)
-            {
-                return Ok((
-                    Status::StoppedMaxCost,
-                    format!("max_cost_usd={max} reached"),
-                ));
             }
             let prompt = self.prompt()?;
             let mut outgoing = self.items.clone();
@@ -439,7 +417,7 @@ impl Session {
             refresh = false;
             compacted = false;
             self.meter.transcript_edit_pending = false;
-            self.meter.account(&self.config, reply.usage);
+            self.meter.account(reply.usage);
             compaction::checkpoint(self, &prompt);
             (run.emit)(Event::Meter {
                 display: self.meter.display(&self.config),
@@ -579,7 +557,7 @@ impl Session {
                 }
             };
             let context = self.meter.last_context_tokens;
-            self.meter.account(&self.config, reply.usage);
+            self.meter.account(reply.usage);
             self.meter.last_context_tokens = context;
             self.save_meta()?;
             if reply.incomplete || !reply.calls.is_empty() || reply.text.trim().is_empty() {

@@ -2,7 +2,6 @@ use crate::{Config, now};
 use freehand_openai::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::LazyLock;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,8 +14,6 @@ pub struct Meter {
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub last_context_tokens: u64,
-    pub cost_usd: f64,
-    pub cost_known: bool,
     pub t0: f64,
     pub status: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -42,8 +39,6 @@ impl Default for Meter {
             cached_tokens: 0,
             output_tokens: 0,
             last_context_tokens: 0,
-            cost_usd: 0.,
-            cost_known: true,
             t0: now(),
             status: "idle".into(),
             rewind: Vec::new(),
@@ -56,10 +51,6 @@ impl Default for Meter {
     }
 }
 
-static PRICES: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../data/prices.json")).expect("embedded prices")
-});
-
 pub(crate) fn grouped(n: u64) -> String {
     let mut s = n.to_string();
     for i in (1..s.len()).rev().skip(2).step_by(3) {
@@ -69,38 +60,25 @@ pub(crate) fn grouped(n: u64) -> String {
 }
 
 impl Meter {
-    pub fn account(&mut self, cfg: &Config, usage: Usage) {
-        let Usage {
-            input_tokens: i,
-            cached_tokens: c,
-            output_tokens: o,
-        } = usage;
-        self.input_tokens += i;
-        self.cached_tokens += c;
-        self.output_tokens += o;
+    pub fn account(&mut self, usage: Usage) {
+        self.input_tokens += usage.input_tokens;
+        self.cached_tokens += usage.cached_tokens;
+        self.output_tokens += usage.output_tokens;
         self.model_calls += 1;
-        self.last_context_tokens = i;
-        let mut rates = cfg.option("pricing_per_token");
-        if !rates.is_object() {
-            rates = &PRICES[cfg.api.model.rsplit('/').next().unwrap_or("")];
-        }
-        if rates["long"].is_object() && i > rates["long_above"].as_u64().unwrap_or(272000) {
-            rates = &rates["long"];
-        }
-        if let Some(plain) = rates["input"].as_f64() {
-            let cost = i.saturating_sub(c) as f64 * plain
-                + c as f64 * rates["cached_input"].as_f64().unwrap_or(0.)
-                + o as f64 * rates["output"].as_f64().unwrap_or(0.);
-            self.cost_usd = ((self.cost_usd + cost) * 1e6).round_ties_even() / 1e6;
-        } else {
-            self.cost_known = false;
-        }
+        self.last_context_tokens = usage.input_tokens;
     }
+
     pub fn usage(&self) -> Value {
-        json!({"model_calls":self.model_calls,"tool_calls":self.tool_calls,"input_tokens":self.input_tokens,"output_tokens":self.output_tokens,"cached_tokens":self.cached_tokens,"cost_usd":self.cost_usd})
+        json!({
+            "model_calls": self.model_calls,
+            "tool_calls": self.tool_calls,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cached_tokens": self.cached_tokens
+        })
     }
+
     pub fn display(&self, cfg: &Config) -> String {
-        let cost = "  ·  ChatGPT plan";
         let context = match cfg.context_window.filter(|n| *n > 0) {
             Some(n) => format!(
                 "{:.0}% context",
@@ -109,19 +87,18 @@ impl Meter {
             None => format!("{} context", grouped(self.last_context_tokens)),
         };
         format!(
-            "{context}  ·  {} in  {} out{cost}",
+            "{context}  ·  {} in  {} out  ·  ChatGPT plan",
             grouped(self.input_tokens),
             grouped(self.output_tokens)
         )
     }
     pub fn line(&self, cfg: &Config) -> String {
-        let cost = " | ChatGPT plan";
         let window = cfg
             .context_window
             .map(|n| format!(" / {}", grouped(n)))
             .unwrap_or_default();
         format!(
-            "[harness] turn {} | context {}{window} tokens | total in {} (cached {}) out {}{cost} | {:.1} min elapsed",
+            "[harness] turn {} | context {}{window} tokens | total in {} (cached {}) out {} | ChatGPT plan | {:.1} min elapsed",
             self.turn,
             grouped(self.last_context_tokens),
             grouped(self.input_tokens),
