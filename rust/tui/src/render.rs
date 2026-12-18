@@ -444,12 +444,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
     pair(frame, row(area, 0), heading, Line::from(hint).fg(p.dim));
     if options.is_empty() {
-        let label = if matches!(&m.kind,Kind::Pick(cmd) if cmd=="model") && !m.query.is_empty() {
-            "Enter to use this model"
-        } else {
-            "No matches"
-        };
-        frame.render_widget(Line::from(label).fg(p.dim), row(area, 1));
+        frame.render_widget(Line::from("No matches").fg(p.dim), row(area, 1));
         return;
     }
     let label_width = options

@@ -34,7 +34,6 @@ impl Sandbox {
                 "expires_at":4102444800u64,"plan_usage":true,"scopes":["chatgpt.tokens.use.direct"]
             }}
         }).to_string()).unwrap();
-        options["model"] = json!("test-model");
         options["request_max_retries"] = json!(0);
         if options["stream_max_retries"].is_null() {
             options["stream_max_retries"] = json!(0);
@@ -405,6 +404,31 @@ fn max_turns_stops_before_the_next_call() {
     let events = json_lines(&sandbox.run(&["-p", "hello", "--json"]));
     assert_eq!(events.last().unwrap()["status"], "stopped_max_turns");
     worker.join().unwrap();
+}
+
+#[test]
+fn old_model_settings_and_sessions_use_astra_but_explicit_unknown_ids_fail() {
+    let sandbox = Sandbox::new();
+    let (url, worker) = server(vec![reply("first"), reply("next")]);
+    sandbox.configure(&url, json!({"model":"old-model"}));
+    let first = sandbox.run(&["-p", "hello", "--json"]);
+    let events = json_lines(&first);
+    let path =
+        PathBuf::from(events.last().unwrap()["session"].as_str().unwrap()).join("config.json");
+    let mut saved = freehand_core::read_json(&path).unwrap();
+    saved["model"] = json!("old-model");
+    fs::write(path, saved.to_string()).unwrap();
+    sandbox.run(&["-c", "-p", "continue"]);
+    for request in worker.join().unwrap() {
+        assert_eq!(request["model"], "gpt-6.3-astra");
+    }
+    let out = sandbox
+        .cmd()
+        .args(["--model", "other-model", "-p", "hello"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Unsupported model"));
 }
 
 #[test]

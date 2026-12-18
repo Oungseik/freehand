@@ -31,7 +31,7 @@ impl Responses {
         for key in ["max_output_tokens", "stream", "stream_id"] {
             assert!(body.get(key).is_none(), "unexpected request field: {key}");
         }
-        assert_eq!(body["model"], "plan-model");
+        assert_eq!(body["model"], "gpt-6.3-astra");
         assert_eq!(body.get("previous_response_id"), previous.as_ref());
         Ok(body)
     }

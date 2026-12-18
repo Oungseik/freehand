@@ -54,9 +54,9 @@ the local callback port. The CLI prints forwarding instructions over SSH.
 
 The [ChatGPT plan integration](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 requires an eligible account and workspace. Login verifies the ID token against OpenAI's
-signing keys and loads your account's visible models. It keeps an available configured
-model or picks the first listed one. Use `/model` to fetch the current choices. If the
-catalog was unavailable at sign-in, retry with `freehand models` and use `--model ID`.
+signing keys and checks the account catalog. **Astra 6.3 (`gpt-6.3-astra`) is the only
+supported model.** `freehand models` and `/model` list it only if your account has
+access. If the catalog is unavailable at sign-in, retry with `freehand models`.
 
 Freehand uses only ChatGPT OAuth. It ignores saved API keys and key environment
 variables for model calls. `status` checks local credentials. `check` opens a real
@@ -93,10 +93,10 @@ includes `attempt`, `wait_ms` and `reason`; discard provisional text for that re
 
 ### Moving from the multi-provider build
 
-Run `freehand login` to authorize the account and select an available model. The
-previous `login --default` command is accepted for compatibility. `freehand models`
-lists choices in account order. Add `--sync` to replace an unavailable default with
-the first listed model. Use a model ID from the list with `--model`.
+Run `freehand login` to authorize the account. The previous `login --default` command
+is accepted for compatibility. Older defaults and resumed ChatGPT sessions use Astra
+6.3. Run `freehand models --sync` to update the saved default. Explicit `--model`
+and `/model` choices must be supported IDs.
 
 Sessions saved with ChatGPT OAuth can resume. Sessions explicitly configured for
 a different endpoint, API key or protocol cannot send their history. They remain
@@ -217,8 +217,8 @@ reduce the environment inherited by Bash.
 }
 ```
 
-Other settings include `model`, `service_tier`, `max_turns`, `context_window`,
-`request_max_retries`, `stream_max_retries` and `stream_idle_timeout_ms`.
+Other settings include `model`, `service_tier` and `max_turns`. Astra 6.3 has no bundled
+context limit. Set `context_window` to show context usage as a percentage.
 
 Interrupted replies get up to five retries (`stream_max_retries`); the default idle
 timeout is 300000 ms (`stream_idle_timeout_ms`). Connection attempts and temporary
@@ -276,6 +276,5 @@ cargo build --locked
 PYTHON=/path/to/venv/bin/python rust/compare.sh /path/to/FreeHand target/debug/freehand
 ```
 
-The original FreeHand prompt, tool schema, command templates, context
-tables and branding come from Microsoft FreeHand under the [MIT license](LICENSE).
+The original FreeHand prompt, tool schema, command templates and branding come from Microsoft FreeHand under the [MIT license](LICENSE).
 Compaction includes adaptations credited in the [Earendil notice](rust/core/data/compaction-LICENSE).

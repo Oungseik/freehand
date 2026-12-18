@@ -13,7 +13,7 @@ fn demo() -> State {
     State::new(View {
         id: "33dee27cabcdef".into(),
         cwd: "/home/dev/freehand".into(),
-        model: "gpt-6.1-sol".into(),
+        model: "gpt-6.3-astra".into(),
         effort: "high".into(),
         meter: "2k / 128k   $0.005".into(),
         commands: [
@@ -252,10 +252,9 @@ fn completion_keeps_typed_names_and_distinguishes_choose_from_insert() {
         options: vec![("example".into(), "".into())],
     });
     app.paste("local-model");
-    assert_eq!(
-        press(&mut app, Enter),
-        Effect::Send(Action::Submit("/model local-model".into()))
-    );
+    assert_eq!(press(&mut app, Enter), Effect::None);
+    assert!(screen(&mut app, 65, 15).contains("No matches"));
+    press(&mut app, Esc);
     let tmp = tempfile::tempdir().unwrap();
     File::create(tmp.path().join("rust.md")).unwrap();
     app.view.cwd = tmp.path().display().to_string();

@@ -504,11 +504,6 @@ impl State {
             (Kind::Pick(command), Some(name)) => {
                 return Effect::Send(Action::Submit(format!("/{command} {name}").into()));
             }
-            (Kind::Pick(command), None) if command == "model" && !menu.query.trim().is_empty() => {
-                return Effect::Send(Action::Submit(
-                    format!("/model {}", menu.query.trim()).into(),
-                ));
-            }
             _ => self.menu = Some(menu),
         }
         Effect::None

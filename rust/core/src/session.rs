@@ -267,7 +267,8 @@ impl Session {
 
     pub fn open(home: &Home, id: &str) -> Result<Self> {
         let path = home.session_path(id)?;
-        let config: Config = serde_json::from_value(read_json(&path.join("config.json"))?)?;
+        let mut config: Config = serde_json::from_value(read_json(&path.join("config.json"))?)?;
+        config.reload_model(&home.settings()?, None)?;
         let interactive = read_json(&path.join("session.json"))?["interactive"]
             .as_bool()
             .unwrap_or(false);
@@ -323,9 +324,8 @@ impl Session {
     }
 
     pub fn change_model(&mut self, model: &str) -> Result<()> {
-        ensure!(!model.trim().is_empty(), "Missing model ID");
-        self.config.api.model = model.into();
-        self.config.context_window = crate::config::WINDOWS[model].as_u64();
+        self.config
+            .reload_model(&self.home.settings()?, Some(model))?;
         self.config.validate()
     }
 

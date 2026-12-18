@@ -407,7 +407,7 @@ mod tests {
         std::fs::create_dir(home.0.join("sessions")).unwrap();
         let cfg = Config::new(
             dir.path(),
-            &json!({"model":"local","compaction":opts}),
+            &json!({"compaction":opts}),
             &Overrides::default(),
             false,
         )
@@ -421,6 +421,7 @@ mod tests {
         assert_eq!(budgets(&s.config), (None, 20000));
         s.config.context_window = Some(200000);
         assert_eq!(budgets(&s.config), (Some(183616), 20000));
+        let model = format!("openai-responses/{}", s.config.api.model);
         let mut set = |v: Value| {
             s.config.api.extra.insert("compaction".into(), v);
             validate(&s.config).map(|_| budgets(&s.config))
@@ -429,7 +430,7 @@ mod tests {
             set(json!({"threshold_tokens": 1})).unwrap(),
             (Some(183616), 20000)
         );
-        assert_eq!(set(json!({"enabled":true, "threshold_tokens": 1000,"model_overrides":{"openai-responses/local":{"threshold_tokens":600,"keep_recent_tokens":0}}})).unwrap(), (Some(600), 0));
+        assert_eq!(set(json!({"enabled":true, "threshold_tokens": 1000,"model_overrides":{(model):{"threshold_tokens":600,"keep_recent_tokens":0}}})).unwrap(), (Some(600), 0));
         for invalid in [
             json!(true),
             json!([]),
@@ -465,9 +466,9 @@ mod tests {
         assert!(plan(&s, false).is_some());
         s.items.pop();
         assert_ne!(context_tokens(&s, "changed"), 50);
-        s.config.api.model = "different".into();
+        let model = std::mem::replace(&mut s.config.api.model, "different".into());
         assert_ne!(context_tokens(&s, &system), 50);
-        s.config.api.model = "local".into();
+        s.config.api.model = model;
         s.items[0] = user("edited");
         assert_ne!(context_tokens(&s, &system), 50);
     }

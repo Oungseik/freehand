@@ -141,8 +141,8 @@ impl Issuer {
         self.get(
             "/v1/models",
             json!({"models":[
-                {"slug":"hidden-model","visibility":"hide"},
-                {"slug":"plan-model","visibility":"list","display_name":"ChatGPT fixture"}
+                {"slug":"other-model","visibility":"list"},
+                {"slug":"gpt-6.3-astra","visibility":"list","display_name":"ChatGPT fixture"}
             ]}),
         )
         .await

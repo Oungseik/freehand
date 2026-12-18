@@ -155,12 +155,12 @@ async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
     let mut tty = terminal::Terminal::start(issuer.cli(sandbox), 115, 32)?;
     tty.expect(&["Trust this folder?"])?;
     tty.send("n")?;
-    tty.expect(&["plan-model", "ChatGPT plan"])?;
+    tty.expect(&["gpt-6.3-astra", "ChatGPT plan"])?;
     tty.send("/model\r")?;
     issuer.catalog().await?;
     tty.expect(&["ChatGPT fixture"])?;
     tty.send("\r")?;
-    tty.expect(&["plan-model"])?;
+    tty.expect(&["gpt-6.3-astra"])?;
     tty.send("First user turn\r")?;
     let mut socket = Responses::connect(issuer).await?;
     let first = socket.request().await?;
@@ -452,13 +452,13 @@ async fn chatgpt_plan_login_websocket_and_logout() -> Result<()> {
     assert_eq!(store["accounts"]["tester"]["plan_usage"], true);
     let config = read_json(&sandbox.home.join("config.json"))?;
     assert_eq!(config["auth"], "chatgpt");
-    assert_eq!(config["model"], "plan-model");
+    assert_eq!(config["model"], "gpt-6.3-astra");
 
     let status = issuer.cli(&sandbox).arg("status").spawn()?;
     assert!(finish(status, true).await?.0.contains("Using ChatGPT plan"));
     let models = issuer.cli(&sandbox).arg("models").spawn()?;
     issuer.catalog().await?;
-    assert_eq!(finish(models, true).await?.0.trim(), "plan-model");
+    assert_eq!(finish(models, true).await?.0.trim(), "gpt-6.3-astra");
     let check = issuer.cli(&sandbox).arg("check").spawn()?;
     Responses::connect(&issuer).await?.check().await?;
     assert!(finish(check, true).await?.0.trim().ends_with("OK"));

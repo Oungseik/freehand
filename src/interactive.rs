@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("help", "Commands and shortcuts"),
-    ("model", "Choose a model or enter its ID"),
+    ("model", "Choose a supported model"),
     ("effort", "Set reasoning effort"),
     ("theme", "Choose light, dark or auto"),
     ("status", "Model, context and credentials"),

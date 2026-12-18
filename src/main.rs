@@ -64,7 +64,7 @@ enum Effort {
 
 #[derive(Args)]
 struct Endpoint {
-    /// ChatGPT model ID
+    /// Supported ChatGPT model ID (see `freehand models`)
     #[arg(long, global = true)]
     model: Option<String>,
     /// Override reasoning effort
@@ -91,7 +91,7 @@ enum Command {
     Logout,
     /// Show ChatGPT sign-in status
     Status,
-    /// List models available to your ChatGPT account
+    /// List supported models available to your ChatGPT account
     Models {
         #[arg(long)]
         sync: bool,

@@ -1,6 +1,6 @@
 //! Account-specific model discovery. A display name is never sent as a model ID.
 use anyhow::{Context, Result, ensure};
-use freehand_core::{Home, auth};
+use freehand_core::{Home, auth, config::SUPPORTED_MODELS};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -18,10 +18,10 @@ fn parse(data: &Value) -> Result<Vec<Model>> {
         if row["visibility"] != "list" {
             continue;
         }
-        let id = row["slug"].as_str();
-        if let Some(id) = id.filter(|s| {
-            !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains(char::is_control)
-        }) {
+        if let Some(id) = row["slug"]
+            .as_str()
+            .filter(|id| SUPPORTED_MODELS.contains(id))
+        {
             choices.push(Model {
                 id: id.into(),
                 label: row["display_name"]
@@ -35,7 +35,8 @@ fn parse(data: &Value) -> Result<Vec<Model>> {
     }
     ensure!(
         !choices.is_empty(),
-        "No models are available for this ChatGPT account. Check plan access and workspace permissions."
+        "No supported model is available for this ChatGPT account. Check access to {}.",
+        SUPPORTED_MODELS.join(", ")
     );
     Ok(choices)
 }
@@ -71,19 +72,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn plan_uses_listed_slugs_in_account_order() {
-        let catalog = json!({"data":[{"id":"api-only"}],"models":[
-            {"visibility":"hide","slug":"hidden"},
-            {"slug":"no-visibility"},
-            {"visibility":"list","id":"wrong","slug":"z","display_name":"First"},
-            {"visibility":"list","slug":"a"},
+    fn unlisted_astra_does_not_fall_back_to_another_model() {
+        let catalog = json!({"models":[
+            {"visibility":"hide","slug":"gpt-6.3-astra"},
+            {"visibility":"list","slug":"other-model"},
         ]});
-        let models = parse(&catalog).unwrap();
-        assert_eq!(
-            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["z", "a"]
-        );
-        assert_eq!(models[0].label, "First");
+        assert!(parse(&catalog).is_err());
         assert!(parse(&json!({"models":[]})).is_err());
     }
 }

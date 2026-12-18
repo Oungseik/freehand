@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use std::{
     env,
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 
 #[derive(Clone, Debug)]
@@ -58,9 +57,31 @@ pub struct Config {
     pub api: Api,
 }
 
-pub static WINDOWS: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../data/windows.json")).expect("embedded context windows")
-});
+pub const SUPPORTED_MODELS: &[&str] = &["gpt-6.3-astra"];
+
+fn saved_model<'a>(settings: &'a Value, session: Option<&'a str>) -> &'a str {
+    session
+        .into_iter()
+        .chain(settings["model"].as_str())
+        .find(|id| SUPPORTED_MODELS.contains(id))
+        .unwrap_or(SUPPORTED_MODELS[0])
+}
+
+fn check_model(model: &str) -> Result<()> {
+    ensure!(
+        SUPPORTED_MODELS.contains(&model),
+        "Unsupported model '{model}'. Choose from: {}",
+        SUPPORTED_MODELS.join(", ")
+    );
+    Ok(())
+}
+
+fn model_option<'a>(settings: &'a Value, model: &str, key: &str) -> Option<&'a Value> {
+    settings["model_options"][model]
+        .get(key)
+        .or_else(|| settings.get(key))
+}
+
 impl Config {
     pub fn new(cwd: &Path, settings: &Value, args: &Overrides, interactive: bool) -> Result<Self> {
         let mut data = json!({"workdir":cwd,"max_turns":if interactive{None}else{Some(1000)},"progress_updates":interactive,"reasoning_effort":"high"});
@@ -88,8 +109,7 @@ impl Config {
         let model = args
             .model
             .as_deref()
-            .or_else(|| settings["model"].as_str())
-            .unwrap_or("gpt-6.1-sol");
+            .unwrap_or_else(|| saved_model(settings, None));
         data["model"] = json!(model);
         for key in [
             "context_window",
@@ -97,15 +117,9 @@ impl Config {
             "reasoning_effort",
             "image_max_bytes",
         ] {
-            if let Some(value) = settings["model_options"][model]
-                .get(key)
-                .or_else(|| settings.get(key))
-            {
+            if let Some(value) = model_option(settings, model, key) {
                 data[key] = value.clone();
             }
-        }
-        if data["context_window"].is_null() {
-            data["context_window"] = WINDOWS[&model].clone();
         }
         if let Some(e) = &args.effort {
             data["reasoning_effort"] = json!(e);
@@ -115,12 +129,29 @@ impl Config {
         Ok(cfg)
     }
 
+    pub(crate) fn reload_model(&mut self, settings: &Value, requested: Option<&str>) -> Result<()> {
+        let model = requested.unwrap_or_else(|| saved_model(settings, Some(&self.api.model)));
+        check_model(model)?;
+        let mut load = |key: &str| {
+            if let Some(value) = model_option(settings, model, key) {
+                self.api.extra.insert(key.into(), value.clone());
+            } else {
+                self.api.extra.remove(key);
+            }
+        };
+        if self.api.model != model {
+            load("service_tier");
+            load("image_max_bytes");
+            self.context_window =
+                model_option(settings, model, "context_window").and_then(Value::as_u64);
+            self.api.model = model.into();
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         crate::compaction::validate(self)?;
-        ensure!(
-            !self.api.model.trim().is_empty(),
-            "A ChatGPT model ID is required"
-        );
+        check_model(&self.api.model)?;
         ensure!(
             self.option("provider")
                 .as_str()
@@ -154,6 +185,7 @@ mod tests {
         assert!(cfg.option("api_base").is_null() && cfg.option("auth").is_null());
         assert!(cfg.option("api_key_env").is_null() && cfg.option("provider").is_null());
     }
+
     #[test]
     fn incompatible_sessions_cannot_send_their_history() {
         let mut cfg =
