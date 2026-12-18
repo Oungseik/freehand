@@ -38,7 +38,7 @@ pub struct View {
 
 #[derive(Debug)]
 pub enum Entry {
-    User(String),
+    User(String, usize),
     Assistant(String),
     Tool {
         command: String,

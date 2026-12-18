@@ -29,8 +29,22 @@ impl Api {
 }
 
 pub fn user(text: &str) -> Value {
-    json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
+    user_with_images(text, vec![])
 }
+
+pub fn user_with_images(text: &str, images: Vec<String>) -> Value {
+    let mut content = Vec::new();
+    if !text.is_empty() {
+        content.push(json!({"type":"input_text", "text":text}));
+    }
+    content.extend(
+        images
+            .into_iter()
+            .map(|url| json!({"type":"input_image", "image_url":url})),
+    );
+    json!({"type":"message", "role":"user", "content":content})
+}
+
 pub fn note(text: &str) -> Value {
     json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}]})
 }

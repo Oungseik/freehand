@@ -1,4 +1,4 @@
-use crate::{Session, directory, write};
+use crate::{Config, Session, directory, write};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -8,6 +8,37 @@ use std::{
     io::Read,
     path::PathBuf,
 };
+
+/// In-memory image. Never include clipboard contents in debug output.
+#[derive(PartialEq, Eq)]
+pub struct Attachment(Vec<u8>);
+
+impl std::fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Attachment({} bytes)", self.0.len())
+    }
+}
+
+impl Attachment {
+    pub fn new(bytes: Vec<u8>) -> Result<Self> {
+        mime(&bytes)?;
+        Ok(Self(bytes))
+    }
+
+    pub(crate) fn store(&self, session: &Session) -> Result<String> {
+        image_url(session, &self.0, None)
+    }
+}
+
+impl Config {
+    pub fn image_limit(&self) -> u64 {
+        self.option("image_max_bytes")
+            .as_u64()
+            .filter(|n| *n > 0)
+            .unwrap_or(4_000_000)
+            .min(20_000_000)
+    }
+}
 
 fn mime(bytes: &[u8]) -> Result<&'static str> {
     match bytes {
@@ -61,34 +92,33 @@ fn snapshot(s: &Session, url: &str, expand: bool) -> Result<Option<String>> {
         path
     };
     ensure!(path.is_file(), "Image is not a regular file");
-    let limit = s
-        .config
-        .option("image_max_bytes")
-        .as_u64()
-        .filter(|n| *n > 0)
-        .unwrap_or(4_000_000)
-        .min(20_000_000);
+    let limit = s.config.image_limit();
     let mut data = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 <= limit, "Image is too large");
-    let kind = mime(&data)?;
-    let id = format!("{:x}", Sha256::digest(&data));
-    if expand {
-        ensure!(
-            url == format!("freehand-image:{id}"),
-            "Image snapshot changed"
-        );
-        Ok(Some(format!(
-            "data:{kind};base64,{}",
-            STANDARD.encode(data)
-        )))
-    } else {
-        directory(&root)?;
-        if !root.join(&id).exists() {
-            write(&root.join(&id), &data)?;
-        }
-        Ok(Some(format!("freehand-image:{id}")))
+    image_url(s, &data, expand.then_some(url)).map(Some)
+}
+
+// Store new bytes as a private, content-addressed snapshot. Only expand an
+// existing snapshot for the wire after checking it still matches its reference.
+fn image_url(s: &Session, data: &[u8], existing: Option<&str>) -> Result<String> {
+    ensure!(
+        data.len() as u64 <= s.config.image_limit(),
+        "Image is too large"
+    );
+    let kind = mime(data)?;
+    let id = format!("{:x}", Sha256::digest(data));
+    let reference = format!("freehand-image:{id}");
+    if let Some(url) = existing {
+        ensure!(url == reference, "Image snapshot changed");
+        return Ok(format!("data:{kind};base64,{}", STANDARD.encode(data)));
     }
+    let root = s.path.join("image-blobs");
+    directory(&root)?;
+    let path = root.join(id);
+    if !path.exists() {
+        write(&path, data)?;
+    }
+    Ok(reference)
 }
 
 fn parts(s: &Session, blocks: &mut [Value], expand: bool) {

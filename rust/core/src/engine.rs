@@ -1,5 +1,7 @@
 //! A single model-driven loop. A completed reply without tool calls ends a submission.
-use crate::{Record, Session, auth, compaction, context, hooks, images, trace::Trace, write};
+use crate::{
+    Attachment, Record, Session, auth, compaction, context, hooks, images, trace::Trace, write,
+};
 use anyhow::{Result, ensure};
 use freehand_openai::{Attempt, Call, Client, Request};
 use freehand_shell::{BashArgs, Shell};
@@ -59,6 +61,7 @@ pub enum Event {
     },
     Delivered {
         text: String,
+        images: usize,
     },
     Notice {
         text: String,
@@ -98,10 +101,32 @@ impl Status {
     }
 }
 
+/// A user submission, including follow-ups waiting for the next model call.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    pub images: Vec<Attachment>,
+}
+
+impl Prompt {
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.text.trim().is_empty()
+    }
+}
+
+impl<T: Into<String>> From<T> for Prompt {
+    fn from(text: T) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+}
+
 pub struct Run<'a> {
     pub client: &'a mut Client,
     pub cancel: &'a CancellationToken,
-    pub incoming: Option<&'a mut UnboundedReceiver<String>>,
+    pub incoming: Option<&'a mut UnboundedReceiver<Prompt>>,
     pub emit: &'a (dyn Fn(Event) + Send + Sync),
     pub resumed: bool,
 }
@@ -176,7 +201,13 @@ impl Session {
         Ok(prompt)
     }
 
-    fn add_message(&mut self, text: &str, snapshot: Option<String>) -> Result<()> {
+    fn add_message(&mut self, prompt: Prompt, snapshot: Option<String>) -> Result<()> {
+        let text = &prompt.text;
+        let images = prompt
+            .images
+            .iter()
+            .map(|image| image.store(self))
+            .collect::<Result<Vec<_>>>()?;
         let first = self.history.is_empty();
         let project = self.project()?;
         let trusted = self.config.project_instructions;
@@ -185,7 +216,7 @@ impl Session {
             .unwrap_or_else(|| text.to_owned());
         let message = if first {
             let message = project.context(trusted)? + &expanded;
-            self.rename(text)?;
+            self.rename(Self::prompt_title(text))?;
             write(
                 &self.path.join("task.md"),
                 format!("{message}\n").as_bytes(),
@@ -195,17 +226,21 @@ impl Session {
             expanded
         };
         self.mark_prompt(snapshot);
-        self.items.push(freehand_openai::user(&message));
-        self.record(Record::User { text: text.into() })
+        self.items
+            .push(freehand_openai::user_with_images(&message, images));
+        self.record(Record::User {
+            text: prompt.text,
+            images: prompt.images.len(),
+        })
     }
 
-    pub async fn submit(&mut self, text: &str, mut run: Run<'_>) -> Result<(Status, String)> {
+    pub async fn submit(&mut self, prompt: Prompt, mut run: Run<'_>) -> Result<(Status, String)> {
         let _lock = self.lock()?;
         self.config.validate()?;
         if let Some(error) = auth::problem(&self.home)? {
             anyhow::bail!(error);
         }
-        ensure!(!text.trim().is_empty(), "Empty message");
+        ensure!(!prompt.is_empty(), "Empty message");
         self.reload()?;
         let mut trace = Trace::open(&self.home, &self.id)?;
         self.merge_edit(vec![], &mut run, &mut trace)?;
@@ -213,7 +248,7 @@ impl Session {
             .incoming
             .as_ref()
             .map(|_| uuid::Uuid::new_v4().simple().to_string());
-        self.add_message(text, snapshot.clone())?;
+        self.add_message(prompt, snapshot.clone())?;
         self.meter.status = "running".into();
         self.save()?;
         let _ = hooks::invoke(self, "on_session_start", json!({})).await;
@@ -291,9 +326,13 @@ impl Session {
             }
             self.merge_edit(vec![], run, trace)?;
             if let Some(incoming) = &mut run.incoming {
-                while let Ok(text) = incoming.try_recv() {
-                    self.add_message(&text, None)?;
-                    (run.emit)(Event::Delivered { text });
+                while let Ok(prompt) = incoming.try_recv() {
+                    let delivered = Event::Delivered {
+                        text: prompt.text.clone(),
+                        images: prompt.images.len(),
+                    };
+                    self.add_message(prompt, None)?;
+                    (run.emit)(delivered);
                 }
             }
             if self.config.progress_updates
@@ -665,7 +704,7 @@ impl Session {
             self.reload()?;
             self.read_edit()?;
             let text = format!("I ran this command:\n$ {command}\n{result}");
-            self.add_message(&text, None)?;
+            self.add_message(text.into(), None)?;
             self.save()?;
         }
         Ok(result)

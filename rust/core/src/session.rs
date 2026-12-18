@@ -27,11 +27,17 @@ pub struct Summary {
     pub meter: Meter,
 }
 
+fn no_images(count: &usize) -> bool {
+    *count == 0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record {
     User {
         text: String,
+        #[serde(default, skip_serializing_if = "no_images")]
+        images: usize,
     },
     Assistant {
         text: String,
@@ -337,6 +343,15 @@ impl Session {
         Project::load(&self.home, &self.config.workdir)
     }
 
+    // An image-only prompt has no text to use as a session or rewind title.
+    pub(crate) fn prompt_title(text: &str) -> &str {
+        if text.trim().is_empty() {
+            "Image"
+        } else {
+            text
+        }
+    }
+
     fn title(name: &str) -> String {
         name.split_whitespace()
             .collect::<Vec<_>>()
@@ -349,7 +364,7 @@ impl Session {
     fn clear_task(&self, original: &str) -> Result<()> {
         let path = self.path.join("session.json");
         let mut data = read_json(&path)?;
-        if data["title"] == Self::title(original) {
+        if data["title"] == Self::title(Self::prompt_title(original)) {
             data["title"] = Value::Null;
             save(&path, &data)?;
         }
@@ -474,7 +489,13 @@ impl Session {
         let mut md = format!("# Freehand · {}\n\n", self.id);
         for record in &self.history {
             match record {
-                Record::User { text } => md += &format!("## You\n\n{text}\n\n"),
+                Record::User { text, images } => {
+                    md += "## You\n\n";
+                    if *images != 0 {
+                        md += &format!("Images: {images}\n\n");
+                    }
+                    md += &format!("{text}\n\n");
+                }
                 Record::Assistant { text } => md += &format!("## Assistant\n\n{text}\n\n"),
                 Record::Tool {
                     command, result, ..
@@ -507,11 +528,15 @@ fn item_record(item: &Value) -> Option<Record> {
             .join("\n"),
         _ => return None,
     };
-    if text.is_empty() || text.starts_with("[harness]") {
+    let images = content.as_array().map_or(0, |parts| {
+        parts.iter().filter(|p| p["type"] == "input_image").count()
+    });
+    if (text.is_empty() && images == 0) || text.starts_with("[harness]") {
         return None;
     }
     match item["role"].as_str()? {
         "user" => Some(Record::User {
+            images,
             text: text
                 .split_once("</context>\n\n")
                 .map_or(text.as_str(), |(_, s)| s)

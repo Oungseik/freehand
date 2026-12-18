@@ -182,12 +182,9 @@ impl State {
         let previous = view
             .history
             .iter()
-            .filter_map(|item| {
-                if let Entry::User(text) = item {
-                    Some(text.clone())
-                } else {
-                    None
-                }
+            .filter_map(|item| match item {
+                Entry::User(text, _) if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
             })
             .collect();
         let mut editor = TextArea::default();
@@ -616,7 +613,7 @@ impl State {
                     .rev()
                     .map(|(i, entry)| {
                         let text = match entry {
-                            Entry::User(s) | Entry::Assistant(s) | Entry::Notice(s) => s.clone(),
+                            Entry::User(s, _) | Entry::Assistant(s) | Entry::Notice(s) => s.clone(),
                             Entry::Shell {
                                 command, result, ..
                             }

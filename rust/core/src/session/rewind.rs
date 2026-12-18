@@ -99,12 +99,15 @@ impl Session {
     }
 
     pub fn prompts(&self) -> impl DoubleEndedIterator<Item = (usize, &str)> {
-        (1..=self.meter.rewind.len()).filter_map(|n| self.prompt_at(n).map(|(_, text)| (n, text)))
+        (1..=self.meter.rewind.len()).filter_map(|n| {
+            self.prompt_at(n)
+                .map(|(_, text)| (n, Self::prompt_title(text)))
+        })
     }
 
     fn prompt_at(&self, number: usize) -> Option<(&Point, &str)> {
         let point = self.meter.rewind.get(number.checked_sub(1)?)?;
-        let Record::User { text } = self.history.get(point.history)? else {
+        let Record::User { text, .. } = self.history.get(point.history)? else {
             return None;
         };
         Some((point, text))
@@ -116,7 +119,7 @@ impl Session {
             .snapshot
             .as_ref()
             .is_some_and(|id| self.snapshots().has_prompt(id).unwrap_or(false));
-        Ok((text, files))
+        Ok((Self::prompt_title(text), files))
     }
 
     pub fn rewind(

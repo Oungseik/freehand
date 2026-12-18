@@ -331,7 +331,7 @@ async fn headless(session: &mut Session, task: &str, json: bool, resumed: bool) 
     }
     let (status, summary) = session
         .submit(
-            task,
+            task.into(),
             Run {
                 client: &mut client,
                 cancel: &cancel,

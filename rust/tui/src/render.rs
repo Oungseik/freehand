@@ -278,6 +278,16 @@ fn tool<'a>(
     }
 }
 
+fn image_labels(count: usize, width: usize) -> String {
+    if count > (width + 1) / "[Image #1] ".len() {
+        return format!("[{count} images]");
+    }
+    (1..=count)
+        .map(|i| format!("[Image #{i}]"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn message<'a>(
     entry: &'a Entry,
     index: usize,
@@ -286,8 +296,12 @@ fn message<'a>(
     tools: &ToolFolds,
 ) -> Message<'a> {
     let text = match entry {
-        Entry::User(text) => {
+        Entry::User(text, images) => {
             let mut text = Text::raw(text.as_str());
+            if *images > 0 {
+                let labels = image_labels(*images, width.saturating_sub(2).into());
+                text.lines.insert(0, Line::from(labels).fg(p.accent));
+            }
             if let Some(line) = text.lines.first_mut() {
                 line.spans.insert(0, "› ".fg(p.accent));
             }

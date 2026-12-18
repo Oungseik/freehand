@@ -11,7 +11,8 @@ pub mod session;
 pub mod trace;
 
 pub use config::{Config, Home, Overrides};
-pub use engine::{Event, Run, Status};
+pub use engine::{Event, Prompt, Run, Status};
+pub use images::Attachment;
 pub use meter::Meter;
 pub use session::{Record, Session, Summary};
 

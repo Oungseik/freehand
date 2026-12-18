@@ -51,7 +51,7 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         .history
         .iter()
         .map(|entry| match entry {
-            Record::User { text } => Entry::User(text.clone()),
+            Record::User { text, images } => Entry::User(text.clone(), *images),
             Record::Assistant { text } => Entry::Assistant(text.clone()),
             Record::Tool {
                 command,
@@ -168,7 +168,7 @@ fn event(tx: &UnboundedSender<Update>, e: Event) {
         },
         Event::ToolEnd { result, .. } => Update::ToolEnd(result),
         Event::Meter { display } => Update::Meter(display),
-        Event::Delivered { text } => Update::Append(Entry::User(text)),
+        Event::Delivered { text, images } => Update::Append(Entry::User(text, images)),
         Event::Notice { text } => Update::Notice(text),
         Event::Retry { reason } => Update::Notice(format!("Retrying · {reason}")),
         Event::ContextEdit { before, after, .. } => {
@@ -349,11 +349,11 @@ impl Controller {
                 let output = s.local_shell(cmd, share, &cancel).await?;
                 let _ = tx.send(Update::ToolEnd(output));
             } else {
-                let _ = tx.send(Update::Append(Entry::User(text.to_string())));
+                let _ = tx.send(Update::Append(Entry::User(text.to_string(), 0)));
                 let emit = |e| event(tx, e);
                 let (status, summary) = s
                     .submit(
-                        text,
+                        text.into(),
                         Run {
                             client: &mut self.client,
                             cancel: &cancel,
@@ -381,7 +381,7 @@ impl Controller {
                             let _=tx.send(Update::Notice("Wait for the running turn to finish, or press Esc to stop.".into()));
                             let _=tx.send(Update::Prefill(message));
                         }else{
-                            queue.send(message)?;
+                            queue.send(message.into())?;
                             let _=tx.send(Update::Notice("Queued for the next model call".into()));
                         }
                     }

@@ -148,7 +148,7 @@ fn keyboard_paste_history_and_drafts() {
 #[test]
 fn rewind_respects_drafts_and_cancel_and_forgets_discarded_input() {
     let mut app = demo();
-    app.update(Update::Append(Entry::User("previous".into())));
+    app.update(Update::Append(Entry::User("previous".into(), 0)));
     app.paste("unsent");
     assert_eq!(press(&mut app, Esc), Effect::None);
     assert_eq!(app.draft(), "unsent");
@@ -237,7 +237,7 @@ fn completion_keeps_typed_names_and_distinguishes_choose_from_insert() {
 #[test]
 fn tool_state_stream_interrupt_and_finish() {
     let mut app = demo();
-    app.update(Update::Append(Entry::User("Check the build".into())));
+    app.update(Update::Append(Entry::User("Check the build".into(), 0)));
     app.update(Update::Busy(true));
     app.update(Update::Delta("Checking **Rust**".into()));
     assert!(screen(&mut app, 72, 16).contains("Checking Rust"));
