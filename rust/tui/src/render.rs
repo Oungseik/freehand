@@ -74,6 +74,13 @@ fn row(area: Rect, offset: u16) -> Rect {
     Rect::new(area.x, area.y.saturating_add(offset), area.width, 1).intersection(area)
 }
 
+fn input_cursor(frame: &mut Frame, area: Rect, col: usize, row: usize) {
+    // Both inputs have a right margin for the caret after a completely full line.
+    if col <= usize::from(area.width) && row < usize::from(area.height) {
+        frame.set_cursor_position((area.x + col as u16, area.y + row as u16));
+    }
+}
+
 fn pair(frame: &mut Frame, area: Rect, left: Line, right: Line) {
     if left.width() + right.width() + 2 <= usize::from(area.width) {
         frame.render_widget(right.right_aligned(), area);
@@ -358,6 +365,9 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
         title.bold().fg(p.accent),
         format!("  {}", m.query).into(),
     ]);
+    if !m.completing() {
+        input_cursor(frame, area, heading.width(), 0);
+    }
     pair(frame, row(area, 0), heading, Line::from(hint).fg(p.dim));
     if options.is_empty() {
         let label = if matches!(&m.kind,Kind::Pick(cmd) if cmd=="model") && !m.query.is_empty() {
@@ -492,17 +502,22 @@ impl State {
         self.editor.set_placeholder_text(placeholder);
         self.editor.set_placeholder_style(Style::new().fg(p.dim));
         self.editor.set_cursor_line_style(Style::new());
-        self.editor
-            .set_cursor_style(Style::new().bg(accent).fg(Color::Black));
-        frame.render_widget(
-            &self.editor,
-            Rect::new(
-                inside.x + 2,
-                inside.y,
-                inside.width.saturating_sub(2),
-                inside.height,
-            ),
+        self.editor.set_cursor_style(Style::new());
+        let editor_area = Rect::new(
+            inside.x + 2,
+            inside.y,
+            inside.width.saturating_sub(2),
+            inside.height,
         );
+        frame.render_widget(&self.editor, editor_area);
+        if self.menu.as_ref().is_none_or(Menu::completing) {
+            // Rendering updates wrapping and scroll offsets for the current viewport.
+            let cursor = self.editor.screen_cursor();
+            let (top, left) = self.editor.scroll_offset();
+            let col = cursor.col.saturating_sub(usize::from(left));
+            let row = cursor.row.saturating_sub(usize::from(top));
+            input_cursor(frame, editor_area, col, row);
+        }
         if let Some(start) = self.busy {
             let elapsed = start.elapsed();
             let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];

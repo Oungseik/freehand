@@ -74,6 +74,34 @@ fn trust_requires_an_explicit_key() {
 }
 
 #[test]
+fn terminal_cursor_follows_the_insertion_point_across_reflow_and_focus_changes() {
+    let mut app = demo();
+    let mut terminal = Terminal::new(TestBackend::new(20, 7)).unwrap();
+    app.paste("first\nabcdefghijklmnop界x");
+    press(&mut app, Left);
+    // The narrow viewport wraps the draft and scrolls its first line out of view.
+    for (width, height) in [(20, 7), (60, 12)] {
+        terminal.backend_mut().resize(width, height);
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert!(terminal.backend().cursor_visible());
+        let cell = &terminal.backend().buffer()[pos];
+        assert_eq!(cell.symbol(), "x");
+        assert_eq!(cell.bg, ratatui::style::Color::Reset);
+    }
+
+    ctrl(&mut app, 'f');
+    press(&mut app, Char('q'));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let pos = terminal.get_cursor_position().unwrap();
+    assert!(terminal.backend().cursor_visible());
+    assert_eq!(
+        terminal.backend().buffer()[(pos.x - 1, pos.y)].symbol(),
+        "q"
+    );
+}
+
+#[test]
 fn keyboard_paste_history_and_drafts() {
     let mut app = demo();
     let snapshot = screen(&mut app, 80, 24);
