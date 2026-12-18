@@ -108,7 +108,8 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | Esc or Ctrl-C | Interrupt model or Bash work |
 | Ctrl-D | Leave the terminal |
 | ↑ / ↓, Ctrl-R | Recall or search input history |
-| Ctrl-F, PgUp / PgDn, End | Find text, scroll, return to the newest message |
+| Mouse wheel or PgUp / PgDn | Scroll through the conversation |
+| Ctrl-F, End | Find text, return to the newest message |
 | Ctrl-O | Expand or fold tool output |
 | Ctrl-G | Edit a draft using `$VISUAL` or `$EDITOR` |
 | Alt-P, `/model`, `/effort`, `/theme` | Choose a model on this connection, effort or palette |
@@ -118,6 +119,10 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | `/diff`, `/diff all`, `/undo` | Review recorded changes or restore files from the last interactive turn |
 | `/new`, `/resume`, `/rename`, `/fork` | Manage conversations |
 | `/export [PATH]`, `/copy [N\|code]` | Save the conversation or copy a reply via wl-copy or xclip |
+
+Scrolling up holds your place while replies stream in. Scroll to the bottom or
+press End to follow new messages again. In most terminals, hold Shift while
+dragging to select text while Freehand captures the mouse.
 
 Messages submitted during a request are queued for the next model call. File undo
 checks for later changes before restoring. It leaves the Git index and conversation

@@ -3,7 +3,7 @@ use std::io::Write;
 
 use crossterm::event::{
     KeyCode::{self, *},
-    KeyEvent, KeyModifiers,
+    KeyEvent, KeyModifiers, MouseEventKind,
 };
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -188,6 +188,30 @@ fn tool_state_stream_interrupt_and_finish() {
     let snapshot = screen(&mut app, 72, 20);
     assert!(snapshot.contains("Build failed") && !snapshot.contains("Esc stop"));
     assert_eq!(ctrl(&mut app, 'd'), Effect::Send(Action::Quit));
+}
+
+#[test]
+fn wheel_keeps_position_while_streaming_and_follows_again_at_bottom() {
+    use MouseEventKind::{Moved, ScrollDown, ScrollUp};
+    let mut app = demo();
+    app.update(Update::Busy(true));
+    app.update(Update::Delta(
+        "first\n\nsecond\n\nthird\n\nfourth\n\nfifth".into(),
+    ));
+    assert!(screen(&mut app, 60, 12).contains("fifth"));
+    assert!(!app.mouse(Moved));
+    assert!(!app.mouse(ScrollDown));
+    assert!(app.mouse(ScrollUp));
+    let before = screen(&mut app, 60, 12);
+    app.update(Update::Delta("\n\nsixth".into()));
+    let after = screen(&mut app, 60, 12);
+    assert!(before.lines().take(7).eq(after.lines().take(7)));
+    assert!(!after.contains("sixth"));
+    assert!(app.mouse(ScrollDown));
+    assert!(app.mouse(ScrollDown));
+    assert!(!app.mouse(ScrollDown));
+    app.update(Update::Delta("\n\nseventh".into()));
+    assert!(screen(&mut app, 60, 12).contains("seventh"));
 }
 
 #[test]

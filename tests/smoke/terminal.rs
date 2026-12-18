@@ -96,6 +96,9 @@ impl Terminal {
             let text = screen.contents();
             if screen.alternate_screen() == interactive
                 && screen.bracketed_paste() == interactive
+                && (screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None) == interactive
+                && (screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr)
+                    == interactive
                 && parts.iter().all(|part| text.contains(part))
             {
                 return Ok(());

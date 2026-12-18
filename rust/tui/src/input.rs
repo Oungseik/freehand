@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers as Mods};
+use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers as Mods, MouseEventKind};
 use ratatui_textarea::{TextArea, WrapMode};
 
 use crate::{Action, Entry, External, Update, View};
@@ -49,10 +49,18 @@ impl Running {
 pub(crate) struct Scroll {
     pub top: Option<usize>,
     pub jump: Option<usize>,
-    pub page: usize,
+    pub page: isize,
     pub bottom: usize,
     pub width: u16,
     pub heights: Vec<usize>,
+}
+
+impl Scroll {
+    fn shift(&mut self, rows: isize) {
+        let top = self.top.unwrap_or(self.bottom).saturating_add_signed(rows);
+        // None follows incoming messages once we reach the bottom again.
+        self.top = (top < self.bottom).then_some(top);
+    }
 }
 
 pub(crate) enum Kind {
@@ -400,6 +408,20 @@ impl State {
         Effect::None
     }
 
+    pub fn mouse(&mut self, kind: MouseEventKind) -> bool {
+        if self.view.trust.is_some() || self.menu.is_some() {
+            return false;
+        }
+        let rows = match kind {
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            _ => return false,
+        };
+        let previous = self.scroll.top;
+        self.scroll.shift(rows);
+        self.scroll.top != previous
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Effect {
         let ctrl = key.modifiers.contains(Mods::CONTROL);
         let alt = key.modifiers.contains(Mods::ALT);
@@ -509,20 +531,8 @@ impl State {
                     .collect();
                 self.menu = Some(Menu::new(Kind::Find, choices));
             }
-            PageUp => {
-                scroll.top = Some(
-                    scroll
-                        .top
-                        .unwrap_or(scroll.bottom)
-                        .saturating_sub(scroll.page),
-                )
-            }
-            PageDown => {
-                scroll.top = scroll
-                    .top
-                    .map(|row| row + scroll.page)
-                    .filter(|row| *row < scroll.bottom)
-            }
+            PageUp => scroll.shift(-scroll.page),
+            PageDown => scroll.shift(scroll.page),
             End if scroll.top.is_some() => scroll.top = None,
             Up | Down if key.modifiers.is_empty() => {
                 // Navigate soft wraps and multiline drafts before leaving the editor.

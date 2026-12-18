@@ -367,7 +367,8 @@ impl Controller {
         match cmd {
             "help" => self.notice(concat!(
                 "Freehand  ·  Enter to send, Ctrl-J for a newline, Esc to interrupt\n",
-                "PgUp/PgDn scroll  ·  Ctrl-O command output  ·  Ctrl-R history  ·  Ctrl-F find\n",
+                "Wheel or PgUp/PgDn to scroll  ·  End to jump to latest  ·  Ctrl-F find\n",
+                "Ctrl-O command output  ·  Ctrl-R history\n",
                 "!command shares output  ·  !!command keeps it private  ·  @ completes paths\n",
                 "/model  /effort  /theme  /login  /logout  /skills  /status  /mcp\n",
                 "/init  /review  /context  /diff [all|PATH]  /undo  /copy [N|code]\n",

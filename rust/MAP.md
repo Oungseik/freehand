@@ -62,8 +62,8 @@ remain open. No Python bindings, equivalence gate or automatic cutover were appl
 - Only ChatGPT OAuth and the OpenAI Responses WebSocket are supported. API keys,
   other model providers, custom endpoints and HTTP inference are outside this scope.
 - Follow-ups wait for the next model call. Each MCP command opens its own connection.
-- The terminal supports keyboard editing and file references. Vim mode, mouse controls
-  and pasting images from the clipboard are unavailable.
+- The terminal supports keyboard editing, file references and mouse wheel scrolling.
+  Vim mode, drag-to-copy and pasting images from the clipboard are unavailable.
 - Undo restores eligible working files only. It leaves the Git index and transcript
   intact. See the [snapshot limits](../README.md#terminal).
 - Model sync updates unavailable defaults. Statistics aggregate lifetime totals for sessions active

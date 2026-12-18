@@ -91,6 +91,30 @@ second" ]] || exit 1
     Ok(())
 }
 
+#[tokio::test]
+async fn terminal_scrolls_with_pages_and_wheel() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut tty = terminal::Terminal::start(command(&sandbox), 80, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("!!printf 'row-%02d\\n' {1..40}\r")?;
+    tty.expect(&["row-40", "Ask anything"])?;
+    tty.send("\x1b[5~")?; // Page Up
+    tty.expect(&["row-10", "Jump to latest"])?;
+    tty.send("\x1b[6~")?; // Page Down
+    tty.expect(&["row-40"])?;
+
+    // SGR mouse reports for wheel up and down over the conversation.
+    tty.send("draft\x1b[<64;20;5M")?;
+    tty.expect(&["row-22", "Jump to latest", "draft"])?;
+    tty.send("\x1b[<65;20;5M")?;
+    tty.expect(&["row-40", "draft"])?;
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.quit().await
+}
+
 async fn finish(child: Child, success: bool) -> Result<(String, String)> {
     let output = timeout(WAIT, child.wait_with_output()).await??;
     assert_no_secrets(&output.stdout);

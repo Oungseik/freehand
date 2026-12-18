@@ -10,7 +10,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use crossterm::{
     cursor::Show,
-    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, enable_raw_mode},
 };
@@ -91,9 +94,17 @@ pub enum Action {
 
 struct Restore;
 
+fn enable_input() -> io::Result<()> {
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)
+}
+
+fn disable_input() -> io::Result<()> {
+    execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, Show)
+}
+
 impl Drop for Restore {
     fn drop(&mut self) {
-        let _ = execute!(stdout(), DisableBracketedPaste, Show);
+        let _ = disable_input();
         ratatui::restore();
     }
 }
@@ -204,7 +215,7 @@ pub async fn run(
 ) -> Result<()> {
     let _restore = Restore;
     let mut terminal = ratatui::try_init()?;
-    execute!(stdout(), EnableBracketedPaste)?;
+    enable_input()?;
     let mut input = Input::start();
     let mut state = State::new(initial);
     let mut ticks = tokio::time::interval(Duration::from_millis(60));
@@ -218,6 +229,10 @@ pub async fn run(
         let effect = tokio::select! {
             event = input.events.recv() => match event.transpose()? {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => state.key(key),
+                Some(Event::Mouse(mouse)) => {
+                    redraw = state.mouse(mouse.kind);
+                    Effect::None
+                }
                 Some(Event::Paste(text)) => { state.paste(&text); Effect::None }
                 Some(_) => Effect::None,
                 None => Effect::Send(Action::Quit),
@@ -248,11 +263,12 @@ pub async fn run(
             Effect::External(program) => {
                 // Stop the background event reader before handing the TTY to the child.
                 input.stop().await?;
-                execute!(stdout(), DisableBracketedPaste, Show)?;
+                disable_input()?;
                 ratatui::try_restore()?;
                 let outcome = program.run(&mut state).await;
                 enable_raw_mode()?;
-                execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+                execute!(stdout(), EnterAlternateScreen)?;
+                enable_input()?;
                 input = Input::start();
                 // Fullscreen resize resets Ratatui's buffers without a cursor-position
                 // query. Such a query would compete with the keyboard for terminal input.

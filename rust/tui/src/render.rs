@@ -307,7 +307,7 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
         .collect();
     let total: usize = scroll.heights.iter().chain(&tail).sum();
     scroll.bottom = total.saturating_sub(usize::from(area.height));
-    scroll.page = usize::from(area.height.saturating_sub(2).max(1));
+    scroll.page = area.height.saturating_sub(2).max(1) as isize;
     if let Some(index) = scroll.jump.take() {
         scroll.top = Some(scroll.heights.iter().take(index).sum());
     }
@@ -399,10 +399,11 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
 }
 
-const SHORTCUTS: [&str; 6] = [
+const SHORTCUTS: [&str; 7] = [
     "Enter    Send          Alt-Enter    New line",
     "↑ ↓      History       Ctrl-R       Search input",
-    "PgUp/Dn  Scroll        Ctrl-F       Find in conversation",
+    "PgUp/Dn  Scroll        Wheel        Scroll three lines",
+    "Ctrl-F   Find in chat  End          Jump to latest",
     "Ctrl-O   Tool output   Ctrl-G       Open editor",
     "Alt-P    Model         Ctrl-L       Redraw",
     "Esc      Stop/close    Ctrl-D       Quit",
