@@ -127,12 +127,16 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | Ctrl-G | Edit a draft using `$VISUAL` or `$EDITOR` |
 | Alt-P, `/model`, `/effort`, `/theme` | Choose a model on this connection, effort or palette |
 | `/fast`, `/fast on`, `/fast off` | Toggle Fast mode or explicitly choose Fast or Standard speed |
-| `@path` | Complete a file path |
+| `@name` | Search files and directories by name or path. Tab inserts a match or opens a directory. |
 | `!command`, `!!command` | Run a local command and share its output, or keep it out of model context |
 | `/context`, `/status`, `/skills` | Edit the transcript, inspect usage, list skills |
 | `/diff`, `/diff all`, `/undo` | Review recorded changes or restore files from the last interactive turn |
 | `/new`, `/resume`, `/rename`, `/fork` | Manage conversations |
 | `/export [PATH]`, `/copy [N\|code]` | Save the conversation or copy a reply via wl-copy or xclip |
+
+Type `@env.ts` to find matching files anywhere in the project, without typing their
+parent directories. Search respects `.gitignore`, ignores case and falls back to
+matching letters in order if there are no literal matches.
 
 Copy a screenshot to the clipboard, then press **Ctrl-V** in the prompt. Freehand
 shows `[Image #1]` above the text. Paste up to eight images in the order you want

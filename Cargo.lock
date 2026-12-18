@@ -774,6 +774,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "freehand-core",
+ "ignore",
  "ratatui",
  "ratatui-textarea",
  "shell-words",

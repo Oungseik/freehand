@@ -1,6 +1,7 @@
 //! Interactive terminal for Freehand. The controller owns the agent and all persistent state.
 
 mod clipboard;
+mod files;
 mod input;
 mod render;
 

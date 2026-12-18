@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use freehand_core::{Attachment, Prompt};
 use ratatui::layout::Rect;
 use ratatui_textarea::{DataCursor, TextArea, WrapMode};
 
-use crate::{Action, Entry, External, Update, View};
+use crate::{Action, Entry, External, Update, View, files::FileIndex};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
@@ -139,32 +139,6 @@ impl Menu {
     }
 }
 
-fn paths(cwd: &str, prefix: &str) -> Option<Vec<(String, String)>> {
-    let (dir, name) = prefix.split_at(prefix.rfind('/').map_or(0, |i| i + 1));
-    let mut entries: Vec<_> = std::fs::read_dir(Path::new(cwd).join(dir))
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let file = entry.file_name().into_string().ok()?;
-            if !file.starts_with(name)
-                || file.starts_with('.') && !name.starts_with('.')
-                || file.chars().any(char::is_control)
-            {
-                return None;
-            }
-            let suffix = if entry.file_type().ok()?.is_dir() {
-                "/"
-            } else {
-                ""
-            };
-            Some((format!("@{dir}{file}{suffix}"), String::new()))
-        })
-        .take(200)
-        .collect();
-    entries.sort();
-    (!entries.is_empty()).then_some(entries)
-}
-
 type ClipboardRead = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
 
 pub(crate) struct State {
@@ -181,6 +155,7 @@ pub(crate) struct State {
     pub flash: Option<(Instant, &'static str)>,
     pub clipboard: Option<ClipboardRead>,
     pub images: Vec<Attachment>,
+    files: FileIndex,
     unsent: VecDeque<Prompt>,
     previous: Vec<String>,
     recall: Option<(usize, Prompt)>,
@@ -202,6 +177,7 @@ impl State {
             view,
             editor,
             previous,
+            files: FileIndex::default(),
             unsent: VecDeque::new(),
             images: Vec::new(),
             clipboard: None,
@@ -367,6 +343,7 @@ impl State {
     }
 
     fn prefill(&mut self, prompt: Prompt) {
+        self.files = FileIndex::default();
         self.images = prompt.images;
         self.replace_text(&prompt.text);
     }
@@ -436,7 +413,7 @@ impl State {
             }
         } else if let Some(token) = last.rsplit(char::is_whitespace).next()
             && let Some(prefix) = token.strip_prefix('@')
-            && let Some(options) = paths(&self.view.cwd, prefix)
+            && let Some(options) = self.files.matches(&self.view.cwd, prefix)
         {
             let mut base = self.draft();
             base.truncate(base.len() - token.len());

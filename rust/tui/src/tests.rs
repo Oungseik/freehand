@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Write;
 
 use crossterm::event::{
@@ -255,6 +255,12 @@ fn completion_keeps_typed_names_and_distinguishes_choose_from_insert() {
     assert_eq!(press(&mut app, Enter), Effect::None);
     assert!(screen(&mut app, 65, 15).contains("No matches"));
     press(&mut app, Esc);
+    assert_eq!(app.draft(), "");
+}
+
+#[test]
+fn recalled_file_mentions_pick_up_renames() {
+    let mut app = demo();
     let tmp = tempfile::tempdir().unwrap();
     File::create(tmp.path().join("rust.md")).unwrap();
     app.view.cwd = tmp.path().display().to_string();
@@ -263,6 +269,74 @@ fn completion_keeps_typed_names_and_distinguishes_choose_from_insert() {
     }
     assert_eq!(press(&mut app, Tab), Effect::None);
     assert_eq!(app.draft(), "read @rust.md ");
+
+    // Editing a recalled mention doesn't type a new `@` to refresh the search.
+    press(&mut app, Enter);
+    fs::rename(tmp.path().join("rust.md"), tmp.path().join("rust.md.old")).unwrap();
+    press(&mut app, Up);
+    press(&mut app, Backspace);
+    press(&mut app, Tab);
+    assert_eq!(app.draft(), "read @rust.md.old ");
+}
+
+#[test]
+fn file_mentions_rank_nested_filenames_and_respect_gitignore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for dir in [
+        "apps/website/src",
+        "apps/backoffice/src",
+        "apps/website/test",
+        "generated",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        File::create(root.join(dir).join("env.ts")).unwrap();
+    }
+    fs::create_dir(root.join("env.d")).unwrap();
+    File::create(root.join("env.d/a")).unwrap();
+    File::create(root.join("env.ts.bak")).unwrap();
+    File::create(root.join("environment.ts")).unwrap();
+    fs::write(root.join(".gitignore"), "generated/\n").unwrap();
+    fs::write(root.join("apps/website/.gitignore"), "test/\n").unwrap();
+
+    let mut app = demo();
+    app.view.cwd = root.display().to_string();
+    for c in "read @env.".chars() {
+        press(&mut app, Char(c));
+    }
+    let menu = screen(&mut app, 80, 20);
+    assert!(menu.find("@apps/website/src/env.ts").unwrap() < menu.find("@env.d/a").unwrap());
+
+    press(&mut app, Char('t'));
+    press(&mut app, Char('s'));
+    let menu = screen(&mut app, 80, 20);
+    assert!(menu.contains("@apps/website/src/env.ts"));
+    assert!(menu.contains("@apps/backoffice/src/env.ts"));
+    assert!(!menu.contains("generated/") && !menu.contains("website/test/"));
+    assert!(!menu.contains("environment.ts"));
+    press(&mut app, Tab);
+    assert_eq!(app.draft(), "read @apps/website/src/env.ts ");
+}
+
+#[test]
+fn fuzzy_directory_mentions_open_their_nonignored_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("apps/website/src")).unwrap();
+    File::create(root.join("apps/website/private.ts")).unwrap();
+    File::create(root.join("apps/website/example.ts")).unwrap();
+    fs::write(root.join(".gitignore"), "*.ts\n!example.ts\n").unwrap();
+    let mut app = demo();
+    app.view.cwd = root.display().to_string();
+    for c in "@WBST".chars() {
+        press(&mut app, Char(c));
+    }
+    press(&mut app, Tab);
+    assert_eq!(app.draft(), "@apps/website/");
+    let menu = screen(&mut app, 80, 16);
+    assert!(menu.contains("@apps/website/src/"));
+    assert!(menu.contains("@apps/website/example.ts"));
+    assert!(!menu.contains("private.ts"));
 }
 
 #[test]
