@@ -7,6 +7,7 @@ use std::time::Duration;
 pub struct Model {
     pub id: String,
     pub label: String,
+    pub supports_fast: bool,
 }
 
 fn parse(data: &Value) -> Result<Vec<Model>> {
@@ -24,6 +25,11 @@ fn parse(data: &Value) -> Result<Vec<Model>> {
         {
             choices.push(Model {
                 id: id.into(),
+                supports_fast: row["service_tiers"].as_array().is_some_and(|tiers| {
+                    tiers
+                        .iter()
+                        .any(|tier| matches!(tier["id"].as_str(), Some("priority" | "fast")))
+                }),
                 label: row["display_name"]
                     .as_str()
                     .unwrap_or(id)

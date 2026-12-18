@@ -290,6 +290,91 @@ async fn x11_clipboard_failures_preserve_the_draft_and_never_save_unsent_images(
 }
 
 #[tokio::test]
+async fn fast_toggle_applies_to_requests_new_sessions_and_restarts() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    let settings = sandbox.home.join("config.json");
+    tty.send("/fast\r")?;
+    issuer.catalog().await?;
+    tty.expect(&["Fast mode on", "gpt-6.3-astra · Fast"])?;
+    assert_eq!(read_json(&settings)?["service_tier"], "priority");
+    tty.send("/effort low\r")?;
+    tty.expect(&["effort · low", "gpt-6.3-astra · Fast"])?;
+    tty.send("/new\r")?;
+    tty.expect(&["Give the model a freehand!", "gpt-6.3-astra · Fast"])?;
+    tty.send("First question\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let first = socket.request().await?;
+    assert_eq!(first["service_tier"], "priority");
+    assert_eq!(first["reasoning"]["effort"], "low");
+    socket.answer("First answer").await?;
+    tty.expect(&["First answer", "Ask anything"])?;
+    tty.quit().await?;
+
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 90, 24)?;
+    tty.expect(&["gpt-6.3-astra · Fast", "Ask anything"])?;
+    tty.send("After restart\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    assert_eq!(socket.request().await?["service_tier"], "priority");
+    socket.answer("Still fast").await?;
+    tty.expect(&["Still fast", "Ask anything"])?;
+    tty.send("/fast\r")?;
+    tty.expect(&["Fast mode off"])?;
+    assert_eq!(read_json(&settings)?["service_tier"], "default");
+    tty.send("Back to standard\r")?;
+    let request = socket.replay().await?;
+    assert_eq!(request["service_tier"], "default");
+    assert!(request["input"].to_string().contains("After restart"));
+    socket.answer("Standard requested").await?;
+    tty.expect(&["Standard requested", "Ask anything"])?;
+    tty.quit().await?;
+
+    // The session started on Fast, but the user's latest preference wins.
+    let mut cmd = issuer.cli(&sandbox);
+    cmd.arg("-c");
+    let mut tty = terminal::Terminal::start(cmd, 90, 24)?;
+    tty.expect(&["Standard requested"])?;
+    tty.send("/status\r")?;
+    tty.expect(&["gpt-6.3-astra · Standard"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn fast_respects_model_overrides_and_rejects_unavailable_tiers() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    let settings = sandbox.home.join("config.json");
+    let mut config = read_json(&settings)?;
+    config["service_tier"] = "default".into();
+    config["model_options"] = serde_json::json!({"gpt-6.3-astra":{"service_tier":"fast"}});
+    fs::write(&settings, config.to_string())?;
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["gpt-6.3-astra · Fast"])?;
+    tty.send("/fast off\r")?;
+    tty.expect(&["Fast mode off"])?;
+    let saved = read_json(&settings)?;
+    assert_eq!(
+        saved["model_options"]["gpt-6.3-astra"]["service_tier"],
+        "default"
+    );
+    tty.send("/model other-model\r")?;
+    tty.expect(&["Unsupported model"])?;
+    tty.send("/fast on\r")?;
+    issuer.catalog_with_tiers(serde_json::json!([])).await?;
+    tty.expect(&["Fast mode is unavailable for gpt-6.3-astra"])?;
+    assert_eq!(read_json(&settings)?, saved);
+    tty.quit().await
+}
+
+#[tokio::test]
 async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     let sandbox = Sandbox::new();
     let mut issuer = Issuer::new().await?;

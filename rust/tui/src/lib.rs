@@ -30,6 +30,7 @@ pub struct View {
     pub cwd: String,
     pub model: String,
     pub effort: String,
+    pub fast: bool,
     pub image_limit: u64,
     pub meter: String,
     pub history: Vec<Entry>,

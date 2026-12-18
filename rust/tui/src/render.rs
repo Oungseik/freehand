@@ -662,6 +662,9 @@ impl State {
             "? shortcuts"
         };
         let mut left = Line::from(self.view.model.as_str()).fg(p.dim);
+        if self.view.fast {
+            left.push_span(" · Fast".fg(p.accent));
+        }
         let meter = &self.view.meter;
         let mut right = Line::from(meter.as_str()).fg(p.dim);
         if left.width() + right.width() + 2 > usize::from(footer.width)

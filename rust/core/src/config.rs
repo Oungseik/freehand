@@ -139,14 +139,22 @@ impl Config {
                 self.api.extra.remove(key);
             }
         };
+        // Use the latest speed preference even on resume.
+        load("service_tier");
         if self.api.model != model {
-            load("service_tier");
             load("image_max_bytes");
             self.context_window =
                 model_option(settings, model, "context_window").and_then(Value::as_u64);
             self.api.model = model.into();
         }
         Ok(())
+    }
+
+    pub fn is_fast(&self) -> bool {
+        matches!(
+            self.option("service_tier").as_str(),
+            Some("priority" | "fast")
+        )
     }
 
     pub fn validate(&self) -> Result<()> {

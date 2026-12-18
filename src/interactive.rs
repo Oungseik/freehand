@@ -19,6 +19,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("help", "Commands and shortcuts"),
     ("model", "Choose a supported model"),
     ("effort", "Set reasoning effort"),
+    ("fast", "Toggle Fast mode (uses more of your plan)"),
     ("theme", "Choose light, dark or auto"),
     ("status", "Model, context and credentials"),
     ("login", "Sign in with ChatGPT"),
@@ -71,6 +72,7 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         cwd: s.config.workdir.display().to_string(),
         model: s.config.api.model.clone(),
         effort: s.config.api.reasoning_effort.clone().unwrap_or_default(),
+        fast: s.config.is_fast(),
         image_limit: s.config.image_limit(),
         meter: s.meter.display(&s.config),
         history,
@@ -416,14 +418,14 @@ impl Controller {
                 "Wheel or PgUp/PgDn to scroll  ·  End to jump to latest  ·  Ctrl-F find\n",
                 "Ctrl-O command output  ·  Ctrl-R history  ·  Esc Esc rewind with an empty draft\n",
                 "!command shares output  ·  !!command keeps it private  ·  @ completes paths\n",
-                "/model  /effort  /theme  /login  /logout  /skills  /status  /mcp\n",
+                "/model  /effort  /fast  /theme  /login  /logout  /skills  /status  /mcp\n",
                 "/init  /review  /context  /diff [all|PATH]  /undo  /copy [N|code]\n",
                 "/new  /resume  /rewind  /rename NAME  /fork  /export [PATH]  /quit"
             )),
             "status" | "usage" => self.notice(format!(
-                "{} · {} · {}\n{}\n{}\n{}",
-                "ChatGPT WebSocket",
+                "ChatGPT WebSocket · {} · {} · {}\n{}\n{}\n{}",
                 cfg.api.model,
+                if cfg.is_fast() { "Fast" } else { "Standard" },
                 s.id,
                 s.meter.display(cfg),
                 s.path.display(),
@@ -549,6 +551,29 @@ impl Controller {
                         })
                         .collect(),
                 );
+            }
+            "fast" => {
+                let enabled = match arg {
+                    "" => !cfg.is_fast(),
+                    "on" => true,
+                    "off" => false,
+                    _ => bail!("Use /fast, /fast on or /fast off"),
+                };
+                if enabled && !cfg.is_fast() {
+                    let models = model_catalog::fetch(&s.home).await?;
+                    ensure!(
+                        models.iter().any(|m| m.id == cfg.api.model && m.supports_fast),
+                        "Fast mode is unavailable for {}.",
+                        cfg.api.model
+                    );
+                }
+                self.session.set_fast(enabled)?;
+                self.refresh()?;
+                self.notice(if enabled {
+                    "Fast mode on · Uses more of your plan allowance."
+                } else {
+                    "Fast mode off · Standard speed."
+                });
             }
             "effort" if arg.is_empty() => self.picker(
                 cmd,

@@ -329,6 +329,24 @@ impl Session {
         self.config.validate()
     }
 
+    pub fn set_fast(&mut self, enabled: bool) -> Result<()> {
+        let model = &self.config.api.model;
+        let tier = json!(if enabled { "priority" } else { "default" });
+        self.home.update(|settings| {
+            if settings["model_options"][model]
+                .get("service_tier")
+                .is_some()
+            {
+                settings["model_options"][model]["service_tier"] = tier.clone();
+            } else {
+                settings["service_tier"] = tier.clone();
+            }
+            Ok(())
+        })?;
+        self.config.api.extra.insert("service_tier".into(), tier);
+        Ok(())
+    }
+
     pub fn snapshots(&self) -> Snapshots {
         Snapshots::new(&self.path, &self.config.workdir)
     }

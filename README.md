@@ -75,7 +75,7 @@ HTTPS. The CLI never falls back to HTTP inference.
 | --- | --- |
 | First request, new process, resume or fork | Active local transcript |
 | Same socket, unchanged history and settings | Previous response ID and just the new items, including Bash results |
-| Edit, summary, model or effort change | Full current context without the old response ID |
+| Edit, summary, model, effort or speed change | Full current context without the old response ID |
 | Lost connection, token rotation or expired response ID | Full current context, including completed tool results |
 
 The client keeps the transcript locally and uses `store: false`. A continuation ID
@@ -126,6 +126,7 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | Ctrl-O | Expand or fold all tool calls |
 | Ctrl-G | Edit a draft using `$VISUAL` or `$EDITOR` |
 | Alt-P, `/model`, `/effort`, `/theme` | Choose a model on this connection, effort or palette |
+| `/fast`, `/fast on`, `/fast off` | Toggle Fast mode or explicitly choose Fast or Standard speed |
 | `@path` | Complete a file path |
 | `!command`, `!!command` | Run a local command and share its output, or keep it out of model context |
 | `/context`, `/status`, `/skills` | Edit the transcript, inspect usage, list skills |
@@ -146,6 +147,15 @@ on the machine running Freehand. PNG, JPEG, WebP and GIF are supported. The
 `image_max_bytes` setting defaults to 4,000,000 bytes per image (maximum
 20,000,000). Unsent images stay in memory. Submitted images are saved with the
 session and sent with the prompt, including queued follow-ups.
+
+Fast mode uses the same model and reasoning effort but can use more of your
+ChatGPT plan allowance. `/fast` checks availability for the current model before
+turning it on. The footer shows `Fast` while enabled. `/status` shows the speed.
+
+The choice applies to the next request and survives `/new`, resume and restart.
+Freehand saves `"service_tier": "priority"` for Fast or `"service_tier": "default"`
+for Standard in `$FREEHAND_HOME/config.json`. If you already set `service_tier`
+under `model_options` for the active model, `/fast` updates that override instead.
 
 Scrolling up holds your place while replies stream in. Scroll to the bottom or
 press End to follow new messages again. In most terminals, hold Shift while

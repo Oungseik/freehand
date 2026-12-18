@@ -138,11 +138,17 @@ impl Issuer {
     }
 
     pub async fn catalog(&self) -> Result<()> {
+        self.catalog_with_tiers(json!([{"id":"priority","name":"Fast"}]))
+            .await
+    }
+
+    pub async fn catalog_with_tiers(&self, tiers: Value) -> Result<()> {
         self.get(
             "/v1/models",
             json!({"models":[
                 {"slug":"other-model","visibility":"list"},
-                {"slug":"gpt-6.3-astra","visibility":"list","display_name":"ChatGPT fixture"}
+                {"slug":"gpt-6.3-astra","visibility":"list","display_name":"ChatGPT fixture",
+                 "service_tiers":tiers}
             ]}),
         )
         .await
