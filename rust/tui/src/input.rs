@@ -68,6 +68,7 @@ pub(crate) enum Kind {
     Commands,
     Files(String),
     Pick(String),
+    Confirm { title: String, actions: Vec<Action> },
     History,
     Find,
 }
@@ -192,6 +193,20 @@ impl State {
                 self.menu = None;
             }
             Update::Reset(view) => *self = Self::new(view),
+            Update::Rewound { view, draft } => {
+                // A same-session reset normally retains drafts and input history.
+                // Here both must come from the selected point, not the discarded tail.
+                *self = Self::new(view);
+                self.prefill(&draft);
+            }
+            Update::Confirm { title, choices } => {
+                let (mut options, actions): (Vec<_>, _) = choices
+                    .into_iter()
+                    .map(|(label, detail, action)| ((label.into(), detail.into()), action))
+                    .unzip();
+                options.push(("Cancel".into(), String::new()));
+                self.menu = Some(Menu::new(Kind::Confirm { title, actions }, options));
+            }
             Update::Append(item) => {
                 if matches!(item, Entry::Assistant(_)) {
                     self.stream.clear();
@@ -305,6 +320,9 @@ impl State {
         if let Some(menu) = &mut self.menu
             && !menu.completing()
         {
+            if matches!(menu.kind, Kind::Confirm { .. }) {
+                return;
+            }
             menu.query.push_str(&text.replace('\n', " "));
             menu.selected = 0;
         } else {
@@ -377,6 +395,13 @@ impl State {
     }
 
     fn choose(&mut self, menu: Menu, tab: bool) -> Effect {
+        if let Kind::Confirm { actions, .. } = menu.kind {
+            // The final (Cancel) row has no action.
+            return actions
+                .into_iter()
+                .nth(menu.selected)
+                .map_or(Effect::None, Effect::Send);
+        }
         let matches = menu.matches();
         let selected = matches.get(menu.selected).map(|(name, _)| name.clone());
         match (&menu.kind, selected) {
@@ -451,7 +476,9 @@ impl State {
                     menu.query.clear();
                     menu.selected = 0;
                 }
+                Tab if matches!(menu.kind, Kind::Confirm { .. }) => (),
                 Tab | Enter if !alt => return self.choose(menu, key.code == Tab),
+                _ if matches!(menu.kind, Kind::Confirm { .. }) => (),
                 Char(c) if !menu.completing() && !ctrl => {
                     menu.query.push(c);
                     menu.selected = 0;
@@ -470,6 +497,7 @@ impl State {
         const QUIT: &str = "Press Ctrl-C again to quit";
         const STOP: &str = "Press Ctrl-D again to stop and quit";
         const CLEAR: &str = "Press Esc again to clear";
+        const REWIND: &str = "Press Esc again to rewind";
         let empty = self.editor.is_empty();
         let busy = self.busy.is_some() || self.running.is_some();
         let until = Instant::now() + Duration::from_secs(2);
@@ -479,7 +507,13 @@ impl State {
             Esc if busy => return Effect::Send(Action::Cancel),
             Esc if !empty && last == Some(CLEAR) => self.prefill(""),
             Esc if !empty => self.flash = Some((until, CLEAR)),
-            Esc => scroll.top = None,
+            Esc if last == Some(REWIND) => return Effect::Send(Action::Submit("/rewind".into())),
+            Esc => {
+                scroll.top = None;
+                if !self.view.history.is_empty() {
+                    self.flash = Some((until, REWIND));
+                }
+            }
             Char('c') if ctrl => {
                 if busy {
                     return Effect::Send(Action::Cancel);

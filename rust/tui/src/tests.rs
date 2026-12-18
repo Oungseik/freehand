@@ -127,6 +127,34 @@ fn keyboard_paste_history_and_drafts() {
 }
 
 #[test]
+fn rewind_respects_drafts_and_cancel_and_forgets_discarded_input() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::User("previous".into())));
+    app.paste("unsent");
+    assert_eq!(press(&mut app, Esc), Effect::None);
+    assert_eq!(app.draft(), "unsent");
+    assert_eq!(press(&mut app, Esc), Effect::None);
+    assert!(app.draft().is_empty());
+    app.update(Update::Confirm {
+        title: "Confirm".into(),
+        choices: vec![("Quit", "", Action::Quit)],
+    });
+    press(&mut app, Up);
+    assert_eq!(press(&mut app, Enter), Effect::None);
+    assert!(screen(&mut app, 40, 12).contains("previous"));
+    app.paste("discard me");
+    press(&mut app, Enter);
+    app.update(Update::Rewound {
+        view: demo().view,
+        draft: "previous".into(),
+    });
+    press(&mut app, Up);
+    assert_eq!(app.draft(), "previous");
+    ctrl(&mut app, 'r');
+    assert!(!screen(&mut app, 70, 15).contains("discard me"));
+}
+
+#[test]
 fn ctrl_u_clears_only_the_current_line_before_the_cursor() {
     let mut app = demo();
     app.paste("keep\nremove 界!");

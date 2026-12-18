@@ -109,6 +109,7 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | Ctrl-J or Ctrl-N | Select the next menu item |
 | Ctrl-K or Ctrl-P | Select the previous menu item |
 | Esc or Ctrl-C | Interrupt model or Bash work |
+| Esc twice with an empty draft, `/rewind` | Return to an earlier prompt and edit it |
 | Ctrl-D | Leave the terminal |
 | ↑ / ↓, Ctrl-R | Recall or search input history |
 | Mouse wheel or PgUp / PgDn | Scroll through the conversation |
@@ -126,6 +127,20 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 Scrolling up holds your place while replies stream in. Scroll to the bottom or
 press End to follow new messages again. In most terminals, hold Shift while
 dragging to select text while Freehand captures the mouse.
+
+To change an answer, run `/rewind` when Freehand is idle. Type to filter your
+prompts or use ↑ / ↓, then press Enter. Choose what to restore and press Enter
+again, or Esc to cancel:
+
+- **Conversation only** (default) removes that prompt and everything after it
+  from the chat and model context. The original prompt opens as an editable draft.
+- **Conversation and files** also restores recorded file changes from that prompt onward.
+- **Files only** restores those changes without removing any messages.
+
+Rewinding changes the saved session. Use `/fork` first if you want to keep the
+original conversation. Usage totals, traces and command logs are not erased.
+File options appear only for prompts with their own snapshot. Queued messages,
+older sessions and prompts copied into a fork may have no file snapshot.
 
 Messages submitted during a request are queued for the next model call. File undo
 checks for later changes before restoring. It leaves the Git index and conversation

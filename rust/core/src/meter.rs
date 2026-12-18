@@ -19,6 +19,8 @@ pub struct Meter {
     pub cost_known: bool,
     pub t0: f64,
     pub status: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) rewind: Vec<crate::session::rewind::Point>,
     pub transcript_sha: String,
     pub transcript_edits: u64,
     pub transcript_edit_pending: bool,
@@ -44,6 +46,7 @@ impl Default for Meter {
             cost_known: true,
             t0: now(),
             status: "idle".into(),
+            rewind: Vec::new(),
             transcript_sha: String::new(),
             transcript_edits: 0,
             transcript_edit_pending: false,

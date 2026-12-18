@@ -25,6 +25,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("skills", "List skills in this project"),
     ("mcp", "List configured MCP servers"),
     ("context", "Edit transcript in $EDITOR"),
+    ("rewind", "Go back to an earlier prompt · Esc Esc"),
     ("resume", "Pick a session or enter its ID"),
     ("new", "Start a new session here"),
     ("rename", "Name the session"),
@@ -76,6 +77,11 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         warning: auth::problem(&s.home)?.map(|_| "Type /login to sign in with ChatGPT.".into()),
         trust: (ask && project.trust.is_none()).then(|| project.root.display().to_string()),
     })
+}
+
+fn restored(count: usize) -> String {
+    let unit = if count == 1 { "file" } else { "files" };
+    format!("Restored {count} {unit}")
 }
 
 fn entries(options: &[&str]) -> Vec<(String, String)> {
@@ -236,6 +242,31 @@ impl Controller {
         let text = match action {
             Action::Quit => return Ok(true),
             Action::Submit(text) => text,
+            Action::Rewind {
+                number,
+                conversation,
+                files,
+            } => {
+                let (draft, count) = self.session.rewind(number, conversation, files)?;
+                if conversation {
+                    self.client.invalidate_context();
+                    self.update(Update::Rewound {
+                        view: view(&self.session, false)?,
+                        draft,
+                    });
+                }
+                let scope = if files {
+                    restored(count)
+                } else {
+                    "Files unchanged".into()
+                };
+                self.notice(if conversation {
+                    format!("Rewound · {scope}")
+                } else {
+                    scope
+                });
+                return Ok(false);
+            }
             Action::AccountChanged { login } => {
                 self.client.reset();
                 if login && self.session.history.is_empty() {
@@ -369,11 +400,11 @@ impl Controller {
                 "Freehand  ·  Enter to send, Alt-Enter for a newline, Esc to interrupt\n",
                 "Ctrl-U deletes back to line start  ·  In menus: Ctrl-J/N next, Ctrl-K/P previous\n",
                 "Wheel or PgUp/PgDn to scroll  ·  End to jump to latest  ·  Ctrl-F find\n",
-                "Ctrl-O command output  ·  Ctrl-R history\n",
+                "Ctrl-O command output  ·  Ctrl-R history  ·  Esc Esc rewind with an empty draft\n",
                 "!command shares output  ·  !!command keeps it private  ·  @ completes paths\n",
                 "/model  /effort  /theme  /login  /logout  /skills  /status  /mcp\n",
                 "/init  /review  /context  /diff [all|PATH]  /undo  /copy [N|code]\n",
-                "/new  /resume  /rename NAME  /fork  /export [PATH]  /quit"
+                "/new  /resume  /rewind  /rename NAME  /fork  /export [PATH]  /quit"
             )),
             "status" | "usage" => self.notice(format!(
                 "{} · {} · {}\n{}\n{}\n{}",
@@ -407,6 +438,23 @@ impl Controller {
                 );
                 self.update(Update::Account {
                     login: cmd == "login",
+                });
+            }
+            "rewind" if arg.is_empty() => self.picker(cmd, s.prompts().rev()
+                .map(|(n, text)| (n.to_string(), text.to_owned())).collect()),
+            "rewind" => {
+                let number = arg.parse().context("Use /rewind to choose a prompt")?;
+                let (text, files) = s.rewind_options(number)?;
+                let action = |conversation, files| Action::Rewind { number, conversation, files };
+                let detail = if files { "Keep file changes" } else { "No file snapshot" };
+                let mut choices = vec![("Conversation only", detail, action(true, false))];
+                if files {
+                    choices.push(("Conversation and files", "Restore both", action(true, true)));
+                    choices.push(("Files only", "Keep conversation", action(false, true)));
+                }
+                self.update(Update::Confirm {
+                    title: format!("Rewind before #{number}: {}", text.replace('\n', " ")),
+                    choices,
                 });
             }
             "context" => {
@@ -470,10 +518,7 @@ impl Controller {
             }
             "undo" => {
                 let _lock = s.lock()?;
-                let changed = s.snapshots().undo()?;
-                let count = changed.len();
-                let unit = if count == 1 { "file" } else { "files" };
-                self.notice(format!("Restored {count} {unit}"));
+                self.notice(restored(s.snapshots().undo()?.len()));
             }
             "model" if arg.is_empty() => {
                 let models = model_catalog::fetch(&s.home).await?;

@@ -20,7 +20,7 @@ impl Responses {
         })
     }
 
-    async fn read(&mut self) -> Result<Value> {
+    async fn read(&mut self, previous: Option<Value>) -> Result<Value> {
         let frame = timeout(WAIT, self.socket.next())
             .await?
             .context("Missing model request")??;
@@ -32,24 +32,28 @@ impl Responses {
             assert!(body.get(key).is_none(), "unexpected request field: {key}");
         }
         assert_eq!(body["model"], "plan-model");
-        let previous = (self.completed > 0).then(|| self.response_id());
         assert_eq!(body.get("previous_response_id"), previous.as_ref());
         Ok(body)
     }
 
     pub async fn check(&mut self) -> Result<()> {
-        let body = self.read().await?;
+        let body = self.read(None).await?;
         assert_eq!(body["tools"], json!([]));
         self.answer("OK").await
     }
 
     pub async fn request(&mut self) -> Result<Value> {
-        let body = self.read().await?;
+        let previous = (self.completed > 0).then(|| self.response_id());
+        let body = self.read(previous).await?;
         let tool = &body["tools"][0];
         assert_eq!(tool["type"], "namespace");
         assert_eq!(tool["name"], "freehand");
         assert_eq!(tool["tools"][0]["name"], "bash");
         Ok(body)
+    }
+
+    pub async fn replay(&mut self) -> Result<Value> {
+        self.read(None).await
     }
 
     fn response_id(&self) -> Value {
@@ -84,11 +88,12 @@ impl Responses {
         .await
     }
 
-    pub async fn bash(&mut self) -> Result<()> {
+    pub async fn bash(&mut self, command: &str) -> Result<()> {
         self.complete(json!([
             {"type":"reasoning","id":"r","encrypted_content":"opaque","summary":[]},
             {"type":"function_call","id":"fc","namespace":"freehand","name":"bash","call_id":"demo",
-                "arguments":json!({"command":"printf fixture-result","description":"Test Bash"}).to_string()}
-        ])).await
+                "arguments":json!({"command":command,"description":"Test Bash"}).to_string()}
+        ]))
+        .await
     }
 }

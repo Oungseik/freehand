@@ -61,6 +61,8 @@ struct Change {
 
 #[derive(Serialize, Deserialize)]
 struct Turn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
     root: PathBuf,
     changes: BTreeMap<PathBuf, Change>,
 }
@@ -256,7 +258,7 @@ impl Snapshots {
         Ok(Checkpoint { root, before })
     }
 
-    pub fn finish(&self, checkpoint: Checkpoint) -> Result<()> {
+    pub fn finish(&self, checkpoint: Checkpoint, prompt: Option<String>) -> Result<()> {
         let Checkpoint { root, mut before } = checkpoint;
         ensure!(
             self.root()? == root,
@@ -287,32 +289,27 @@ impl Snapshots {
                 },
             );
         }
-        turns.push(Turn { root, changes });
+        turns.push(Turn {
+            root,
+            changes,
+            prompt,
+        });
         save_history(&store, &turns)
     }
 
     /// Compare recorded start and end versions. Later manual edits are excluded.
     pub fn diff(&self, all: bool, path: Option<&Path>) -> Result<String> {
         let store = self.store()?;
-        let turns = history(&store)?;
-        let mut files = BTreeMap::<PathBuf, Change>::new();
-        for turn in turns
-            .into_iter()
-            .rev()
-            .take(if all { usize::MAX } else { 1 })
-        {
-            for (name, change) in turn.changes {
-                if path.is_none_or(|p| name.starts_with(p)) {
-                    files
-                        .entry(name)
-                        .and_modify(|latest| latest.before.clone_from(&change.before))
-                        .or_insert(change);
-                }
-            }
-        }
+        let mut turns = history(&store)?;
+        let start = if all {
+            0
+        } else {
+            turns.len().saturating_sub(1)
+        };
+        let files = changes(turns.drain(start..), None)?;
         let mut patch = String::new();
         for (name, change) in files {
-            if change.before == change.after {
+            if path.is_some_and(|p| !name.starts_with(p)) {
                 continue;
             }
             let name = name.display().to_string();
@@ -359,20 +356,37 @@ impl Snapshots {
         Ok(patch)
     }
 
+    pub fn has_prompt(&self, prompt: &str) -> Result<bool> {
+        Ok(history(&self.store()?)?
+            .iter()
+            .any(|t| t.prompt.as_deref() == Some(prompt)))
+    }
+
     pub fn undo(&self) -> Result<Vec<PathBuf>> {
+        self.restore_from(None)
+    }
+
+    /// Restore the selected submission and everything recorded since it. A missing
+    /// snapshot (e.g. after /undo) must never fall back to an unrelated turn.
+    pub fn undo_from(&self, prompt: &str) -> Result<Vec<PathBuf>> {
+        self.restore_from(Some(prompt))
+    }
+
+    fn restore_from(&self, prompt: Option<&str>) -> Result<Vec<PathBuf>> {
         let store = self.store()?;
         let mut turns = history(&store)?;
-        let turn = turns.pop().context("No turn to undo")?;
+        let start = match prompt {
+            None => turns.len().checked_sub(1).context("No turn to undo")?,
+            Some(id) => turns
+                .iter()
+                .position(|t| t.prompt.as_deref() == Some(id))
+                .context("No file snapshot for this prompt")?,
+        };
         let root = self.root()?;
-        ensure!(
-            turn.root == root,
-            "Undo belongs to another working directory"
-        );
-        let current = Tree::scan(&root, &self.session, |path, _| {
-            turn.changes.contains_key(path)
-        })?;
+        let changes = changes(turns.drain(start..), Some(&root))?;
+        let current = Tree::scan(&root, &self.session, |path, _| changes.contains_key(path))?;
         let mut plan = Vec::new();
-        for (path, change) in &turn.changes {
+        for (path, change) in &changes {
             ensure!(
                 path.file_name().is_some()
                     && path
@@ -401,8 +415,37 @@ impl Snapshots {
                 .with_context(|| format!("Cannot restore {}", path.display()))?;
         }
         save_history(&store, &turns)?;
-        Ok(turn.changes.into_keys().collect())
+        Ok(changes.into_keys().collect())
     }
+}
+
+// Diff shows the endpoints. Undo also requires an unbroken chain: never
+// overwrite a manual edit made between two recorded turns.
+fn changes(
+    turns: impl Iterator<Item = Turn>,
+    restore: Option<&Path>,
+) -> Result<BTreeMap<PathBuf, Change>> {
+    let mut files = BTreeMap::<PathBuf, Change>::new();
+    for turn in turns {
+        ensure!(
+            restore.is_none_or(|r| r == turn.root),
+            "Undo belongs to another working directory"
+        );
+        for (path, change) in turn.changes {
+            if let Some(prior) = files.get_mut(&path) {
+                ensure!(
+                    restore.is_none() || prior.after == change.before,
+                    "{} changed between turns. Nothing was restored.",
+                    path.display()
+                );
+                prior.after = change.after;
+            } else {
+                files.insert(path, change);
+            }
+        }
+    }
+    files.retain(|_, change| change.before != change.after);
+    Ok(files)
 }
 
 fn history(store: &Path) -> Result<Vec<Turn>> {

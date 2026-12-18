@@ -176,8 +176,8 @@ impl Session {
         Ok(prompt)
     }
 
-    fn add_message(&mut self, text: &str) -> Result<()> {
-        let first = self.history.is_empty() && self.meter.model_calls == 0;
+    fn add_message(&mut self, text: &str, snapshot: Option<String>) -> Result<()> {
+        let first = self.history.is_empty();
         let project = self.project()?;
         let trusted = self.config.project_instructions;
         let expanded = project
@@ -194,6 +194,7 @@ impl Session {
         } else {
             expanded
         };
+        self.mark_prompt(snapshot);
         self.items.push(freehand_openai::user(&message));
         self.record(Record::User { text: text.into() })
     }
@@ -208,7 +209,11 @@ impl Session {
         self.reload()?;
         let mut trace = Trace::open(&self.home, &self.id)?;
         self.merge_edit(vec![], &mut run, &mut trace)?;
-        self.add_message(text)?;
+        let snapshot = run
+            .incoming
+            .as_ref()
+            .map(|_| uuid::Uuid::new_v4().simple().to_string());
+        self.add_message(text, snapshot.clone())?;
         self.meter.status = "running".into();
         self.save()?;
         let _ = hooks::invoke(self, "on_session_start", json!({})).await;
@@ -229,7 +234,8 @@ impl Session {
         };
         let result = self.run_loop(&mut run, &mut trace).await;
         if let Some(cp) = checkpoint
-            && let Err(e) = tokio::task::spawn_blocking(move || snapshots.finish(cp)).await?
+            && let Err(e) =
+                tokio::task::spawn_blocking(move || snapshots.finish(cp, snapshot)).await?
         {
             (run.emit)(Event::Notice {
                 text: format!("Could not finish undo snapshot: {e}"),
@@ -286,7 +292,7 @@ impl Session {
             self.merge_edit(vec![], run, trace)?;
             if let Some(incoming) = &mut run.incoming {
                 while let Ok(text) = incoming.try_recv() {
-                    self.add_message(&text)?;
+                    self.add_message(&text, None)?;
                     (run.emit)(Event::Delivered { text });
                 }
             }
@@ -560,14 +566,7 @@ impl Session {
             });
             return Ok(false);
         }
-        let outputs = self.path.join("log/outputs");
-        crate::directory(&outputs)?;
-        let archive = outputs.join(format!(
-            "compaction-{:04}-{}.json",
-            self.meter.turn,
-            uuid::Uuid::new_v4().simple()
-        ));
-        crate::save(&archive, &json!({"items":old}))?;
+        let archive = self.archive("compaction", &old)?;
         trace.edit(self.meter.turn, "compaction", &old, &self.items)?;
         self.save()?;
         (run.emit)(Event::Compaction {
@@ -666,7 +665,7 @@ impl Session {
             self.reload()?;
             self.read_edit()?;
             let text = format!("I ran this command:\n$ {command}\n{result}");
-            self.add_message(&text)?;
+            self.add_message(&text, None)?;
             self.save()?;
         }
         Ok(result)

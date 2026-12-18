@@ -1,0 +1,180 @@
+use super::*;
+
+/// User prompts, model calls and file checkpoints don't advance in lockstep.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub(crate) struct Point {
+    history: usize,
+    items: usize,
+    context: u64,
+    snapshot: Option<String>,
+    archive: Option<String>,
+}
+
+impl Session {
+    pub(crate) fn mark_prompt(&mut self, snapshot: Option<String>) {
+        self.meter.rewind.push(Point {
+            history: self.history.len(),
+            items: self.items.len(),
+            context: self.meter.last_context_tokens,
+            snapshot,
+            archive: None,
+        });
+    }
+
+    // Only infer boundaries for older sessions if *all* user messages match.
+    pub(super) fn recover_points(&mut self) {
+        if !self.meter.rewind.is_empty() {
+            return;
+        }
+        let mut users = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v["role"] == "user");
+        let mut points = Vec::new();
+        for (history, record) in self.history.iter().enumerate() {
+            let Record::User { .. } = record else {
+                continue;
+            };
+            let Some((items, item)) = users.next() else {
+                return;
+            };
+            if item_record(item).as_ref() != Some(record) {
+                return;
+            }
+            points.push(Point {
+                history,
+                items,
+                ..Point::default()
+            });
+        }
+        if users.next().is_none() {
+            self.meter.rewind = points;
+        }
+    }
+
+    // Reuse the compaction archive for every prompt whose prefix it contains.
+    pub(crate) fn archive(&mut self, kind: &str, old: &[Value]) -> Result<PathBuf> {
+        let data = encode(&Transcript { items: old })?;
+        let name = format!("{kind}-{:04}-{}", self.meter.turn, digest(&data));
+        let path = self.archive_path(&name)?;
+        write(&path, &data)?;
+        for p in &mut self.meter.rewind {
+            if p.items > 0 && p.archive.is_none() {
+                p.archive = Some(name.clone());
+            }
+        }
+        Ok(path)
+    }
+
+    fn archive_path(&self, name: &str) -> Result<PathBuf> {
+        ensure!(valid_id(name), "Invalid transcript archive");
+        let dir = self.path.join("log/outputs");
+        directory(&dir)?;
+        Ok(dir.join(format!("{name}.json")))
+    }
+
+    pub(super) fn replace_items(&mut self, items: Vec<Value>) -> Result<Vec<Value>> {
+        let old = std::mem::take(&mut self.items);
+        if let Some(p) = self.meter.rewind.last()
+            && p.archive.is_none()
+            && items.get(..p.items) != old.get(..p.items)
+            && let Err(e) = self.archive("edit", &old)
+        {
+            self.items = old;
+            return Err(e);
+        }
+        self.items = items;
+        Ok(old)
+    }
+
+    pub(super) fn copy_archives(&self, dest: &Self) -> Result<()> {
+        for name in self.meter.rewind.iter().filter_map(|p| p.archive.as_ref()) {
+            let target = dest.archive_path(name)?;
+            if !target.try_exists()? {
+                fs::copy(self.archive_path(name)?, target)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prompts(&self) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+        (1..=self.meter.rewind.len()).filter_map(|n| self.prompt_at(n).map(|(_, text)| (n, text)))
+    }
+
+    fn prompt_at(&self, number: usize) -> Option<(&Point, &str)> {
+        let point = self.meter.rewind.get(number.checked_sub(1)?)?;
+        let Record::User { text } = self.history.get(point.history)? else {
+            return None;
+        };
+        Some((point, text))
+    }
+
+    pub fn rewind_options(&self, number: usize) -> Result<(&str, bool)> {
+        let (point, text) = self.prompt_at(number).context("No such prompt")?;
+        let files = point
+            .snapshot
+            .as_ref()
+            .is_some_and(|id| self.snapshots().has_prompt(id).unwrap_or(false));
+        Ok((text, files))
+    }
+
+    pub fn rewind(
+        &mut self,
+        number: usize,
+        conversation: bool,
+        files: bool,
+    ) -> Result<(String, usize)> {
+        let _guard = self.lock()?;
+        let mut next = Self::open(&self.home, &self.id)?;
+        ensure!(
+            next.meter.transcript_sha == self.meter.transcript_sha && next.history == self.history,
+            "This session changed. Use /resume before rewinding."
+        );
+        let (point, text) = self.prompt_at(number).context("No such prompt")?;
+        let draft = text.to_owned();
+        if conversation {
+            ensure!(
+                next.meter.transcript_sha.is_empty()
+                    || digest(&fs::read(next.path.join("transcript.json"))?)
+                        == next.meter.transcript_sha,
+                "The transcript has unsent edits. Resolve them before rewinding."
+            );
+            if let Some(name) = &point.archive {
+                let bytes = fs::read(self.archive_path(name)?)?;
+                ensure!(
+                    name.ends_with(&digest(&bytes)),
+                    "Damaged transcript archive"
+                );
+                next.items = parse_items(&bytes)?;
+            }
+            ensure!(
+                point.items <= next.items.len(),
+                "Missing transcript before this prompt"
+            );
+            next.items.truncate(point.items);
+            next.history.truncate(point.history);
+            next.meter.rewind.truncate(number - 1);
+            next.meter.last_context_tokens = point.context;
+            next.meter.extra.remove("compaction_usage");
+        }
+        // A blocked file restore must leave the conversation intact.
+        let count = if files {
+            let id = point
+                .snapshot
+                .as_deref()
+                .context("No file snapshot for this prompt")?;
+            self.snapshots().undo_from(id)?.len()
+        } else {
+            0
+        };
+        if conversation {
+            if next.history.is_empty() {
+                next.clear_task(&draft)?;
+            }
+            next.save_history()?;
+            *self = next;
+        }
+        Ok((draft, count))
+    }
+}

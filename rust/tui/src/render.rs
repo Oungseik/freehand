@@ -355,11 +355,15 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     let title = match &m.kind {
         Kind::Commands => "Commands",
         Kind::Files(_) => "Files",
+        Kind::Pick(cmd) if cmd == "rewind" => "Rewind to prompt",
         Kind::Pick(cmd) => cmd,
+        Kind::Confirm { title, .. } => title,
         Kind::Find => "Find in conversation",
         Kind::History => "Input history",
     };
-    let hint = if m.completing() {
+    let hint = if matches!(m.kind, Kind::Confirm { .. }) {
+        "↑↓ select   Enter confirm   Esc cancel"
+    } else if m.completing() {
         "↑↓ select   Tab complete   Esc close"
     } else {
         "↑↓ select   Enter choose   Esc close"
@@ -368,7 +372,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
         title.bold().fg(p.accent),
         format!("  {}", m.query).into(),
     ]);
-    if !m.completing() {
+    if !m.completing() && !matches!(m.kind, Kind::Confirm { .. }) {
         input_cursor(frame, area, heading.width(), 0);
     }
     pair(frame, row(area, 0), heading, Line::from(hint).fg(p.dim));
@@ -391,7 +395,10 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
         let active = m.selected == start + i;
         let prompt = if active { "› " } else { "  " };
         let mut line = Line::from(vec![prompt.fg(p.accent), name.replace('\n', " ").into()]);
-        if !detail.is_empty() {
+        if !detail.is_empty()
+            && (!matches!(m.kind, Kind::Confirm { .. })
+                || label_width + detail.width() + 5 <= usize::from(area.width))
+        {
             line.push_span(" ".repeat(label_width.saturating_sub(name.width()) + 3));
             line.push_span(detail.replace('\n', " ").fg(p.dim));
         }
@@ -402,7 +409,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
 }
 
-const SHORTCUTS: [&str; 9] = [
+const SHORTCUTS: [&str; 10] = [
     "Enter    Send          Alt-Enter    New line",
     "Ctrl-U   Delete back to start of line",
     "Ctrl-J/N Next in menu  Ctrl-K/P     Previous in menu",
@@ -411,6 +418,7 @@ const SHORTCUTS: [&str; 9] = [
     "Ctrl-F   Find in chat  End          Jump to latest",
     "Ctrl-O   Tool output   Ctrl-G       Open editor",
     "Alt-P    Model         Ctrl-L       Redraw",
+    "Esc Esc  Rewind with an empty draft",
     "Esc      Stop/close    Ctrl-D       Quit",
 ];
 

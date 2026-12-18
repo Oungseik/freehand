@@ -1,3 +1,5 @@
+pub(crate) mod rewind;
+
 use crate::{
     Config, Home, Meter, context::Project, directory, encode, lock, read_json, save, write,
 };
@@ -25,7 +27,7 @@ pub struct Summary {
     pub meter: Meter,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record {
     User {
@@ -78,6 +80,11 @@ fn matches_file(path: &Path, data: &[u8]) -> bool {
         let part = &mut buf[..chunk.len()];
         file.read_exact(part).is_ok() && part == chunk
     })
+}
+
+#[derive(Serialize)]
+struct Transcript<'a> {
+    items: &'a [Value],
 }
 
 fn parse_items(bytes: &[u8]) -> Result<Vec<Value>> {
@@ -299,8 +306,9 @@ impl Session {
             }
             records
         } else {
-            history_from_items(&self.items)
+            self.items.iter().filter_map(item_record).collect()
         };
+        self.recover_points();
         Ok(())
     }
 
@@ -329,18 +337,33 @@ impl Session {
         Project::load(&self.home, &self.config.workdir)
     }
 
+    fn title(name: &str) -> String {
+        name.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(100)
+            .collect()
+    }
+
+    fn clear_task(&self, original: &str) -> Result<()> {
+        let path = self.path.join("session.json");
+        let mut data = read_json(&path)?;
+        if data["title"] == Self::title(original) {
+            data["title"] = Value::Null;
+            save(&path, &data)?;
+        }
+        match fs::remove_file(self.path.join("task.md")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn rename(&self, name: &str) -> Result<()> {
         ensure!(!name.trim().is_empty(), "A session name is required");
         let path = self.path.join("session.json");
         let mut data = read_json(&path)?;
-        data["title"] = json!(
-            name.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(100)
-                .collect::<String>()
-        );
+        data["title"] = json!(Self::title(name));
         save(&path, &data)
     }
 
@@ -355,23 +378,33 @@ impl Session {
             &new.path.join("prompt.md"),
             &fs::read(self.path.join("prompt.md"))?,
         )?;
+        source.copy_archives(&new)?;
         new.items = source.items;
         new.meter = Meter {
             session_id: new.meter.session_id,
             ..source.meter
         };
-        new.meter.status = "idle".into();
-        new.meter.transcript_edit_pending = false;
-        new.save()?;
-        for record in source.history {
-            new.record(record)?;
-        }
+        new.history = source.history;
+        new.save_history()?;
         let title = read_json(&self.path.join("session.json"))?;
         new.rename(&format!(
             "{} (fork)",
             title["title"].as_str().unwrap_or("Session")
         ))?;
         Ok(new)
+    }
+
+    // Fork and rewind both replace a session's entire visible conversation.
+    fn save_history(&mut self) -> Result<()> {
+        let mut messages = Vec::new();
+        for record in &self.history {
+            writeln!(messages, "{}", serde_json::to_string(record)?)?;
+        }
+        self.meter.status = "idle".into();
+        self.meter.transcript_edit_pending = false;
+        self.meter.finish_summary = None;
+        self.save()?;
+        write(&self.path.join("messages.jsonl"), &messages)
     }
 
     pub(crate) fn record(&mut self, record: Record) -> Result<()> {
@@ -391,10 +424,6 @@ impl Session {
     }
 
     pub(crate) fn save(&mut self) -> Result<()> {
-        #[derive(Serialize)]
-        struct Transcript<'a> {
-            items: &'a [Value],
-        }
         let data = encode(&Transcript { items: &self.items })?;
         let sha = digest(&data);
         let persist = |name: &str| {
@@ -417,9 +446,10 @@ impl Session {
     }
 
     pub(crate) fn restore(&mut self) -> Result<()> {
-        self.items = parse_items(&fs::read(
+        let replacement = parse_items(&fs::read(
             self.path.join(".state/transcript.last_good.json"),
         )?)?;
+        self.replace_items(replacement)?;
         self.meter.transcript_edit_pending = false;
         Ok(())
     }
@@ -434,7 +464,7 @@ impl Session {
             return Ok(None);
         }
         let replacement = parse_items(&bytes)?;
-        let before = std::mem::replace(&mut self.items, replacement);
+        let before = self.replace_items(replacement)?;
         self.meter.transcript_edits += 1;
         self.meter.transcript_edit_pending = true;
         Ok(Some(before))
@@ -466,35 +496,30 @@ impl Session {
     }
 }
 
-fn history_from_items(items: &[Value]) -> Vec<Record> {
-    items
-        .iter()
-        .filter_map(|item| {
-            let content = &item["content"];
-            let text = match content {
-                Value::String(s) => s.clone(),
-                Value::Array(v) => v
-                    .iter()
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => return None,
-            };
-            if text.is_empty() || text.starts_with("[harness]") {
-                return None;
-            }
-            match item["role"].as_str()? {
-                "user" => Some(Record::User {
-                    text: text
-                        .split_once("</context>\n\n")
-                        .map_or(text.as_str(), |(_, s)| s)
-                        .into(),
-                }),
-                "assistant" => Some(Record::Assistant { text }),
-                _ => None,
-            }
-        })
-        .collect()
+fn item_record(item: &Value) -> Option<Record> {
+    let content = &item["content"];
+    let text = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(v) => v
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    if text.is_empty() || text.starts_with("[harness]") {
+        return None;
+    }
+    match item["role"].as_str()? {
+        "user" => Some(Record::User {
+            text: text
+                .split_once("</context>\n\n")
+                .map_or(text.as_str(), |(_, s)| s)
+                .into(),
+        }),
+        "assistant" => Some(Record::Assistant { text }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -176,6 +176,109 @@ async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
     tty.quit().await
 }
 
+#[tokio::test]
+async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("Plan storage\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    socket.request().await?;
+    socket.answer("Which database?").await?;
+    tty.expect(&["Which database?", "Ask anything"])?;
+    tty.send("Use Postgres\r")?;
+    socket.request().await?;
+    socket.bash("echo postgres > database").await?;
+    socket.request().await?;
+    socket.answer("Created database").await?;
+    tty.expect(&["Created database", "Ask anything"])?;
+    tty.send("Add indexes\r")?;
+    socket.request().await?;
+    socket.answer("Indexed").await?;
+    tty.expect(&["Indexed", "Ask anything"])?;
+
+    let database = sandbox.project.join("database");
+    fs::write(&database, "manual change")?;
+    tty.send("/rewind\r")?;
+    tty.expect(&["Rewind to prompt", "Add indexes"])?;
+    tty.send("postgres\r")?;
+    tty.expect(&["Conversation only", "Conversation and files", "Files only"])?;
+    tty.send("\x1b[B\r")?;
+    tty.expect(&["Nothing was restored", "Indexed"])?;
+    assert_eq!(fs::read_to_string(&database)?, "manual change");
+    fs::write(&database, "postgres\n")?;
+    tty.send("/rewind 2\r")?;
+    tty.expect(&["Rewind before #2: Use Postgres"])?;
+    tty.send("\x1b[B\r")?;
+    tty.expect(&["Which database?", "Use Postgres", "Rewound"])?;
+    assert!(!database.exists());
+    tty.send("\x15Use SQLite\r")?;
+    let input = socket.replay().await?["input"].to_string();
+    for keep in ["Plan storage", "Which database?", "Use SQLite"] {
+        assert!(input.contains(keep), "{input}");
+    }
+    for drop in [
+        "Postgres",
+        "function_call",
+        "Created database",
+        "Add indexes",
+        "Indexed",
+    ] {
+        assert!(!input.contains(drop), "{input}");
+    }
+    socket.bash("echo sqlite > database").await?;
+    socket.request().await?;
+    socket.answer("Ready").await?;
+    tty.expect(&["Ready", "Ask anything"])?;
+    tty.quit().await?;
+
+    let mut cmd = issuer.cli(&sandbox);
+    cmd.arg("-c");
+    let mut tty = terminal::Terminal::start(cmd, 48, 16)?;
+    tty.expect(&["Which database?", "Use SQLite", "Ready"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["Esc again to rewind"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["Rewind to prompt", "Use SQLite"])?;
+    tty.send("\r")?;
+    tty.expect(&["Conversation only"])?;
+    tty.send("\r")?;
+    tty.expect(&["Rewound", "Use SQLite"])?;
+    assert_eq!(fs::read_to_string(&database)?, "sqlite\n");
+    tty.send(" instead\r")?;
+    let mut resumed = Responses::connect(&issuer).await?;
+    let request = resumed.request().await?;
+    let input = request["input"].to_string();
+    assert!(
+        input.contains("Use SQLite instead") && !input.contains("Ready"),
+        "{input}"
+    );
+    resumed.answer("Confirmed").await?;
+    tty.expect(&["Confirmed", "Ask anything"])?;
+    tty.send("/rewind 1\r")?;
+    tty.expect(&["Rewind before #1", "Files only"])?;
+    tty.send("\x1b[B\x1b[B\r")?;
+    tty.expect(&["Restored 1 file", "Confirmed"])?;
+    assert!(!database.exists());
+    tty.send("/rewind 1\r")?;
+    tty.expect(&["No file snapshot"])?;
+    tty.send("\r")?;
+    tty.expect(&["Rewound", "Plan storage"])?;
+    tty.send("\x15New task\r")?;
+    let fresh = resumed.replay().await?;
+    let items = fresh["input"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let text = items[0]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("<context>") && text.ends_with("New task"));
+    resumed.answer("All done").await?;
+    tty.expect(&["All done", "Ask anything"])?;
+    tty.quit().await
+}
+
 async fn refresh_and_resume(sandbox: &Sandbox, issuer: &mut Issuer) -> Result<()> {
     let child = issuer
         .cli(sandbox)
@@ -185,7 +288,7 @@ async fn refresh_and_resume(sandbox: &Sandbox, issuer: &mut Issuer) -> Result<()
     let mut socket = Responses::connect(issuer).await?;
     let first = socket.request().await?;
     assert!(first["input"].to_string().contains("Test tool handling"));
-    socket.bash().await?;
+    socket.bash("printf fixture-result").await?;
     let next = socket.request().await?;
     let items = next["input"].as_array().unwrap();
     assert_eq!(items[0]["type"], "function_call_output");

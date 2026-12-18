@@ -322,6 +322,17 @@ fn shell_edits_context_and_resume_keeps_the_unedited_history() {
     assert!(req[1]["input"].to_string().contains("[harness] turn 1"));
     assert!(req[2]["input"].to_string().contains("next request"));
     assert!(!req[3]["input"].to_string().contains("local-canary"));
+
+    // A later /context edit may replace the entire model transcript. Rewind
+    // should still restore the context that was active before "next request".
+    let home = freehand_core::Home(sandbox.home.clone());
+    let session = freehand_core::Session::open(&home, id).unwrap();
+    fs::write(dir.join("transcript.json"), r#"{"items":[]}"#).unwrap();
+    let mut edited = session.fork().unwrap();
+    assert!(edited.items.is_empty());
+    edited.rewind(2, true, false).unwrap();
+    assert_eq!(edited.items[0]["content"], "edited");
+    assert!(!json!(edited.items).to_string().contains("next request"));
 }
 
 #[test]
@@ -523,6 +534,22 @@ fn compaction_uses_a_tool_free_request_and_archives_history() {
     let archive = fs::read_to_string(archived["archive"].as_str().unwrap()).unwrap();
     assert!(archive.contains("first answer"));
     assert_eq!(events.last().unwrap()["usage"]["model_calls"], 3);
+
+    // A fork must own its pre-summary rewind points, not reference the source.
+    let home = freehand_core::Home(sandbox.home.clone());
+    let id = events[0]["id"].as_str().unwrap();
+    let session = freehand_core::Session::open(&home, id).unwrap();
+    let mut fork = session.fork().unwrap();
+    home.trash(id).unwrap();
+    fork.rewind(2, true, false).unwrap();
+    let reopened = freehand_core::Session::open(&home, &fork.id).unwrap();
+    let restored = json!(reopened.items).to_string();
+    assert!(restored.contains("first answer") && !restored.contains("<summary>"));
+    assert!(!reopened.export(false).contains("keep going"));
+    assert_eq!(
+        reopened.meter.model_calls, 3,
+        "rewind must not refund usage"
+    );
 }
 
 #[test]

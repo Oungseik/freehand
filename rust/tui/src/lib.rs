@@ -73,6 +73,14 @@ pub enum Update {
         command: String,
         options: Vec<(String, String)>,
     },
+    Confirm {
+        title: String,
+        choices: Vec<(&'static str, &'static str, Action)>,
+    },
+    Rewound {
+        view: View,
+        draft: String,
+    },
     Edit {
         path: PathBuf,
     },
@@ -87,8 +95,15 @@ pub enum Update {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Submit(String),
+    Rewind {
+        number: usize,
+        conversation: bool,
+        files: bool,
+    },
     Trust(bool),
-    AccountChanged { login: bool },
+    AccountChanged {
+        login: bool,
+    },
     Cancel,
     Quit,
 }
