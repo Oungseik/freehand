@@ -14,5 +14,5 @@ the connection. An evicted response ID triggers one full submission without that
 
 The [CLI tests](../../tests/cli.rs) compare the WebSocket frames with recorded trace
 requests and ensure recovery does not rerun a completed command. The [OAuth smoke
-test](../oauth-smoke.py) checks browser sign-in, model discovery and a WebSocket
+tests](../../tests/smoke.rs) check browser sign-in, model discovery and a WebSocket
 upgrade against a loopback issuer with short-lived signed test credentials.

@@ -1,0 +1,252 @@
+//! End-to-end checks with a real terminal and a loopback ChatGPT issuer.
+#![cfg(target_os = "linux")]
+#![feature(process_setsid)]
+
+#[path = "smoke/issuer.rs"]
+mod issuer;
+#[path = "smoke/responses.rs"]
+mod responses;
+#[path = "support/sandbox.rs"]
+mod sandbox;
+#[path = "smoke/terminal.rs"]
+mod terminal;
+
+use anyhow::Result;
+use freehand_core::read_json;
+use issuer::{Issuer, assert_no_secrets};
+use responses::Responses;
+use sandbox::Sandbox;
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use tokio::{
+    process::{Child, Command},
+    time::timeout,
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn command(sandbox: &Sandbox) -> Command {
+    let mut cmd = Command::from(sandbox.cmd());
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+#[tokio::test]
+async fn terminal_trust_skills_and_editor() -> Result<()> {
+    for (answer, trust, description) in [
+        ("y", "trusted", "Project review"),
+        ("n", "untrusted", "Personal review"),
+    ] {
+        let sandbox = Sandbox::new();
+        fs::write(sandbox.project.join("AGENTS.md"), "Offline terminal test\n")?;
+        for (base, label) in [
+            (sandbox.dir.path(), "Personal review"),
+            (sandbox.project.as_path(), "Project review"),
+        ] {
+            let skill = base.join(".agents/skills/review-sample");
+            fs::create_dir_all(&skill)?;
+            fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: review-sample\ndescription: {label}\n---\n"),
+            )?;
+        }
+
+        // Leave the editor running while we inspect the terminal handed to it.
+        let mut cmd = command(&sandbox);
+        cmd.env(
+            "EDITOR",
+            r#"bash -c '
+            IFS= read -r -d "" draft < "$1"
+            [[ "$draft" == "first
+second" ]] || exit 1
+            echo editing-draft
+            IFS= read -r replacement
+            printf %s "$replacement" > "$1"
+        ' editor"#,
+        );
+        let mut tty = terminal::Terminal::start(cmd, 90, 26)?;
+        tty.expect(&["Trust this folder?", "No sandbox"])?;
+        tty.send(answer)?;
+        tty.expect(&["Ask anything"])?;
+        tty.resize(38, 12)?;
+        tty.expect(&["Freehand", "Ask anything"])?;
+        tty.send("\x1b[200~first\nsecond\x1b[201~\x07")?;
+        tty.expect_editor()?;
+        tty.send("editor-ready\n")?;
+        tty.expect(&["editor-ready"])?;
+        tty.send("\x03")?;
+        tty.expect(&["Ask anything"])?;
+        tty.resize(90, 70)?;
+        tty.expect(&["Freehand", "/ commands"])?;
+        tty.send("/")?;
+        tty.expect(&["Commands"])?;
+        tty.send("help\r")?;
+        tty.expect(&["/quit"])?;
+        tty.send("/skills\r")?;
+        tty.expect(&[description])?;
+        tty.quit().await?;
+
+        let config = read_json(&sandbox.home.join("config.json"))?;
+        assert_eq!(config["projects"][sandbox.project.to_str().unwrap()], trust);
+    }
+    Ok(())
+}
+
+async fn finish(child: Child, success: bool) -> Result<(String, String)> {
+    let output = timeout(WAIT, child.wait_with_output()).await??;
+    assert_no_secrets(&output.stdout);
+    assert_no_secrets(&output.stderr);
+    let err = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.success(), success, "{err}");
+    Ok((String::from_utf8(output.stdout)?, err))
+}
+
+#[tokio::test]
+async fn rejects_invalid_id_tokens() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    for fault in ["nonce", "iss", "aud", "exp", "signature"] {
+        issuer.login(&sandbox, true, Some(fault)).await?;
+        assert!(
+            !sandbox.home.join("auth.json").exists(),
+            "saved identity with invalid {fault}"
+        );
+    }
+    Ok(())
+}
+
+fn check_files(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            check_files(&entry.path())?;
+        } else if kind.is_file() {
+            assert_no_secrets(&fs::read(entry.path())?);
+        }
+    }
+    Ok(())
+}
+
+async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
+    let mut tty = terminal::Terminal::start(issuer.cli(sandbox), 115, 32)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["plan-model", "ChatGPT plan"])?;
+    tty.send("/model\r")?;
+    issuer.catalog().await?;
+    tty.expect(&["ChatGPT fixture"])?;
+    tty.send("\r")?;
+    tty.expect(&["plan-model"])?;
+    tty.send("First user turn\r")?;
+    let mut socket = Responses::connect(issuer).await?;
+    let first = socket.request().await?;
+    assert!(first["input"].to_string().contains("First user turn"));
+    socket.answer("Acknowledged").await?;
+    tty.expect(&["Acknowledged", "Ask anything"])?;
+    tty.send("Next user turn\r")?;
+    let next = socket.request().await?;
+    let input = next["input"].to_string();
+    assert!(input.contains("Next user turn") && !input.contains("First user turn"));
+    socket.answer("Continued").await?;
+    tty.expect(&["Continued", "Ask anything"])?;
+    tty.quit().await
+}
+
+async fn refresh_and_resume(sandbox: &Sandbox, issuer: &mut Issuer) -> Result<()> {
+    let child = issuer
+        .cli(sandbox)
+        .args(["-p", "Test tool handling"])
+        .spawn()?;
+    issuer.reject_and_refresh().await?;
+    let mut socket = Responses::connect(issuer).await?;
+    let first = socket.request().await?;
+    assert!(first["input"].to_string().contains("Test tool handling"));
+    socket.bash().await?;
+    let next = socket.request().await?;
+    let items = next["input"].as_array().unwrap();
+    assert_eq!(items[0]["type"], "function_call_output");
+    assert_eq!(items[0]["call_id"], "demo");
+    assert!(
+        items[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("fixture-result")
+    );
+    assert!(!next["input"].to_string().contains("opaque"));
+    assert!(items.iter().all(|i| i.get("id").is_none()));
+    socket.answer("Completed").await?;
+    let (out, err) = finish(child, true).await?;
+    assert_eq!(out.trim(), "Completed");
+    assert!(err.contains("ChatGPT plan"));
+
+    let child = issuer
+        .cli(sandbox)
+        .args(["-c", "-p", "Follow up"])
+        .spawn()?;
+    let mut resumed = Responses::connect(issuer).await?;
+    let request = resumed.request().await?;
+    let items = request["input"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["encrypted_content"] == "opaque"));
+    assert!(items.iter().any(|i| i["phase"] == "final_answer"));
+    assert!(
+        items
+            .iter()
+            .any(|i| i["namespace"] == "freehand" && i["call_id"] == "demo")
+    );
+    assert!(items.iter().all(|i| i.get("id").is_none()));
+    resumed.answer("Resumed").await?;
+    assert_eq!(finish(child, true).await?.0.trim(), "Resumed");
+    check_files(&sandbox.home.join("trace"))?;
+    check_files(&sandbox.home.join("sessions"))
+}
+
+#[tokio::test]
+async fn chatgpt_plan_login_websocket_and_logout() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let auth = sandbox.home.join("auth.json");
+    let host = issuer.login(&sandbox, true, None).await?;
+    assert_eq!(fs::metadata(&auth)?.permissions().mode() & 0o777, 0o600);
+    let store = read_json(&auth)?;
+    assert_eq!(store["active"], "tester");
+    assert_eq!(store["accounts"]["tester"]["plan_usage"], true);
+    let config = read_json(&sandbox.home.join("config.json"))?;
+    assert_eq!(config["auth"], "chatgpt");
+    assert_eq!(config["model"], "plan-model");
+
+    let status = issuer.cli(&sandbox).arg("status").spawn()?;
+    assert!(finish(status, true).await?.0.contains("Using ChatGPT plan"));
+    let models = issuer.cli(&sandbox).arg("models").spawn()?;
+    issuer.catalog().await?;
+    assert_eq!(finish(models, true).await?.0.trim(), "plan-model");
+    let check = issuer.cli(&sandbox).arg("check").spawn()?;
+    Responses::connect(&issuer).await?.check().await?;
+    assert!(finish(check, true).await?.0.trim().ends_with("OK"));
+    timeout(WAIT, interactive(&sandbox, &issuer)).await??;
+    timeout(WAIT, refresh_and_resume(&sandbox, &mut issuer)).await??;
+
+    let logout = issuer.cli(&sandbox).arg("logout").spawn()?;
+    issuer.revoke().await?;
+    finish(logout, true).await?;
+    let status = issuer.cli(&sandbox).arg("status").spawn()?;
+    assert!(
+        finish(status, false)
+            .await?
+            .0
+            .contains("fallback is disabled")
+    );
+    for args in [
+        &["-c", "-p", "No key fallback"][..],
+        &["-p", "No key fallback"][..],
+    ] {
+        let child = issuer.cli(&sandbox).args(args).spawn()?;
+        assert!(finish(child, false).await?.1.contains("freehand login"));
+    }
+    let account = &read_json(&auth)?["accounts"]["tester"];
+    assert_eq!(account["client_id"], issuer::CLIENT);
+    for key in ["refresh_token", "access_token", "id_token", "expires_at"] {
+        assert!(account.get(key).is_none());
+    }
+    assert_eq!(issuer.login(&sandbox, false, None).await?, host);
+    Ok(())
+}

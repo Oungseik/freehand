@@ -1,7 +1,11 @@
 //! Exercise the actual binary. All endpoints and user files are local to each test.
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
+use sandbox::Sandbox;
 use serde_json::{Value, json};
 use std::{
-    env, fs,
+    fs,
     io::Write,
     net::TcpListener,
     os::unix::fs::PermissionsExt,
@@ -10,34 +14,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
 
-struct Sandbox {
-    dir: TempDir,
-    project: PathBuf,
-    home: PathBuf,
-}
 impl Sandbox {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        let home = dir.path().join("home");
-        fs::create_dir(&project).unwrap();
-        fs::create_dir(&home).unwrap();
-        Self { dir, project, home }
-    }
-    fn cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand"));
-        cmd.env_clear()
-            .env("HOME", self.dir.path())
-            .env("FREEHAND_HOME", &self.home)
-            .env("PATH", env::var_os("PATH").unwrap())
-            .current_dir(&self.project);
-        if let Ok(issuer) = fs::read_to_string(self.dir.path().join("issuer")) {
-            cmd.env("FREEHAND_AUTH_BASE", issuer);
-        }
-        cmd
-    }
     fn run(&self, args: &[&str]) -> Output {
         let output = self.cmd().args(args).output().unwrap();
         assert!(

@@ -204,17 +204,21 @@ for the reference revision, offline comparisons and remaining differences.
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo build --locked
-python3 rust/pty-smoke.py target/debug/freehand
-python3 rust/oauth-smoke.py target/debug/freehand
 ```
 
-The optional Python scripts exercise the binary with local fixtures. The OAuth fixture
-uses the OpenSSL command line from `nix develop` to sign temporary test tokens. The comparison
-below requires the reference checkout and its Python dependencies. Run it
+On Linux, `cargo test` builds the CLI and runs the [smoke tests](tests/smoke.rs)
+in temporary homes. They use a pseudo-terminal and a local server that signs test
+tokens and simulates ChatGPT responses. Run just these tests with
+`cargo test --locked --test smoke`. No Python interpreter, OpenSSL command
+or ChatGPT account is required.
+
+### Optional comparison with Microsoft FreeHand
+
+Only the comparison needs Microsoft's checkout and its Python dependencies. Run it
 inside `nix develop` and set `PYTHON` to the reference virtual environment's interpreter.
 
 ```sh
+cargo build --locked
 PYTHON=/path/to/venv/bin/python rust/compare.sh /path/to/FreeHand target/debug/freehand
 ```
 

@@ -42,12 +42,13 @@ which changes to bring to the Linux CLI.
   and MCP lists, empty stdin and unknown sessions. The old gateway and missing-key
   cases have intentionally changed. Binary tests now check rejection of provider,
   endpoint and key options, and require ChatGPT sign-in even with a key present.
-- [pty-smoke.py](pty-smoke.py) exercised trusted and untrusted directories in a Linux
-  pseudo-terminal. [oauth-smoke.py](oauth-smoke.py) exercised signed OAuth tokens,
-  rejection of invalid signatures and claims, account-specific model selection in
+- The [Rust smoke tests](../tests/smoke.rs) run under Cargo. A Linux pseudo-terminal
+  exercises trusted and untrusted directories, resizing, paste, editor handoff and
+  terminal restoration. A [loopback issuer](../tests/smoke/issuer.rs) tests signed
+  OAuth tokens, invalid signatures and claims, account-specific model selection in
   Ratatui, consecutive user turns, a 401 refresh, incremental Bash results, full
-  context on resume and logout. It checked
-  that a configured API key stayed unused. No live provider or real account was used.
+  context on resume and logout. The tests check that a configured API key stays
+  unused. No live provider or real account is involved.
 
 The whole-app analyzer grouped the Python package into one blocked unit because of
 dynamic imports, shared state and a dependency cycle. The comparison records stay in

@@ -67,4 +67,13 @@ debug = "line-tables-only"
 rustflags = ["-Zunstable-options", "--jobs-frontend=0"]
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rsa = { version = "0.9", features = ["sha2"] }
+rustix = { version = "1", features = ["event", "process", "pty", "termios"] }
+serde_urlencoded = "0.7"
+sha2.workspace = true
+tokio-tungstenite.workspace = true
 tungstenite = "0.29"
+vt100 = "0.16"
