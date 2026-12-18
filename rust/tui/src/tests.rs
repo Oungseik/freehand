@@ -45,13 +45,14 @@ fn mouse(kind: MouseEventKind, row: u16) -> MouseEvent {
     }
 }
 
-fn click(app: &mut State, screen: &str, label: &str) {
+fn click(app: &mut State, screen: &str, label: &str) -> usize {
     let row = screen
         .lines()
         .position(|line| line.contains(label))
         .unwrap();
     app.mouse(mouse(MouseEventKind::Down(MouseButton::Left), row as u16));
     app.mouse(mouse(MouseEventKind::Up(MouseButton::Left), row as u16));
+    row
 }
 
 fn screen(state: &mut State, width: u16, height: u16) -> String {
@@ -304,7 +305,7 @@ fn click_toggles_only_the_selected_tool_even_on_a_wrapped_description() {
 }
 
 #[test]
-fn opening_a_long_result_near_the_bottom_reveals_its_start_not_its_tail() {
+fn toggling_a_long_result_near_the_bottom_keeps_the_title_in_place() {
     let mut app = demo();
     app.update(Update::Append(Entry::Notice("earlier\n".repeat(10))));
     app.update(Update::Append(Entry::Tool {
@@ -313,13 +314,18 @@ fn opening_a_long_result_near_the_bottom_reveals_its_start_not_its_tail() {
         result: (1..=50).map(|n| format!("{n}\n")).collect::<String>() + "[exit 0]",
     }));
     let folded = screen(&mut app, 48, 14);
-    click(&mut app, &folded, "List numbers");
+    let row = click(&mut app, &folded, "▸ List numbers");
     let open = screen(&mut app, 48, 14);
     assert!(
-        open.contains("List numbers") && open.contains("│ 1"),
+        open.lines().nth(row).unwrap().contains("▾ List numbers"),
         "{open}"
     );
-    click(&mut app, &open, "List numbers");
+
+    app.mouse(mouse(MouseEventKind::ScrollDown, 3));
+    assert!(screen(&mut app, 48, 14).contains("│ 1"));
+    app.mouse(mouse(MouseEventKind::ScrollUp, 3));
+    let back = screen(&mut app, 48, 14);
+    click(&mut app, &back, "List numbers");
     assert_eq!(screen(&mut app, 48, 14), folded);
 }
 

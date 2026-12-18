@@ -358,17 +358,6 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
         total += msg.paragraph.line_count(area.width) + 1;
         scroll.ends.push(total);
     }
-    if let Some(id) = scroll.reveal.take() {
-        // Move just enough to show the result, never past the clicked title.
-        let index = match id {
-            ToolId::History(i) => i,
-            ToolId::Running => scroll.ends.len() - 1,
-        };
-        let start = scroll.ends[..index].last().copied().unwrap_or(0);
-        let fit = scroll.ends[index].saturating_sub(usize::from(area.height));
-        let top = scroll.top.unwrap_or(scroll.bottom);
-        scroll.top = Some(top.max(fit.min(start)));
-    }
     scroll.bottom = total.saturating_sub(usize::from(area.height));
     scroll.page = area.height.saturating_sub(2).max(1) as isize;
     let top = scroll.top.unwrap_or(scroll.bottom).min(scroll.bottom);

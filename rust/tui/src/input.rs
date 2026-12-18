@@ -71,7 +71,6 @@ impl ToolFolds {
 #[derive(Default)]
 pub(crate) struct Scroll {
     pub headers: Vec<(Rect, ToolId)>,
-    pub reveal: Option<ToolId>,
     pub top: Option<usize>,
     pub jump: Option<usize>,
     pub page: isize,
@@ -487,7 +486,8 @@ impl State {
                 if let ToolId::History(index) = id {
                     self.scroll.ends.truncate(index);
                 }
-                self.scroll.reveal = Some(id);
+                // Pin the current view before the new tool height moves the bottom.
+                self.scroll.top.get_or_insert(self.scroll.bottom);
                 return true;
             }
             MouseEventKind::ScrollUp => -3,
