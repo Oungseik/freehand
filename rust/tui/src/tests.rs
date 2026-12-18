@@ -134,15 +134,47 @@ fn keyboard_paste_history_and_drafts() {
         Effect::Send(Action::Submit(expected.into()))
     );
     app.paste("draft");
+    app.attach(b"GIF89a".to_vec()).unwrap();
     press(&mut app, Up);
     assert_eq!(app.draft(), expected);
+    assert!(!screen(&mut app, 80, 24).contains("[Image"));
     press(&mut app, Down);
     assert_eq!(app.draft(), "draft");
+    assert!(screen(&mut app, 80, 24).contains("[Image #1]"));
     ctrl(&mut app, 'r');
     press(&mut app, Char('🚀'));
     press(&mut app, Enter);
     assert_eq!(app.draft(), expected);
     assert_eq!(ctrl(&mut app, 'g'), Effect::External(External::Edit(None)));
+}
+
+#[test]
+fn screenshots_stay_out_of_text_and_backspace_only_removes_the_last_at_the_start() {
+    let mut app = demo();
+    app.attach(b"GIF89aone".to_vec()).unwrap();
+    app.paste("[Image #1]x");
+    app.attach(b"GIF89atwo".to_vec()).unwrap();
+    press(&mut app, Backspace);
+    let view = screen(&mut app, 40, 10);
+    assert!(
+        view.contains("[Image #1] [Image #2]\n › [Image #1]"),
+        "{view}"
+    );
+    assert!(screen(&mut app, 20, 7).contains("[2 images]"));
+    press(&mut app, Home);
+    press(&mut app, Backspace);
+    let Effect::Send(Action::Submit(prompt)) = press(&mut app, Enter) else {
+        panic!()
+    };
+    assert_eq!(prompt.text, "[Image #1]");
+    let first = freehand_core::Attachment::new(b"GIF89aone".to_vec()).unwrap();
+    assert_eq!(prompt.images, [first]);
+    // History recalls exactly the typed text, never the screenshot.
+    press(&mut app, Up);
+    assert_eq!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Submit("[Image #1]".into()))
+    );
 }
 
 #[test]

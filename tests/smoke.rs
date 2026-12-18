@@ -176,6 +176,119 @@ async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
     tty.quit().await
 }
 
+fn clipboard_terminal(
+    sandbox: &Sandbox,
+    mut cmd: Command,
+    display: &str,
+    program: &str,
+) -> Result<terminal::Terminal> {
+    let bin = sandbox.dir.path();
+    let helper = bin.join(program);
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+case "$*" in
+    --list-types|*TARGETS*) cat "$HOME/types" ;;
+    *image/png*) cat "$HOME/clipboard" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+    cmd.env(display, "test").env(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH")?),
+    );
+    let mut tty = terminal::Terminal::start(cmd, 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    Ok(tty)
+}
+
+#[tokio::test]
+async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    let cmd = issuer.cli(&sandbox);
+    let mut tty = clipboard_terminal(&sandbox, cmd, "WAYLAND_DISPLAY", "wl-paste")?;
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let other = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let bin = sandbox.dir.path();
+    fs::write(bin.join("types"), "image/png")?;
+    let clipboard = bin.join("clipboard");
+    fs::write(&clipboard, STANDARD.decode(png)?)?;
+    tty.send("\x16\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let first = socket.request().await?;
+    let parts = &first["input"][0]["content"];
+    assert_eq!(parts[1]["type"], "input_image");
+    assert_eq!(
+        parts[1]["image_url"],
+        format!("data:image/png;base64,{png}")
+    );
+
+    // Move before the text and change the clipboard before pasting a second time.
+    tty.send("compa\x16re")?;
+    // Input after Ctrl-V is processed only when the draft owns the bytes.
+    tty.expect(&["› compare"])?;
+    fs::write(&clipboard, STANDARD.decode(other)?)?;
+    tty.send("\x01\x16\r")?;
+    tty.expect(&["Queued for the next model call"])?;
+    socket.answer("First answer").await?;
+    let next = socket.request().await?;
+    let input = next["input"].as_array().unwrap();
+    let follow = input.iter().find(|v| v["role"] == "user").unwrap();
+    assert_eq!(
+        follow["content"],
+        serde_json::json!([
+            {"type":"input_text","text":"compare"}, parts[1],
+            {"type":"input_image","image_url":format!("data:image/png;base64,{other}")}
+        ])
+    );
+    socket.answer("Second answer").await?;
+    tty.expect(&["[Image #1] [Image #2]", "Second answer", "Ask anything"])?;
+    tty.quit().await?;
+    let session = fs::read_dir(sandbox.home.join("sessions"))?
+        .next()
+        .unwrap()?
+        .path();
+    let transcript = fs::read_to_string(session.join("transcript.json"))?;
+    assert!(transcript.contains("freehand-image:") && !transcript.contains(png));
+    assert_eq!(fs::read_dir(session.join("image-blobs"))?.count(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn x11_clipboard_failures_preserve_the_draft_and_never_save_unsent_images() -> Result<()> {
+    let sandbox = Sandbox::new();
+    fs::write(
+        sandbox.home.join("config.json"),
+        r#"{"image_max_bytes":16}"#,
+    )?;
+    let bin = sandbox.dir.path();
+    let mut tty = clipboard_terminal(&sandbox, command(&sandbox), "DISPLAY", "xclip")?;
+    fs::write(bin.join("types"), "text/plain")?;
+    tty.send("keep draft\x16")?;
+    tty.expect(&["No supported image", "keep draft"])?;
+    fs::write(bin.join("types"), "text/plain\nimage/png\n")?;
+    fs::write(bin.join("clipboard"), b"\x89PNG\r\n\x1a\n much too large")?;
+    tty.send("\x16")?;
+    tty.expect(&["Image is too large", "keep draft"])?;
+    fs::write(bin.join("clipboard"), b"\x89PNG\r\n\x1a\n")?;
+    tty.send("\x16")?;
+    tty.expect(&["keep draft", "[Image #1]"])?;
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.quit().await?;
+    for dir in fs::read_dir(sandbox.home.join("sessions"))? {
+        assert!(!dir?.path().join("image-blobs").exists());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     let sandbox = Sandbox::new();

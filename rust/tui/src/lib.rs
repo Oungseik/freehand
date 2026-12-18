@@ -1,5 +1,6 @@
 //! Interactive terminal for Freehand. The controller owns the agent and all persistent state.
 
+mod clipboard;
 mod input;
 mod render;
 
@@ -20,6 +21,7 @@ use crossterm::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
+use freehand_core::Prompt;
 use input::{Effect, State};
 
 #[derive(Debug, Default)]
@@ -28,6 +30,7 @@ pub struct View {
     pub cwd: String,
     pub model: String,
     pub effort: String,
+    pub image_limit: u64,
     pub meter: String,
     pub history: Vec<Entry>,
     pub commands: Vec<(String, String)>,
@@ -87,14 +90,14 @@ pub enum Update {
     Account {
         login: bool,
     },
-    Prefill(String),
+    Prefill(Prompt),
     Theme(String),
     Quit,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    Submit(String),
+    Submit(Prompt),
     Rewind {
         number: usize,
         conversation: bool,
@@ -150,7 +153,7 @@ async fn edit(path: Option<&Path>, state: &mut State) -> Result<()> {
     ensure!(status.success(), "Editor returned {status}");
     if path.is_none() {
         let text = std::fs::read_to_string(target)?;
-        state.prefill(text.trim_end_matches('\n'));
+        state.replace_text(text.trim_end_matches('\n'));
     }
     Ok(())
 }
@@ -247,7 +250,16 @@ pub async fn run(
         }
         redraw = true;
         let effect = tokio::select! {
-            event = input.events.recv() => match event.transpose()? {
+            // Preserve key order (including an immediate Enter) while the clipboard
+            // is read, but keep draining model updates and rendering the terminal.
+            result = async { state.clipboard.as_mut().unwrap().await }, if state.clipboard.is_some() => {
+                state.clipboard = None;
+                if let Err(e) = result.and_then(|bytes| state.attach(bytes)) {
+                    state.update(Update::Notice(e.to_string()));
+                }
+                Effect::None
+            }
+            event = input.events.recv(), if state.clipboard.is_none() => match event.transpose()? {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => state.key(key),
                 Some(Event::Mouse(mouse)) => {
                     redraw = state.mouse(mouse);

@@ -2,13 +2,16 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
+use anyhow::{Result, ensure};
 use crossterm::event::{
     KeyCode::*, KeyEvent, KeyModifiers as Mods, MouseButton, MouseEvent, MouseEventKind,
 };
+use freehand_core::{Attachment, Prompt};
 use ratatui::layout::Rect;
-use ratatui_textarea::{TextArea, WrapMode};
+use ratatui_textarea::{DataCursor, TextArea, WrapMode};
 
 use crate::{Action, Entry, External, Update, View};
 
@@ -162,6 +165,8 @@ fn paths(cwd: &str, prefix: &str) -> Option<Vec<(String, String)>> {
     (!entries.is_empty()).then_some(entries)
 }
 
+type ClipboardRead = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
+
 pub(crate) struct State {
     pub view: View,
     pub editor: TextArea<'static>,
@@ -173,8 +178,10 @@ pub(crate) struct State {
     pub shortcuts: bool,
     pub scroll: Scroll,
     pub flash: Option<(Instant, &'static str)>,
+    pub clipboard: Option<ClipboardRead>,
+    pub images: Vec<Attachment>,
     previous: Vec<String>,
-    recall: Option<(usize, String)>,
+    recall: Option<(usize, Prompt)>,
 }
 
 impl State {
@@ -193,6 +200,8 @@ impl State {
             view,
             editor,
             previous,
+            images: Vec::new(),
+            clipboard: None,
             menu: None,
             busy: None,
             running: None,
@@ -219,7 +228,7 @@ impl State {
                 // A same-session reset normally retains drafts and input history.
                 // Here both must come from the selected point, not the discarded tail.
                 *self = Self::new(view);
-                self.prefill(&draft);
+                self.prefill(draft.into());
             }
             Update::Confirm { title, choices } => {
                 let (mut options, actions): (Vec<_>, _) = choices
@@ -293,7 +302,7 @@ impl State {
             Update::Meter(value) => self.view.meter = value,
             Update::Notice(text) => self.view.history.push(Entry::Notice(text)),
             Update::Theme(theme) => self.view.theme = theme,
-            Update::Prefill(text) => self.prefill(&text),
+            Update::Prefill(prompt) => self.prefill(prompt),
             Update::Pick { command, options } => {
                 self.menu = Some(Menu::new(
                     Kind::Pick(command.trim_start_matches('/').into()),
@@ -331,7 +340,12 @@ impl State {
         self.editor.lines().join("\n")
     }
 
-    pub fn prefill(&mut self, text: &str) {
+    fn prefill(&mut self, prompt: Prompt) {
+        self.images = prompt.images;
+        self.replace_text(&prompt.text);
+    }
+
+    pub fn replace_text(&mut self, text: &str) {
         self.editor = TextArea::default();
         self.editor.set_wrap_mode(WrapMode::WordOrGlyph);
         self.editor.insert_str(text);
@@ -357,6 +371,20 @@ impl State {
             self.editor.insert_str(text);
             self.menu = None;
             self.shortcuts = false;
+        }
+    }
+
+    pub fn attach(&mut self, bytes: Vec<u8>) -> Result<()> {
+        ensure!(self.images.len() < 8, "Attach up to 8 images per message");
+        self.images.push(Attachment::new(bytes)?);
+        self.shortcuts = false;
+        Ok(())
+    }
+
+    fn take_prompt(&mut self) -> Prompt {
+        Prompt {
+            text: self.draft(),
+            images: std::mem::take(&mut self.images),
         }
     }
 
@@ -395,31 +423,39 @@ impl State {
         if self.recall.is_none() && (!older || count == 0) {
             return;
         }
-        let (pos, draft) = self.recall.take().unwrap_or_else(|| (count, self.draft()));
+        let (pos, draft) = self
+            .recall
+            .take()
+            .unwrap_or_else(|| (count, self.take_prompt()));
         let next = if older {
             pos.saturating_sub(1)
         } else {
             (pos + 1).min(count)
         };
         if let Some(text) = self.previous.get(next).cloned() {
-            self.prefill(&text);
+            self.prefill(text.into());
             self.recall = Some((next, draft));
         } else {
-            self.prefill(&draft);
+            self.prefill(draft);
         }
     }
 
     fn submit(&mut self) -> Effect {
-        let text = self.draft();
-        if text.trim().is_empty() {
+        if !self.images.is_empty() && self.editor.lines()[0].starts_with(['!', '/']) {
+            return self.update(Update::Notice(
+                "Remove images before running a command.".into(),
+            ));
+        }
+        let prompt = self.take_prompt();
+        if prompt.is_empty() {
             return Effect::None;
         }
-        if self.previous.last() != Some(&text) {
-            self.previous.push(text.clone());
+        if !prompt.text.trim().is_empty() && self.previous.last() != Some(&prompt.text) {
+            self.previous.push(prompt.text.clone());
         }
-        self.prefill("");
+        self.prefill(Prompt::default());
         self.scroll.top = None;
-        Effect::Send(Action::Submit(text))
+        Effect::Send(Action::Submit(prompt))
     }
 
     fn choose(&mut self, menu: Menu, tab: bool) -> Effect {
@@ -433,10 +469,10 @@ impl State {
         let matches = menu.matches();
         let selected = matches.get(menu.selected).map(|(name, _)| name.clone());
         match (&menu.kind, selected) {
-            (Kind::History, Some(text)) => self.prefill(&text),
+            (Kind::History, Some(text)) => self.prefill(text.into()),
             (Kind::Find, Some(index)) => self.scroll.jump = index.parse().ok(),
             (Kind::Commands, Some(name)) => {
-                self.prefill(&name);
+                self.replace_text(&name);
                 if name == "/rename" {
                     self.editor.insert_char(' ');
                 } else if !tab {
@@ -444,7 +480,7 @@ impl State {
                 }
             }
             (Kind::Files(base), Some(path)) => {
-                self.prefill(&format!("{base}{path}"));
+                self.replace_text(&format!("{base}{path}"));
                 if path.ends_with('/') {
                     self.suggest();
                 } else {
@@ -452,10 +488,12 @@ impl State {
                 }
             }
             (Kind::Pick(command), Some(name)) => {
-                return Effect::Send(Action::Submit(format!("/{command} {name}")));
+                return Effect::Send(Action::Submit(format!("/{command} {name}").into()));
             }
             (Kind::Pick(command), None) if command == "model" && !menu.query.trim().is_empty() => {
-                return Effect::Send(Action::Submit(format!("/model {}", menu.query.trim())));
+                return Effect::Send(Action::Submit(
+                    format!("/model {}", menu.query.trim()).into(),
+                ));
             }
             _ => self.menu = Some(menu),
         }
@@ -546,14 +584,14 @@ impl State {
         const STOP: &str = "Press Ctrl-D again to stop and quit";
         const CLEAR: &str = "Press Esc again to clear";
         const REWIND: &str = "Press Esc again to rewind";
-        let empty = self.editor.is_empty();
+        let empty = self.editor.is_empty() && self.images.is_empty();
         let busy = self.busy.is_some() || self.running.is_some();
         let until = Instant::now() + Duration::from_secs(2);
         let scroll = &mut self.scroll;
         match key.code {
             Esc if self.shortcuts => self.shortcuts = false,
             Esc if busy => return Effect::Send(Action::Cancel),
-            Esc if !empty && last == Some(CLEAR) => self.prefill(""),
+            Esc if !empty && last == Some(CLEAR) => self.prefill(Prompt::default()),
             Esc if !empty => self.flash = Some((until, CLEAR)),
             Esc if last == Some(REWIND) => return Effect::Send(Action::Submit("/rewind".into())),
             Esc => {
@@ -567,7 +605,7 @@ impl State {
                     return Effect::Send(Action::Cancel);
                 }
                 if !empty {
-                    self.prefill("");
+                    self.prefill(Prompt::default());
                 } else if last == Some(QUIT) {
                     return Effect::Send(Action::Quit);
                 } else {
@@ -581,6 +619,16 @@ impl State {
                 self.flash = Some((until, STOP));
             }
             Char('?') if empty => self.shortcuts = !self.shortcuts,
+            Backspace
+                if key.modifiers.is_empty()
+                    && self.editor.cursor() == (0, 0)
+                    && !self.editor.is_selecting() =>
+            {
+                self.images.pop();
+            }
+            Char('v') if ctrl && !alt => {
+                self.clipboard = Some(Box::pin(crate::clipboard::paste(self.view.image_limit)));
+            }
             Char('u') if ctrl => {
                 // At column zero, delete_line_by_head would join the previous line.
                 if self.editor.cursor().1 > 0 {
@@ -640,7 +688,7 @@ impl State {
             Enter if alt || key.modifiers.contains(Mods::SHIFT) => self.editor.insert_newline(),
             Char('j') if ctrl => self.editor.insert_newline(),
             Enter => {
-                let ratatui_textarea::DataCursor(row, col) = self.editor.cursor();
+                let DataCursor(row, col) = self.editor.cursor();
                 if col > 0 && self.editor.lines()[row].chars().nth(col - 1) == Some('\\') {
                     self.editor.delete_char();
                     self.editor.insert_newline();

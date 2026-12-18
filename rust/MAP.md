@@ -9,7 +9,7 @@ workspace uses the original prompt and Bash schema. See [decisions](DECISIONS.md
 | [shell](shell) | Linux Bash jobs, environment, logs and snapshots | Process groups, timeout, cancellation, truncation, file restore and conflicts |
 | [core](core) | Sessions, typed agent loop, configuration, credentials and usage | Transcript edits, context recovery, hooks, image handling, trace verification and OAuth |
 | [openai](openai) | ChatGPT Responses WebSocket | Incremental requests, prefix checks, dropped sockets, evicted response IDs and cancellation |
-| [tui](tui) | Ratatui interface and input handling | Rendering, keyboard controls, bracketed paste and terminal restoration |
+| [tui](tui) | Ratatui interface and input handling | Rendering, keyboard controls, text and image paste and terminal restoration |
 | [executable](../src) | CLI, interactive controller, MCP and session commands | Offline command replay, local tool calls, interruption, locking, resume and fork |
 
 ## Upstream reference
@@ -62,8 +62,8 @@ remain open. No Python bindings, equivalence gate or automatic cutover were appl
 - Only ChatGPT OAuth and the OpenAI Responses WebSocket are supported. API keys,
   other model providers, custom endpoints and HTTP inference are outside this scope.
 - Follow-ups wait for the next model call. Each MCP command opens its own connection.
-- The terminal supports keyboard editing, file references and mouse wheel scrolling.
-  Vim mode, drag-to-copy and pasting images from the clipboard are unavailable.
+- The terminal supports keyboard editing, file references, clipboard images and mouse
+  wheel scrolling. Vim mode and drag-to-copy are unavailable.
 - Undo restores eligible working files only. It leaves the Git index and transcript
   intact. See the [snapshot limits](../README.md#terminal).
 - Model sync updates unavailable defaults. Statistics aggregate lifetime totals for sessions active

@@ -1,6 +1,6 @@
 use crate::{commands, model_catalog};
 use anyhow::{Context, Result, bail, ensure};
-use freehand_core::{Config, Event, Record, Run, Session, Status, auth};
+use freehand_core::{Config, Event, Prompt, Record, Run, Session, Status, auth};
 use freehand_openai::Client;
 use freehand_tui::{Action, Entry, Update, View};
 use serde_json::json;
@@ -70,6 +70,7 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         cwd: s.config.workdir.display().to_string(),
         model: s.config.api.model.clone(),
         effort: s.config.api.reasoning_effort.clone().unwrap_or_default(),
+        image_limit: s.config.image_limit(),
         meter: s.meter.display(&s.config),
         history,
         commands: cmds.into_iter().collect(),
@@ -222,7 +223,7 @@ impl Controller {
         }
         loop {
             let action = if let Some(msg) = initial.take() {
-                Action::Submit(msg)
+                Action::Submit(msg.into())
             } else {
                 let Some(action) = self.actions.recv().await else {
                     break;
@@ -239,9 +240,9 @@ impl Controller {
     }
 
     async fn handle(&mut self, action: Action) -> Result<bool> {
-        let text = match action {
+        let prompt = match action {
             Action::Quit => return Ok(true),
-            Action::Submit(text) => text,
+            Action::Submit(prompt) => prompt,
             Action::Rewind {
                 number,
                 conversation,
@@ -291,6 +292,7 @@ impl Controller {
             }
             _ => return Ok(false),
         };
+        let text = prompt.text.as_str();
         if let Some(input) = text.strip_prefix('/') {
             let (cmd, args) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
             if matches!(cmd, "quit" | "exit") {
@@ -302,13 +304,13 @@ impl Controller {
             if self
                 .session
                 .project()?
-                .expand(self.session.config.project_instructions, &text)
+                .expand(self.session.config.project_instructions, text)
                 .is_none()
             {
                 self.notice(format!(
                     "Unknown command /{cmd}. Type /help to see the commands."
                 ));
-                self.update(Update::Prefill(text));
+                self.update(Update::Prefill(prompt));
                 return Ok(false);
             }
         }
@@ -316,23 +318,24 @@ impl Controller {
             && let Some(problem) = auth::problem(&self.session.home)?
         {
             self.notice(problem);
-            self.update(Update::Prefill(text));
+            self.update(Update::Prefill(prompt));
             return Ok(false);
         }
         self.update(Update::Busy(true));
-        let result = self.work(&text).await;
+        let result = self.work(prompt).await;
         self.update(Update::Busy(false));
         result
     }
 
-    async fn work(&mut self, text: &str) -> Result<bool> {
+    async fn work(&mut self, prompt: Prompt) -> Result<bool> {
         let cancel = CancellationToken::new();
         let (queue, mut incoming) = unbounded_channel();
         let tx = &self.updates;
         let s = &mut self.session;
         let mut closing = false;
+        let shell = prompt.text.starts_with('!');
         let future = async {
-            if let Some(line) = text.strip_prefix('!') {
+            if let Some(line) = prompt.text.strip_prefix('!') {
                 let share = !line.starts_with('!');
                 let cmd = line.strip_prefix('!').unwrap_or(line).trim();
                 ensure!(!cmd.is_empty(), "Add a command after !");
@@ -349,11 +352,14 @@ impl Controller {
                 let output = s.local_shell(cmd, share, &cancel).await?;
                 let _ = tx.send(Update::ToolEnd(output));
             } else {
-                let _ = tx.send(Update::Append(Entry::User(text.to_string(), 0)));
+                let _ = tx.send(Update::Append(Entry::User(
+                    prompt.text.clone(),
+                    prompt.images.len(),
+                )));
                 let emit = |e| event(tx, e);
                 let (status, summary) = s
                     .submit(
-                        text.into(),
+                        prompt,
                         Run {
                             client: &mut self.client,
                             cancel: &cancel,
@@ -377,11 +383,11 @@ impl Controller {
                     None|Some(Action::Quit)=>{closing=true;cancel.cancel();}
                     Some(Action::Cancel)=>cancel.cancel(),
                     Some(Action::Submit(message))=>{
-                        if message.starts_with(['!','/']) || text.starts_with('!') || cancel.is_cancelled(){
+                        if message.text.starts_with(['!','/']) || shell || cancel.is_cancelled(){
                             let _=tx.send(Update::Notice("Wait for the running turn to finish, or press Esc to stop.".into()));
                             let _=tx.send(Update::Prefill(message));
                         }else{
-                            queue.send(message.into())?;
+                            queue.send(message)?;
                             let _=tx.send(Update::Notice("Queued for the next model call".into()));
                         }
                     }
@@ -398,6 +404,7 @@ impl Controller {
         match cmd {
             "help" => self.notice(concat!(
                 "Freehand  ·  Enter to send, Alt-Enter for a newline, Esc to interrupt\n",
+                "Ctrl-V attaches an image  ·  Backspace at start removes the last one\n",
                 "Ctrl-U deletes back to line start  ·  In menus: Ctrl-J/N next, Ctrl-K/P previous\n",
                 "Wheel or PgUp/PgDn to scroll  ·  End to jump to latest  ·  Ctrl-F find\n",
                 "Ctrl-O command output  ·  Ctrl-R history  ·  Esc Esc rewind with an empty draft\n",

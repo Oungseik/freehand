@@ -105,6 +105,7 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | Input | Action |
 | --- | --- |
 | Enter, Alt-Enter | Send a message, insert a newline (Ctrl-J also works outside menus) |
+| Ctrl-V | Attach an image from the clipboard |
 | Ctrl-U | Delete back to the start of the current line or clear the menu filter |
 | Ctrl-J or Ctrl-N | Select the next menu item |
 | Ctrl-K or Ctrl-P | Select the previous menu item |
@@ -124,6 +125,20 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | `/diff`, `/diff all`, `/undo` | Review recorded changes or restore files from the last interactive turn |
 | `/new`, `/resume`, `/rename`, `/fork` | Manage conversations |
 | `/export [PATH]`, `/copy [N\|code]` | Save the conversation or copy a reply via wl-copy or xclip |
+
+Copy a screenshot to the clipboard, then press **Ctrl-V** in the prompt. Freehand
+shows `[Image #1]` above the text. Paste up to eight images in the order you want
+to send them. Add a question or press Enter to send just the images.
+
+At the start of the first line, **Backspace** removes the last image. Editing
+text, including in Ctrl-G's external editor, leaves attachments alone. Ctrl-C
+clears an idle draft. Use your terminal's usual paste shortcut for text.
+
+Image paste uses `wl-paste` (from `wl-clipboard`) on Wayland or `xclip` on X11
+on the machine running Freehand. PNG, JPEG, WebP and GIF are supported. The
+`image_max_bytes` setting defaults to 4,000,000 bytes per image (maximum
+20,000,000). Unsent images stay in memory. Submitted images are saved with the
+session and sent with the prompt, including queued follow-ups.
 
 Scrolling up holds your place while replies stream in. Scroll to the bottom or
 press End to follow new messages again. In most terminals, hold Shift while

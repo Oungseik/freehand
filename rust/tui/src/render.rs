@@ -484,7 +484,7 @@ const SHORTCUTS: [&str; 11] = [
     "PgUp/Dn  Scroll        Wheel        Scroll three lines",
     "Ctrl-F   Find in chat  End          Jump to latest",
     "Click    Tool details  Ctrl-O       All tool details",
-    "Ctrl-G   Open editor",
+    "Ctrl-G   Open editor   Ctrl-V       Paste image",
     "Alt-P    Model         Ctrl-L       Redraw",
     "Esc Esc  Rewind with an empty draft",
     "Esc      Stop/close    Ctrl-D       Quit",
@@ -495,7 +495,8 @@ impl State {
         self.scroll.headers.clear();
         let p = Palette::resolve(&self.view.theme);
         let area = frame.area();
-        if area.width < 14 || area.height < 5 {
+        let image_row = u16::from(!self.images.is_empty());
+        if area.width < 14 || area.height < 5 + image_row {
             frame.render_widget("Resize terminal", area);
             return;
         }
@@ -536,7 +537,7 @@ impl State {
             .map(|line| line.width() / width + 1)
             .sum::<usize>()
             .min(10) as u16;
-        let input_height = count.min(area.height.saturating_sub(5).max(1)) + 2;
+        let input_height = count.min((area.height - 5 - image_row).max(1)) + 2 + image_row;
         let pop = self
             .menu
             .as_ref()
@@ -574,8 +575,19 @@ impl State {
             .border_style(if shell { p.shell } else { p.rule });
         let inside = block.inner(input);
         frame.render_widget(block, input);
-        frame.render_widget("› ".fg(accent).bold(), row(inside, 0));
-        let placeholder = if self.busy.is_some() {
+        if !self.images.is_empty() {
+            let labels = image_labels(self.images.len(), width);
+            pair(
+                frame,
+                row(inside, 0),
+                Line::from(format!("  {labels}")).fg(p.accent),
+                Line::from("Backspace at start removes last image").fg(p.dim),
+            );
+        }
+        frame.render_widget("› ".fg(accent).bold(), row(inside, image_row));
+        let placeholder = if !self.images.is_empty() {
+            "Add text"
+        } else if self.busy.is_some() {
             "Send a follow-up…"
         } else if inside.width < 48 {
             "Ask anything"
@@ -588,9 +600,9 @@ impl State {
         self.editor.set_cursor_style(Style::new());
         let editor_area = Rect::new(
             inside.x + 2,
-            inside.y,
+            inside.y + image_row,
             inside.width.saturating_sub(2),
-            inside.height,
+            inside.height.saturating_sub(image_row),
         );
         frame.render_widget(&self.editor, editor_area);
         if self.menu.as_ref().is_none_or(Menu::completing) {
@@ -625,7 +637,9 @@ impl State {
                 activity,
             );
         }
-        let hint = if let Some((_, msg)) = self.flash {
+        let hint = if self.clipboard.is_some() {
+            "Reading clipboard…"
+        } else if let Some((_, msg)) = self.flash {
             msg
         } else if self.editor.lines()[0].starts_with("!!") {
             "Private shell"
