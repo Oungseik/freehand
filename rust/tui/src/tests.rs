@@ -13,7 +13,6 @@ fn demo() -> State {
     State::new(View {
         id: "33dee27cabcdef".into(),
         cwd: "/home/dev/freehand".into(),
-        provider: "openai-responses".into(),
         model: "gpt-6.1-sol".into(),
         effort: "high".into(),
         meter: "2k / 128k   $0.005".into(),
@@ -264,39 +263,16 @@ fn markdown_literal_shell_and_successful_commands() {
 }
 
 #[test]
-fn account_handoff_uses_only_the_selected_command_and_service() {
+fn account_handoff_uses_only_chatgpt() {
     for (login, cmd) in [(true, "login"), (false, "logout")] {
-        let service = String::from("openai");
         let mut state = demo();
         assert_eq!(
-            state.update(Update::Account {
-                login,
-                service: service.clone()
-            }),
-            Effect::External(External::Account {
-                login,
-                service: service.clone()
-            })
+            state.update(Update::Account { login }),
+            Effect::External(External::Account { login })
         );
-        let command = account_command(login, &service).unwrap();
-        let command = command.as_std();
-        assert_eq!(command.get_program(), std::env::current_exe().unwrap());
-        assert_eq!(command.get_args().collect::<Vec<_>>(), vec![cmd, "openai"]);
+        let command = account_command(login).unwrap();
+        assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), vec![cmd]);
         assert!(state.view.history.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn invalid_account_command_is_rejected_without_echoing_arguments() {
-    let mut state = demo();
-    for invalid in ["--version", "", "not a service"] {
-        let outcome = External::Account {
-            login: true,
-            service: invalid.into(),
-        }
-        .run(&mut state)
-        .await;
-        assert_eq!(outcome.unwrap_err().to_string(), "Invalid account service");
     }
 }
 #[test]

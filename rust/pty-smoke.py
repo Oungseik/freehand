@@ -40,6 +40,10 @@ def exercise(binary, response):
         project = root / "project"
         project.mkdir()
         (project / "AGENTS.md").write_text("Offline terminal test\n")
+        for base, description in [(root, "Personal review"), (project, "Project review")]:
+            skill = base / ".agents/skills/review-sample"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(f"---\nname: review-sample\ndescription: {description}\n---\n")
         home = root / "freehand"
         env = dict(HOME=str(root), FREEHAND_HOME=str(home), PATH=os.environ["PATH"], TERM="xterm-256color")
         # Check that Ctrl-G releases the TTY before the editor starts and reads the draft back.
@@ -77,6 +81,8 @@ def exercise(binary, response):
                     expect(master, b"Commands")
                     os.write(master, b"help\r")
                     expect(master, b"/quit")
+                    os.write(master, b"/skills\r")
+                    expect(master, b"Project review" if response == b"y" else b"Personal review")
                     os.write(master, b"\x04")
                     expect(master, b"\x1b[?2004l", b"\x1b[?1049l")
                     assert child.wait(timeout=5) == 0

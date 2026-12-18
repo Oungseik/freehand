@@ -189,8 +189,7 @@ fn session_lock(path: &Path) -> Result<File> {
 }
 
 impl Session {
-    pub fn create(home: &Home, mut config: Config, interactive: bool) -> Result<Self> {
-        crate::auth::pin_plan(home, &mut config)?;
+    pub fn create(home: &Home, config: Config, interactive: bool) -> Result<Self> {
         let id = format!(
             "{}-{}",
             Local::now().format("%Y%m%d-%H%M%S"),

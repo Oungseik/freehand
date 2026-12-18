@@ -249,8 +249,8 @@ impl State {
                 ));
             }
             Update::Edit { path } => return Effect::External(External::Edit(Some(path))),
-            Update::Account { login, service } => {
-                return Effect::External(External::Account { login, service });
+            Update::Account { login } => {
+                return Effect::External(External::Account { login });
             }
             Update::Quit => return Effect::Quit,
         }

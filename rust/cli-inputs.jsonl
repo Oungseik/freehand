@@ -4,6 +4,4 @@
 {"name":"empty-pipe","args":["-p","-"],"stdin":"  \n"}
 {"name":"unknown-session","args":["--resume","abcd","-p","Hello 🌏"]}
 {"name":"unknown-export","args":["sessions","export","missing"]}
-{"name":"gateway-requires-model","args":["--provider","openai-chat","-p","hello"]}
 {"name":"empty-mcp","args":["mcp"]}
-{"name":"no-key","args":["-p","hello"]}

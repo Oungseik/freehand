@@ -1,6 +1,6 @@
-//! API keys and per-installation ChatGPT registration, compatible with FreeHand's auth.json.
+//! Per-installation ChatGPT OAuth. Preserve unknown fields in existing credential files.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env,
     fs::{self, File},
     io::{ErrorKind, Read},
@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use freehand_providers::{Api, Provider};
+use freehand_openai::Access;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use reqwest::{Client, Url, redirect};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Config, Home, config::SERVICES, lock, now, save, write};
+use crate::{Home, now, save, write};
 
 const ISSUER: &str = "https://auth.openai.com";
 const PLAN: &str = "chatgpt.tokens.use.direct";
@@ -41,7 +41,6 @@ const NO_GRANT: &str =
 struct Store {
     active: Option<String>,
     accounts: BTreeMap<String, Account>,
-    api_keys: BTreeMap<String, String>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -93,10 +92,6 @@ impl Store {
 
     fn active_mut(&mut self) -> Option<&mut Account> {
         self.accounts.get_mut(self.active.as_ref()?)
-    }
-
-    fn key(&self, name: &str) -> Option<String> {
-        from_env(name).or_else(|| self.api_keys.get(name).filter(|s| !s.is_empty()).cloned())
     }
 }
 
@@ -168,36 +163,6 @@ fn required<'a>(token: &'a Value, field: &str) -> Result<&'a str> {
         .with_context(|| format!("token response is missing {field}"))
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn from_env(name: &str) -> Option<String> {
-    if !valid_name(name) {
-        return None;
-    }
-    env::var(name).ok().filter(|s| !s.is_empty())
-}
-
-pub fn set_key(home: &Home, name: &str, value: Option<&str>) -> Result<bool> {
-    ensure!(valid_name(name), "Invalid API key variable name");
-    let _guard = lock(&home.0.join("auth.lock"))?;
-    let mut store = Store::load(home)?;
-    if let Some(value) = value {
-        ensure!(
-            !value.trim().is_empty() && !value.contains(char::is_control),
-            "Invalid API key"
-        );
-        store.api_keys.insert(name.into(), value.into());
-    } else if store.api_keys.remove(name).is_none() {
-        return Ok(false);
-    }
-    store.save(home)?;
-    Ok(true)
-}
-
 pub fn status(home: &Home) -> Result<(String, bool)> {
     let store = Store::load(home)?;
     let mut lines = vec![];
@@ -217,158 +182,54 @@ pub fn status(home: &Home) -> Result<(String, bool)> {
     } else {
         lines.push("Not signed in with ChatGPT (`freehand login`).".into());
     }
-    let mut names: BTreeSet<_> = store.api_keys.keys().map(String::as_str).collect();
-    if let Some(services) = SERVICES.as_object() {
-        names.extend(services.values().filter_map(|v| v["api_key_env"].as_str()));
-    }
-    let mut found = false;
-    for name in names.into_iter().filter(|n| valid_name(n)) {
-        let source = if from_env(name).is_some() {
-            "environment"
-        } else if store.api_keys.get(name).is_some_and(|s| !s.is_empty()) {
-            "saved"
-        } else {
-            continue;
-        };
-        found = true;
-        lines.push(format!("API key {name}: {source}"));
-    }
-    if !found {
-        lines.push("No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).".into());
-    }
-    let settings = home.settings()?;
-    let provider = settings["provider"].as_str().unwrap_or("openai-responses");
-    let gateway = if settings["gateway"]["api_base"].is_string() {
-        " (through the gateway in config.json)"
-    } else {
-        ""
-    };
-    lines.push(format!("Provider of new sessions: {provider}{gateway}"));
+    lines.push("ChatGPT subscription only · API key fallback is disabled.".into());
     lines.push(format!(
         "Credentials: {}",
         home.0.join("auth.json").display()
     ));
-    let ready = if settings["auth"] == "chatgpt" {
-        lines.push("New sessions require the ChatGPT plan. API key fallback is disabled.".into());
-        signed.is_some_and(Account::has_plan)
-    } else {
-        signed.is_some() || found
-    };
-    Ok((lines.join("\n"), ready))
+    Ok((lines.join("\n"), signed.is_some_and(Account::has_plan)))
 }
 
-enum Credential {
-    Plan,
-    Key(String),
-    None,
+pub fn problem(home: &Home) -> Result<Option<String>> {
+    Ok(match Store::load(home)?.active() {
+        Some(a) if a.has_plan() => None,
+        Some(a) if a.signed_in() => Some(NO_GRANT.into()),
+        _ => Some(NO_LOGIN.into()),
+    })
 }
 
-fn resolve(store: &Store, cfg: &Config) -> Result<Credential> {
-    let mode = cfg.option("auth").as_str().unwrap_or("auto");
-    if mode == "none" {
-        return Ok(Credential::None);
-    }
-    let plan_target = cfg.official() && cfg.api.provider == Provider::Responses;
-    if mode == "chatgpt" {
-        ensure!(
-            plan_target,
-            "ChatGPT sign-in requires the official OpenAI Responses endpoint"
-        );
-        return Ok(Credential::Plan);
-    }
+pub async fn access(home: &Home, force_refresh: bool) -> Result<Access> {
+    let store = Store::load(home)?;
+    let account = store.active().filter(|a| a.signed_in()).context(NO_LOGIN)?;
+    ensure!(account.has_plan(), NO_GRANT);
+    let base = issuer()?;
     ensure!(
-        matches!(mode, "auto" | "api_key"),
-        "Unsupported authentication mode"
+        account.issuer.as_deref().unwrap_or(ISSUER) == base,
+        "ChatGPT issuer changed. Run `freehand login`."
     );
-    let key = cfg.key_name().and_then(|n| store.key(n));
-    let named = cfg.key_name() != Some("OPENAI_API_KEY") && key.is_some();
-    if mode == "auto" && plan_target && !named && store.active().is_some() {
-        Ok(Credential::Plan)
+    let token = if !force_refresh && let Some(token) = account.fresh() {
+        token.into()
     } else {
-        Ok(key.map_or(Credential::None, Credential::Key))
-    }
-}
-
-pub fn uses_plan(home: &Home, cfg: &Config) -> Result<bool> {
-    Ok(matches!(
-        resolve(&Store::load(home)?, cfg)?,
-        Credential::Plan
-    ))
-}
-
-/// Bind automatic sign-in to this session so losing authorization never changes billing.
-pub fn pin_plan(home: &Home, cfg: &mut Config) -> Result<()> {
-    if uses_plan(home, cfg)? {
-        cfg.api.extra.insert("auth".into(), json!("chatgpt"));
-    }
-    Ok(())
-}
-
-pub fn problem(home: &Home, cfg: &Config) -> Result<Option<String>> {
-    let store = Store::load(home)?;
-    match resolve(&store, cfg)? {
-        Credential::Key(_) => return Ok(None),
-        Credential::Plan => {
-            return Ok(match store.active() {
-                Some(a) if a.has_plan() => None,
-                Some(a) if a.signed_in() => Some(NO_GRANT.into()),
-                _ => Some(NO_LOGIN.into()),
-            });
-        }
-        Credential::None => {}
-    }
-    if cfg.option("auth") == "none" || !cfg.official() || cfg.api.provider == Provider::Chat {
-        return Ok(None);
-    }
-    let name = cfg.key_name().context("Missing API key variable name")?;
-    Ok(Some(if cfg.api.provider == Provider::Anthropic {
-        format!(
-            "No Anthropic API key. Save one with `freehand login anthropic`, or set {name}.\n(Claude subscriptions cannot be used; Claude models need an API key.)"
-        )
-    } else {
-        format!(
-            "Not signed in. One of these sets Freehand up:\n  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n  freehand login openai      save an OpenAI API key (or set {name})\n  freehand login anthropic   save an Anthropic API key and use Claude models"
-        )
-    }))
-}
-
-/// Resolve the credential and its destination together. Never serialize this value.
-pub struct Connection {
-    pub api: Api,
-    pub key: Option<String>,
-}
-
-pub async fn connect(home: &Home, cfg: &Config, force_refresh: bool) -> Result<Connection> {
-    let store = Store::load(home)?;
-    let mut api = cfg.api.clone();
-    let key = match resolve(&store, cfg)? {
-        Credential::Plan => {
-            let account = store.active().filter(|a| a.has_plan()).context(NO_LOGIN)?;
-            let base = issuer()?;
-            ensure!(
-                account.issuer.as_deref().unwrap_or(ISSUER) == base,
-                "ChatGPT issuer changed. Run `freehand login`."
-            );
-            api.extra.insert("auth".into(), json!("chatgpt"));
-            // The loopback OAuth fixture issues its own tokens. Keep them on that same
-            // server. Production credentials can only be used at the official API.
-            if base != ISSUER {
-                api.api_base = format!("{base}/v1");
-            }
-            Some(if !force_refresh && let Some(token) = account.fresh() {
-                token.into()
-            } else {
-                refresh(home, account, force_refresh, &base).await?
-            })
-        }
-        Credential::Key(key) => Some(key),
-        Credential::None => None,
+        refresh(home, account, force_refresh, &base).await?
     };
-    Ok(Connection { api, key })
+    // Test accounts can only talk to the same loopback origin that issued their tokens.
+    if base == ISSUER {
+        Ok(Access::chatgpt(token))
+    } else {
+        Ok(Access::loopback(
+            token,
+            Url::parse(&base)?
+                .port_or_known_default()
+                .context("Missing loopback port")?,
+        ))
+    }
 }
 
 fn issuer() -> Result<String> {
-    let Some(custom) = from_env("FREEHAND_AUTH_BASE") else {
+    let Some(custom) = env::var("FREEHAND_AUTH_BASE")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(ISSUER.to_owned());
     };
     let base = custom.trim_end_matches('/');
@@ -550,8 +411,8 @@ pub async fn logout(home: &Home) -> Result<()> {
     Ok(())
 }
 
-fn host_id(home: &Home) -> Result<String> {
-    let _guard = lock(&home.0.join("auth.lock"))?;
+async fn host_id(home: &Home) -> Result<String> {
+    let _guard = auth_lock(home).await?;
     let path = home.0.join("host_id");
     match fs::read_to_string(&path) {
         Ok(s) if s.trim().starts_with("urn:uuid:") && uuid::Uuid::parse_str(s.trim()).is_ok() => {
@@ -699,7 +560,7 @@ async fn wait_for_code(listener: TcpListener, state: &str) -> Result<(String, Op
 
 pub async fn login(home: &Home, port: u16, no_browser: bool, new_account: bool) -> Result<()> {
     let base = issuer()?;
-    let host = host_id(home)?;
+    let host = host_id(home).await?;
     let store = Store::load(home)?;
     let previous = store.active().filter(|a| {
         !new_account && !a.client_id.is_empty() && a.issuer.as_deref().unwrap_or(ISSUER) == base
@@ -837,7 +698,6 @@ pub async fn login(home: &Home, port: u16, no_browser: bool, new_account: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Overrides;
     use std::os::unix::fs::PermissionsExt;
 
     fn home() -> (tempfile::TempDir, Home) {
@@ -847,31 +707,41 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_private_and_status_never_shows_values() -> Result<()> {
+    fn old_credentials_are_preserved_but_never_displayed() -> Result<()> {
         let (_dir, home) = home();
         let value = random_string()?;
-        let name = format!("TEST_{}", uuid::Uuid::new_v4().simple());
-        assert!(set_key(&home, &name, Some(&value))?);
         let path = home.0.join("auth.json");
+        save(&path, &json!({"api_keys":{"OPENAI_API_KEY":value}}))?;
+        Store::load(&home)?.save(&home)?;
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-        let (text, found) = status(&home)?;
-        assert!(found && text.contains(&format!("API key {name}: saved")));
-        assert!(!text.contains(&value));
-        assert!(set_key(&home, &name, None)?);
-        assert!(!set_key(&home, &name, None)?);
-        assert!(set_key(&home, "BAD NAME", Some(&value)).is_err());
-        fs::write(&path, b"{")?;
-        assert!(set_key(&home, &name, Some(&value)).is_err());
-        assert_eq!(fs::read(&path)?, b"{");
+        let (text, ready) = status(&home)?;
+        assert!(!ready && !text.contains(&value));
+        assert_eq!(
+            crate::read_json(&path)?["api_keys"]["OPENAI_API_KEY"],
+            value
+        );
         Ok(())
     }
 
-    #[test]
-    fn host_id_survives_sign_out_and_tokens_rotate_together() -> Result<()> {
+    #[tokio::test]
+    async fn concurrent_sign_ins_wait_and_share_the_host_id() -> Result<()> {
         let (_dir, home) = home();
-        let host = host_id(&home)?;
+        let guard = auth_lock(&home).await?;
+        let (one, two, ()) = tokio::join!(biased;
+            host_id(&home),
+            host_id(&home),
+            async { drop(guard) },
+        );
+        assert_eq!(one?, two?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_id_survives_sign_out_and_tokens_rotate_together() -> Result<()> {
+        let (_dir, home) = home();
+        let host = host_id(&home).await?;
         assert!(host.starts_with("urn:uuid:"));
-        assert_eq!(host_id(&home)?, host);
+        assert_eq!(host_id(&home).await?, host);
         let mut account = Account {
             client_id: "issued".into(),
             ..Account::default()
@@ -904,37 +774,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_servers_receive_only_named_keys() -> Result<()> {
-        let (_dir, home) = home();
-        let plan = random_string()?;
-        let named = random_string()?;
-        let key_name = format!("TEST_{}", uuid::Uuid::new_v4().simple());
-        let auth = json!({"active":"user","accounts":{"user":{"subject":"user","plan_usage":true,
-            "refresh_token":random_string()?,"access_token":plan,"expires_at":now()+3600.0}}});
-        save(&home.0.join("auth.json"), &auth)?;
-        set_key(&home, &key_name, Some(&named))?;
-        let mut cfg = Config::new(&home.0, &json!({}), &Overrides::default(), false)?;
-        let Connection { api, key } = connect(&home, &cfg, false).await?;
-        assert!(api.is_chatgpt() && key.as_ref() == Some(&plan));
-        cfg.api_key_env = Some(key_name.clone());
-        let Connection { api, key } = connect(&home, &cfg, false).await?;
-        assert!(!api.is_chatgpt() && key.as_ref() == Some(&named));
-        cfg.api.api_base = "http://127.0.0.1:1/v1".into();
-        cfg.api_key_env = None;
-        assert!(problem(&home, &cfg)?.is_none());
-        let Connection { api, key } = connect(&home, &cfg, false).await?;
-        assert!(!api.is_chatgpt() && key.is_none());
-        cfg.api_key_env = Some(key_name);
-        let Connection { api, key } = connect(&home, &cfg, false).await?;
-        assert!(!api.is_chatgpt() && key.as_ref() == Some(&named));
-        cfg.api.extra.insert("auth".into(), json!("none"));
-        assert!(connect(&home, &cfg, false).await?.key.is_none());
-        cfg.api.extra.insert("auth".into(), json!("chatgpt"));
-        assert!(connect(&home, &cfg, false).await.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn missing_plan_permission_never_selects_a_saved_key() -> Result<()> {
         let (_dir, home) = home();
         let store = json!({
@@ -943,17 +782,14 @@ mod tests {
             "api_keys":{"OPENAI_API_KEY":random_string()?}
         });
         save(&home.0.join("auth.json"), &store)?;
-        let mut cfg = Config::new(&home.0, &json!({}), &Overrides::default(), false)?;
-        assert_eq!(problem(&home, &cfg)?.as_deref(), Some(NO_GRANT));
-        pin_plan(&home, &mut cfg)?;
-        assert!(cfg.api.is_chatgpt());
-        assert!(connect(&home, &cfg, false).await.is_err());
+        assert_eq!(problem(&home)?.as_deref(), Some(NO_GRANT));
+        assert!(access(&home, false).await.is_err());
         save(
             &home.0.join("auth.json"),
             &json!({"api_keys":store["api_keys"]}),
         )?;
-        assert_eq!(problem(&home, &cfg)?.as_deref(), Some(NO_LOGIN));
-        assert!(connect(&home, &cfg, false).await.is_err());
+        assert_eq!(problem(&home)?.as_deref(), Some(NO_LOGIN));
+        assert!(access(&home, false).await.is_err());
         Ok(())
     }
 

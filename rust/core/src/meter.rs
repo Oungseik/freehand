@@ -1,5 +1,5 @@
 use crate::{Config, now};
-use freehand_providers::Usage;
+use freehand_openai::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -13,7 +13,6 @@ pub struct Meter {
     pub bash_calls: u64,
     pub input_tokens: u64,
     pub cached_tokens: u64,
-    pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub last_context_tokens: u64,
     pub cost_usd: f64,
@@ -39,7 +38,6 @@ impl Default for Meter {
             bash_calls: 0,
             input_tokens: 0,
             cached_tokens: 0,
-            cache_write_tokens: 0,
             output_tokens: 0,
             last_context_tokens: 0,
             cost_usd: 0.,
@@ -72,14 +70,11 @@ impl Meter {
         let Usage {
             input_tokens: i,
             cached_tokens: c,
-            cache_write_tokens: w,
             output_tokens: o,
-            cost_usd,
         } = usage;
         self.input_tokens += i;
         self.cached_tokens += c;
         self.output_tokens += o;
-        self.cache_write_tokens += w;
         self.model_calls += 1;
         self.last_context_tokens = i;
         let mut rates = cfg.option("pricing_per_token");
@@ -89,33 +84,20 @@ impl Meter {
         if rates["long"].is_object() && i > rates["long_above"].as_u64().unwrap_or(272000) {
             rates = &rates["long"];
         }
-        let cost = if let Some(plain) = rates["input"].as_f64() {
-            Some(
-                i.saturating_sub(c).saturating_sub(w) as f64 * plain
-                    + c as f64 * rates["cached_input"].as_f64().unwrap_or(0.)
-                    + w as f64 * rates["cache_write"].as_f64().unwrap_or(plain)
-                    + o as f64 * rates["output"].as_f64().unwrap_or(0.),
-            )
-        } else {
-            cost_usd
-        };
-        if let Some(cost) = cost {
+        if let Some(plain) = rates["input"].as_f64() {
+            let cost = i.saturating_sub(c) as f64 * plain
+                + c as f64 * rates["cached_input"].as_f64().unwrap_or(0.)
+                + o as f64 * rates["output"].as_f64().unwrap_or(0.);
             self.cost_usd = ((self.cost_usd + cost) * 1e6).round_ties_even() / 1e6;
         } else {
             self.cost_known = false;
         }
     }
     pub fn usage(&self) -> Value {
-        json!({"model_calls":self.model_calls,"tool_calls":self.tool_calls,"input_tokens":self.input_tokens,"output_tokens":self.output_tokens,"cached_tokens":self.cached_tokens,"cache_write_tokens":self.cache_write_tokens,"cost_usd":self.cost_usd})
+        json!({"model_calls":self.model_calls,"tool_calls":self.tool_calls,"input_tokens":self.input_tokens,"output_tokens":self.output_tokens,"cached_tokens":self.cached_tokens,"cost_usd":self.cost_usd})
     }
     pub fn display(&self, cfg: &Config) -> String {
-        let cost = if cfg.api.is_chatgpt() {
-            "  ·  ChatGPT plan".into()
-        } else if self.cost_known {
-            format!("  ·  ${:.2}", self.cost_usd)
-        } else {
-            String::new()
-        };
+        let cost = "  ·  ChatGPT plan";
         let context = match cfg.context_window.filter(|n| *n > 0) {
             Some(n) => format!(
                 "{:.0}% context",
@@ -130,13 +112,7 @@ impl Meter {
         )
     }
     pub fn line(&self, cfg: &Config) -> String {
-        let cost = if cfg.api.is_chatgpt() {
-            " | ChatGPT plan".into()
-        } else if self.cost_known {
-            format!(" | ${:.2}", self.cost_usd)
-        } else {
-            String::new()
-        };
+        let cost = " | ChatGPT plan";
         let window = cfg
             .context_window
             .map(|n| format!(" / {}", grouped(n)))

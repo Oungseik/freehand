@@ -1,7 +1,6 @@
 use crate::{Session, directory, write};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use freehand_providers::Provider;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -93,50 +92,25 @@ fn snapshot(s: &Session, url: &str, expand: bool) -> Result<Option<String>> {
 }
 
 fn parts(s: &Session, blocks: &mut [Value], expand: bool) {
-    let provider = s.config.api.provider;
     for part in blocks {
-        if part["type"] == "tool_result"
-            && let Some(inner) = part["content"].as_array_mut()
-        {
-            parts(s, inner, expand);
+        if part["type"] != "input_image" {
             continue;
         }
-        if !matches!(
-            part["type"].as_str(),
-            Some("input_image" | "image_url" | "image")
-        ) {
-            continue;
-        }
-        let Some(url) = [
-            &part["image_url"]["url"],
-            &part["image_url"],
-            &part["source"]["url"],
-            &part["path"],
-        ]
-        .into_iter()
-        .find_map(Value::as_str) else {
+        let Some(url) = part["image_url"].as_str().or_else(|| part["path"].as_str()) else {
             continue;
         };
-        *part = match snapshot(s, url, expand) {
-            Ok(None) => continue,
+        match snapshot(s, url, expand) {
+            Ok(None) => (),
             Err(e) => {
-                json!({"type":if provider==Provider::Responses{"input_text"}else{"text"},"text":format!("[harness] image not sent: {e}")})
+                *part = json!({"type":"input_text","text":format!("[harness] image not sent: {e}")})
             }
-            Ok(Some(url)) => match provider {
-                Provider::Responses => json!({"type":"input_image","image_url":url}),
-                Provider::Chat => json!({"type":"image_url","image_url":{"url":url}}),
-                Provider::Anthropic => {
-                    if let Some((kind, data)) = url
-                        .strip_prefix("data:")
-                        .and_then(|s| s.split_once(";base64,"))
-                    {
-                        json!({"type":"image","source":{"type":"base64","media_type":kind,"data":data}})
-                    } else {
-                        json!({"type":"image","source":{"type":"url","url":url}})
-                    }
+            Ok(Some(url)) => {
+                part["image_url"] = json!(url);
+                if let Some(obj) = part.as_object_mut() {
+                    obj.remove("path");
                 }
-            },
-        };
+            }
+        }
     }
 }
 

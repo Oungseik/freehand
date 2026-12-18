@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::Write,
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
@@ -33,6 +33,9 @@ impl Sandbox {
             .env("FREEHAND_HOME", &self.home)
             .env("PATH", env::var_os("PATH").unwrap())
             .current_dir(&self.project);
+        if let Ok(issuer) = fs::read_to_string(self.dir.path().join("issuer")) {
+            cmd.env("FREEHAND_AUTH_BASE", issuer);
+        }
         cmd
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -45,54 +48,95 @@ impl Sandbox {
         output
     }
     fn configure(&self, base: &str, mut options: Value) {
-        options["api_base"] = json!(base);
+        fs::write(self.dir.path().join("issuer"), base).unwrap();
+        fs::write(self.home.join("auth.json"),json!({
+            "active":"fixture","accounts":{"fixture":{
+                "subject":"fixture","client_id":"fixture","issuer":base,
+                "access_token":"fixture-access","refresh_token":"fixture-refresh",
+                "expires_at":4102444800u64,"plan_usage":true,"scopes":["chatgpt.tokens.use.direct"]
+            }}
+        }).to_string()).unwrap();
         options["model"] = json!("test-model");
         options["request_max_retries"] = json!(0);
-        options["stream_max_retries"] = json!(0);
+        if options["stream_max_retries"].is_null() {
+            options["stream_max_retries"] = json!(0);
+        }
         fs::write(self.home.join("config.json"), options.to_string()).unwrap();
     }
 }
 
 fn server(replies: Vec<(u16, Value)>) -> (String, JoinHandle<Vec<Value>>) {
+    use tungstenite::{
+        Message, accept_hdr,
+        handshake::server::{Request, Response},
+    };
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let url = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let worker = thread::spawn(move || {
         let mut requests = vec![];
-        for (status, body) in replies {
+        let mut socket = None;
+        let mut previous = None;
+        for (status, mut body) in replies {
             let start = Instant::now();
-            let (mut stream, _) = loop {
-                if let Ok(pair) = listener.accept() {
-                    break pair;
+            let frame = loop {
+                if socket.is_none() {
+                    let stream = loop {
+                        if let Ok((stream, _)) = listener.accept() {
+                            break stream;
+                        }
+                        assert!(
+                            start.elapsed() < Duration::from_secs(6),
+                            "missing socket request"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(6)))
+                        .unwrap();
+                    #[allow(clippy::result_large_err)]
+                    let validate = |req: &Request, reply: Response| {
+                        assert_eq!(req.uri().path(), "/v1/responses");
+                        assert_eq!(req.headers()["authorization"], "Bearer fixture-access");
+                        Ok(reply)
+                    };
+                    socket = Some(accept_hdr(stream, validate).unwrap());
+                    previous = None;
                 }
-                assert!(
-                    start.elapsed() < Duration::from_secs(10),
-                    "no request for {body}"
-                );
-                thread::sleep(Duration::from_millis(5));
+                match socket.as_mut().unwrap().read() {
+                    Ok(Message::Text(text)) => break serde_json::from_str::<Value>(&text).unwrap(),
+                    Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+                    _ => socket = None,
+                }
             };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(&stream);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+            assert_eq!(frame["type"], "response.create");
+            assert_eq!(frame["store"], false);
+            assert!(frame.get("stream").is_none() && frame.get("background").is_none());
+            if let Some(id) = frame.get("previous_response_id") {
+                assert_eq!(
+                    Some(id),
+                    previous.as_ref(),
+                    "previous response belongs to another connection"
+                );
             }
-            assert!(headers.starts_with("POST /v1/responses "));
-            assert!(!headers.to_lowercase().contains("authorization:"));
-            let len: usize = headers
-                .to_lowercase()
-                .lines()
-                .find_map(|s| s.strip_prefix("content-length: "))
+            requests.push(frame);
+            if status == 0 {
+                socket = None;
+                continue;
+            }
+            let msg = if status == 200 {
+                body["id"] = json!(format!("resp_{}", requests.len()));
+                previous = Some(body["id"].clone());
+                json!({"type":"response.completed","response":body})
+            } else {
+                previous = None;
+                json!({"type":"error","status":status,"error":body["error"]})
+            };
+            socket
+                .as_mut()
                 .unwrap()
-                .parse()
+                .send(Message::text(msg.to_string()))
                 .unwrap();
-            let mut data = vec![0; len];
-            reader.read_exact(&mut data).unwrap();
-            requests.push(serde_json::from_slice(&data).unwrap());
-            let data = body.to_string();
-            write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
         }
         requests
     });
@@ -119,6 +163,99 @@ fn json_lines(out: &Output) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[test]
+fn skills_use_only_the_personal_and_trusted_project_agents_directories() {
+    let s = Sandbox::new();
+    let home = s.dir.path();
+    let project = &s.project;
+    let nested = project.join("src");
+    fs::create_dir(&nested).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(project)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (base, name, description) in [
+        (
+            home.join(".agents/skills"),
+            "personal",
+            "Personal instructions",
+        ),
+        (home.join(".agents/skills"), "review", "Personal review"),
+        (project.join(".agents/skills"), "review", "Project review"),
+        (
+            project.join(".agents/skills"),
+            "local",
+            "Project instructions",
+        ),
+        (
+            nested.join(".agents/skills"),
+            "nested",
+            "Ignored nested skill",
+        ),
+        (s.home.join("skills"), "custom", "Ignored custom home"),
+        (
+            home.join(".freehand/skills"),
+            "old",
+            "Ignored personal skill",
+        ),
+        (
+            project.join(".freehand/skills"),
+            "legacy",
+            "Ignored project skill",
+        ),
+        (home.join(".codex/skills"), "codex", "Ignored Codex skill"),
+    ] {
+        let folder = base.join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n"),
+        )
+        .unwrap();
+    }
+    let list = || {
+        let out = s.cmd().current_dir(&nested).arg("skills").output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let untrusted = list();
+    assert!(untrusted.contains("Personal instructions") && untrusted.contains("Personal review"));
+    assert!(!untrusted.contains("Project") && !untrusted.contains("Ignored"));
+
+    let (url, worker) = server(vec![reply("reviewed")]);
+    s.configure(
+        &url,
+        json!({"projects":{(project.display().to_string()):"trusted"}}),
+    );
+    let trusted = list();
+    assert!(trusted.contains("Personal instructions") && trusted.contains("Project instructions"));
+    assert!(trusted.contains("Project review") && !trusted.contains("Personal review"));
+    assert!(!trusted.contains("Ignored"));
+    let out = s
+        .cmd()
+        .current_dir(nested)
+        .args(["-p", "/review changes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let requests = worker.join().unwrap();
+    let text = requests[0]["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("Personal instructions") && text.contains("Project instructions"));
+    assert!(!text.contains("Ignored") && !text.contains("Personal review"));
+    let path = project.join(".agents/skills/review/SKILL.md");
+    assert!(text.contains(&format!("read {} first", path.display())) && text.ends_with("changes"));
 }
 
 #[test]
@@ -188,13 +325,14 @@ fn shell_edits_context_and_resume_keeps_the_unedited_history() {
     assert!(!export.contains("forked"));
     let req = worker.join().unwrap();
     assert_eq!(req[0]["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(req[0]["tools"][0]["name"], "bash");
+    assert_eq!(req[0]["tools"][0]["tools"][0]["name"], "bash");
     assert!(
         req[0]["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("project instructions")
     );
+    assert!(req.iter().all(|r| r.get("previous_response_id").is_none()));
     assert_eq!(req[1]["input"][0]["content"], "edited");
     assert_eq!(req[1]["input"][1]["call_id"], "call-1");
     assert!(
@@ -244,14 +382,14 @@ fn invalid_edit_recovery_and_hook_block_commands() {
 }
 
 #[test]
-fn failing_http_is_not_an_answer() {
+fn failing_websocket_event_is_not_an_answer() {
     let sandbox = Sandbox::new();
-    let (url, worker) = server(vec![(401, json!({"error":{"message":"no access"}}))]);
+    let (url, worker) = server(vec![(403, json!({"error":{"message":"no access"}}))]);
     sandbox.configure(&url, json!({}));
     let output = sandbox.cmd().args(["-p", "hello"]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("401"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("403"));
     worker.join().unwrap();
 }
 
@@ -394,6 +532,11 @@ fn compaction_uses_a_tool_free_request_and_archives_history() {
     sandbox.run(&["-p", "remember this"]);
     let events = json_lines(&sandbox.run(&["-c", "-p", "keep going", "--json"]));
     let requests = worker.join().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.get("previous_response_id").is_none())
+    );
     assert_eq!(requests[1]["tools"], json!([]));
     assert!(requests[1]["input"].to_string().contains("remember this"));
     assert!(requests[2]["input"].to_string().contains("<summary>"));
@@ -419,7 +562,8 @@ fn model_can_attach_a_local_image_then_remove_the_original() {
     let requests = worker.join().unwrap();
     let url = &requests[1]["input"][0]["content"][0]["image_url"];
     assert!(url.as_str().unwrap().starts_with("data:image/png;base64,"));
-    assert_eq!(url, &requests[2]["input"][0]["content"][0]["image_url"]);
+    assert_eq!(requests[2]["previous_response_id"], "resp_2");
+    assert!(!requests[2]["input"].to_string().contains("data:image/png"));
     let session = PathBuf::from(events[0]["path"].as_str().unwrap());
     let transcript = fs::read_to_string(session.join("transcript.json")).unwrap();
     assert!(transcript.contains("freehand-image:"));
@@ -427,52 +571,81 @@ fn model_can_attach_a_local_image_then_remove_the_original() {
 }
 
 #[test]
-fn saving_a_key_preserves_an_existing_custom_endpoint_and_hides_the_value() {
-    let sandbox = Sandbox::new();
-    let settings = json!({"api_base":"http://localhost:9999/v1","model":"mine"});
-    let config = sandbox.home.join("config.json");
-    fs::write(&config, settings.to_string()).unwrap();
-    let mut child = sandbox
+fn keys_and_gateway_flags_cannot_bypass_chatgpt_login() {
+    let s = Sandbox::new();
+    let out = s
         .cmd()
-        .args(["login", "openai"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .env("OPENAI_API_KEY", "unused")
+        .args(["-p", "hello"])
+        .output()
         .unwrap();
-    let fake = "test-only-canary";
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(fake.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    assert!(!String::from_utf8_lossy(&out.stdout).contains(fake));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains(fake));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(config).unwrap()).unwrap(),
-        settings
-    );
-    let status = sandbox.run(&["status"]);
-    assert!(!String::from_utf8_lossy(&status.stdout).contains(fake));
-    assert_eq!(
-        fs::metadata(sandbox.home.join("auth.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    sandbox.run(&["logout", "openai"]);
-    assert!(
-        !sandbox
-            .cmd()
-            .arg("status")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("freehand login"));
+    for argv in [
+        ["--api-base", "http://localhost"],
+        ["--provider", "anthropic"],
+        ["--api-key-env", "MY_KEY"],
+        ["login", "openai"],
+        ["logout", "anthropic"],
+    ] {
+        let out = s.cmd().args(argv).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+    assert!(!s.home.join("auth.json").exists());
+}
+
+#[test]
+fn tool_results_only_cross_the_wire_once_and_trace_matches() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![
+        bash("printf result-one"),
+        bash("printf result-two"),
+        reply("done"),
+    ]);
+    s.configure(&url, json!({}));
+    let events = json_lines(&s.run(&["-p", "first task", "--json"]));
+    let requests = worker.join().unwrap();
+    for (i, expected) in [(1, "result-one"), (2, "result-two")] {
+        assert_eq!(requests[i]["previous_response_id"], format!("resp_{i}"));
+        let items = requests[i]["input"].as_array().unwrap();
+        assert_eq!(items[0]["type"], "function_call_output");
+        assert!(items[0]["output"].as_str().unwrap().contains(expected));
+        assert!(!requests[i]["input"].to_string().contains("first task"));
+        let recorded = s.run(&[
+            "trace",
+            events[0]["id"].as_str().unwrap(),
+            "--request",
+            &(i + 1).to_string(),
+        ]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&recorded.stdout).unwrap(),
+            requests[i]
+        );
+    }
+}
+
+#[test]
+fn lost_socket_or_evicted_id_resends_context_without_reexecuting_bash() {
+    for failure in [
+        (0, Value::Null),
+        (400, json!({"error":{"code":"previous_response_not_found"}})),
+    ] {
+        let s = Sandbox::new();
+        let (url, worker) = server(vec![
+            bash("echo run >> counter; printf tool-result"),
+            failure,
+            reply("done"),
+        ]);
+        s.configure(&url, json!({"stream_max_retries":1}));
+        assert_eq!(s.run(&["-p", "first task"]).stdout, b"done\n");
+        let requests = worker.join().unwrap();
+        assert_eq!(requests[1]["previous_response_id"], "resp_1");
+        assert!(requests[2].get("previous_response_id").is_none());
+        assert!(requests[2]["input"].to_string().contains("first task"));
+        assert!(requests[2]["input"].to_string().contains("tool-result"));
+        assert_eq!(
+            fs::read_to_string(s.project.join("counter")).unwrap(),
+            "run\n"
+        );
+    }
 }

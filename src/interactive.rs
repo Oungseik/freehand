@@ -1,12 +1,9 @@
 use crate::{commands, model_catalog};
 use anyhow::{Context, Result, bail, ensure};
-use freehand_core::{
-    Config, Event, Record, Run, Session, Status, auth,
-    config::{SERVICES, WINDOWS},
-};
-use freehand_providers::{Client, Provider};
+use freehand_core::{Config, Event, Record, Run, Session, Status, auth};
+use freehand_openai::Client;
 use freehand_tui::{Action, Entry, Update, View};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
@@ -23,8 +20,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("effort", "Set reasoning effort"),
     ("theme", "Choose light, dark or auto"),
     ("status", "Model, context and credentials"),
-    ("login", "Connect a provider"),
-    ("logout", "Remove a credential"),
+    ("login", "Sign in with ChatGPT"),
+    ("logout", "Sign out of ChatGPT"),
     ("skills", "List skills in this project"),
     ("mcp", "List configured MCP servers"),
     ("context", "Edit transcript in $EDITOR"),
@@ -71,14 +68,12 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         id: s.id.clone(),
         cwd: s.config.workdir.display().to_string(),
         model: s.config.api.model.clone(),
-        provider: s.config.api.provider.to_string(),
         effort: s.config.api.reasoning_effort.clone().unwrap_or_default(),
         meter: s.meter.display(&s.config),
         history,
         commands: cmds.into_iter().collect(),
         theme: settings["theme"].as_str().unwrap_or("auto").to_owned(),
-        warning: auth::problem(&s.home, &s.config)?
-            .map(|_| "No credentials yet. Type /login to connect a provider.".into()),
+        warning: auth::problem(&s.home)?.map(|_| "Type /login to sign in with ChatGPT.".into()),
         trust: (ask && project.trust.is_none()).then(|| project.root.display().to_string()),
     })
 }
@@ -241,33 +236,26 @@ impl Controller {
         let text = match action {
             Action::Quit => return Ok(true),
             Action::Submit(text) => text,
-            Action::AccountChanged { login, service } => {
+            Action::AccountChanged { login } => {
+                self.client.reset();
                 if login && self.session.history.is_empty() {
-                    let mut overrides = freehand_core::Overrides::default();
-                    let preset = &SERVICES[&service];
-                    if service == "chatgpt" {
-                        overrides.provider = Some(Provider::Responses);
-                    } else if let Some(p) = preset["provider"].as_str() {
-                        overrides.provider = Some(p.parse()?);
-                    }
-                    let settings = if service == "chatgpt" {
-                        let settings = self.session.home.settings()?;
-                        if settings["auth"] == "chatgpt" {
-                            settings
-                        } else {
-                            json!({"auth":"chatgpt"})
-                        }
-                    } else {
-                        preset.clone()
-                    };
-                    let mut new =
-                        Config::new(&self.session.config.workdir, &settings, &overrides, true)?;
+                    let settings = self.session.home.settings()?;
+                    let mut new = Config::new(
+                        &self.session.config.workdir,
+                        &settings,
+                        &Default::default(),
+                        true,
+                    )?;
                     new.project_instructions = self.session.config.project_instructions;
                     self.session.config = new;
                     self.session.persist_config()?;
                 }
                 self.refresh()?;
-                self.notice(format!("{service} credentials updated."));
+                self.notice(if login {
+                    "Signed in with ChatGPT."
+                } else {
+                    "Signed out of ChatGPT."
+                });
                 return Ok(false);
             }
             _ => return Ok(false),
@@ -294,7 +282,7 @@ impl Controller {
             }
         }
         if !text.starts_with('!')
-            && let Some(problem) = auth::problem(&self.session.home, &self.session.config)?
+            && let Some(problem) = auth::problem(&self.session.home)?
         {
             self.notice(problem);
             self.update(Update::Prefill(text));
@@ -336,7 +324,7 @@ impl Controller {
                     .submit(
                         text,
                         Run {
-                            client: &self.client,
+                            client: &mut self.client,
                             cancel: &cancel,
                             incoming: Some(&mut incoming),
                             emit: &emit,
@@ -387,7 +375,7 @@ impl Controller {
             )),
             "status" | "usage" => self.notice(format!(
                 "{} · {} · {}\n{}\n{}\n{}",
-                cfg.api.provider,
+                "ChatGPT WebSocket",
                 cfg.api.model,
                 s.id,
                 s.meter.display(cfg),
@@ -410,17 +398,13 @@ impl Controller {
                     ));
                 }
             }
-            "login" | "logout" if arg.is_empty() => {
-                self.picker(cmd, entries(&["chatgpt", "openai", "anthropic"]))
-            }
             "login" | "logout" => {
                 ensure!(
-                    matches!(arg, "chatgpt" | "openai" | "anthropic"),
-                    "Use freehand login or logout from the shell for other providers"
+                    arg.is_empty() || arg == "chatgpt",
+                    "Freehand only supports ChatGPT. Use /{cmd}."
                 );
                 self.update(Update::Account {
                     login: cmd == "login",
-                    service: arg.into(),
                 });
             }
             "context" => {
@@ -444,6 +428,7 @@ impl Controller {
                     .find(arg)?
                     .context("No single session matches that ID")?;
                 self.session = Session::open(&s.home, &row.id)?;
+                self.client.reset();
                 self.refresh()?;
             }
             "new" | "clear" => {
@@ -488,8 +473,8 @@ impl Controller {
                 let unit = if count == 1 { "file" } else { "files" };
                 self.notice(format!("Restored {count} {unit}"));
             }
-            "model" if arg.is_empty() && auth::uses_plan(&s.home, cfg)? => {
-                let models = model_catalog::fetch(&s.home, cfg).await?;
+            "model" if arg.is_empty() => {
+                let models = model_catalog::fetch(&s.home).await?;
                 self.picker(
                     cmd,
                     models
@@ -500,39 +485,6 @@ impl Controller {
                                 label.push_str(" · current");
                             }
                             (model.id, label)
-                        })
-                        .collect(),
-                );
-            }
-            "model" if arg.is_empty() => {
-                let settings = s.home.settings()?;
-                let mut names = vec![cfg.api.model.clone()];
-                if let Some(list) = settings["model_lists"][&cfg.api.api_base].as_array() {
-                    names.extend(list.iter().filter_map(Value::as_str).map(String::from));
-                } else if cfg.official() {
-                    let prefix = if cfg.api.provider == Provider::Anthropic {
-                        "claude-"
-                    } else {
-                        "gpt-"
-                    };
-                    names.extend(
-                        WINDOWS
-                            .as_object()
-                            .into_iter()
-                            .flat_map(|m| m.keys())
-                            .filter(|m| m.starts_with(prefix))
-                            .cloned(),
-                    );
-                }
-                names.sort();
-                names.dedup();
-                self.picker(
-                    cmd,
-                    names
-                        .into_iter()
-                        .map(|name| {
-                            let note = if name == cfg.api.model { "current" } else { "" };
-                            (name, note.into())
                         })
                         .collect(),
                 );
@@ -582,7 +534,7 @@ pub async fn start(session: Session, initial: Option<String>, pick: bool, new: b
         session,
         updates,
         actions,
-        client: Client::new()?,
+        client: Client::default(),
     };
     let ui = tokio::spawn(freehand_tui::run(initial_view, tx, rx));
     let result = controller.process(initial, pick, ask).await;

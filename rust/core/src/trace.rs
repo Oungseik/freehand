@@ -2,7 +2,7 @@
 //! Only JSON payloads enter the trace. Authentication headers stay in the transport.
 use crate::{Home, directory, meter::grouped, now, write};
 use anyhow::{Context, Result, bail, ensure};
-use freehand_providers::Usage;
+use freehand_openai::Usage;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

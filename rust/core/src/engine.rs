@@ -1,7 +1,7 @@
 //! A single model-driven loop. A completed reply without tool calls ends a submission.
 use crate::{Record, Session, auth, compaction, context, hooks, images, trace::Trace, write};
 use anyhow::{Result, ensure};
-use freehand_providers::{Attempt, Call, Client, Request};
+use freehand_openai::{Attempt, Call, Client, Request};
 use freehand_shell::{BashArgs, Shell};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -99,7 +99,7 @@ impl Status {
 }
 
 pub struct Run<'a> {
-    pub client: &'a Client,
+    pub client: &'a mut Client,
     pub cancel: &'a CancellationToken,
     pub incoming: Option<&'a mut UnboundedReceiver<String>>,
     pub emit: &'a (dyn Fn(Event) + Send + Sync),
@@ -112,13 +112,14 @@ fn stopped() -> (Status, String) {
 
 impl Session {
     fn note(&mut self, text: &str) {
-        self.items.push(self.config.api.provider.note(text));
+        self.items.push(freehand_openai::note(text));
     }
 
-    fn merge_edit(&mut self, tail: Vec<Value>, run: &Run<'_>, trace: &mut Trace) -> Result<()> {
+    fn merge_edit(&mut self, tail: Vec<Value>, run: &mut Run<'_>, trace: &mut Trace) -> Result<()> {
         let mut notice = None;
         match self.read_edit() {
             Ok(Some(old)) => {
+                run.client.invalidate_context();
                 let (before, after) = (old.len(), self.items.len());
                 trace.edit(
                     self.meter.turn,
@@ -168,7 +169,7 @@ impl Session {
                 "{transcript_path}",
                 &self.path.join("transcript.json").to_string_lossy(),
             )
-            .replace("{image_part}", self.config.api.provider.image_part());
+            .replace("{image_part}", "an input_image part");
         if self.config.progress_updates {
             prompt.push_str(include_str!("../data/progress.md"));
         }
@@ -193,26 +194,20 @@ impl Session {
         } else {
             expanded
         };
-        self.items.push(self.config.api.provider.user(&message));
+        self.items.push(freehand_openai::user(&message));
         self.record(Record::User { text: text.into() })
     }
 
     pub async fn submit(&mut self, text: &str, mut run: Run<'_>) -> Result<(Status, String)> {
         let _lock = self.lock()?;
         self.config.validate()?;
-        if !self.config.api.is_chatgpt() {
-            auth::pin_plan(&self.home, &mut self.config)?;
-            if self.config.api.is_chatgpt() {
-                crate::save(&self.path.join("config.json"), &self.config)?;
-            }
-        }
-        if let Some(error) = auth::problem(&self.home, &self.config)? {
+        if let Some(error) = auth::problem(&self.home)? {
             anyhow::bail!(error);
         }
         ensure!(!text.trim().is_empty(), "Empty message");
         self.reload()?;
         let mut trace = Trace::open(&self.home, &self.id)?;
-        self.merge_edit(vec![], &run, &mut trace)?;
+        self.merge_edit(vec![], &mut run, &mut trace)?;
         self.add_message(text)?;
         self.meter.status = "running".into();
         self.save()?;
@@ -310,14 +305,12 @@ impl Session {
             (run.emit)(Event::ModelCall {
                 turn: self.meter.turn,
             });
-            let auth::Connection { api, key } = tokio::select! {
+            let access = tokio::select! {
                 _=run.cancel.cancelled()=>return Ok(stopped()),
-                auth=auth::connect(&self.home,&self.config,refresh)=>auth?,
+                auth=auth::access(&self.home,refresh)=>auth?,
             };
             if !compacted && !refresh {
-                compacted = self
-                    .compact(false, &api, key.as_deref(), run, trace)
-                    .await?;
+                compacted = self.compact(false, &access, run, trace).await?;
             }
             if run.cancel.is_cancelled() {
                 return Ok(stopped());
@@ -336,8 +329,8 @@ impl Session {
             let mut outgoing = self.items.clone();
             images::convert(self, &mut outgoing, true);
             let request = Request {
-                api: &api,
-                key: key.as_deref(),
+                api: &self.config.api,
+                access: &access,
                 session_id: &self.meter.session_id,
                 prompt: &prompt,
                 items: &outgoing,
@@ -354,12 +347,7 @@ impl Session {
             let reply = match response {
                 None => {
                     if !partial.is_empty() {
-                        let message = match api.provider {
-                            freehand_providers::Provider::Responses => {
-                                json!({"role":"assistant","type":"message","content":[{"type":"output_text","text":partial}]})
-                            }
-                            _ => json!({"role":"assistant","content":partial}),
-                        };
+                        let message = json!({"role":"assistant","type":"message","content":[{"type":"output_text","text":partial}]});
                         self.items.push(message);
                         self.record(Record::Assistant {
                             text: partial.clone(),
@@ -370,13 +358,13 @@ impl Session {
                     self.save()?;
                     return Ok(stopped());
                 }
-                Some(Err(e)) if e.status() == Some(401) && api.is_chatgpt() && !refresh => {
+                Some(Err(e)) if e.status() == Some(401) && !refresh && partial.is_empty() => {
                     self.meter.turn -= 1;
                     refresh = true;
                     continue;
                 }
                 Some(Err(e)) if compaction::overflow(&e) => {
-                    if !compacted && self.compact(true, &api, key.as_deref(), run, trace).await? {
+                    if !compacted && self.compact(true, &access, run, trace).await? {
                         compacted = true;
                         continue;
                     }
@@ -442,7 +430,7 @@ impl Session {
                 } else {
                     self.tool(call, i + 1, run).await?
                 };
-                tail.push(api.provider.tool_result(&call.id, &result));
+                tail.push(freehand_openai::tool_result(&call.id, &result));
             }
             self.merge_edit(tail, run, trace)?;
             if reply.incomplete {
@@ -474,9 +462,8 @@ impl Session {
     async fn compact(
         &mut self,
         force: bool,
-        api: &freehand_providers::Api,
-        key: Option<&str>,
-        run: &Run<'_>,
+        access: &freehand_openai::Access,
+        run: &mut Run<'_>,
         trace: &mut Trace,
     ) -> Result<bool> {
         let Some(plan) = compaction::plan(self, force) else {
@@ -491,30 +478,8 @@ impl Session {
                 "fallback"
             },
         });
-        let mut api = api.clone();
-        // Summary requests cannot inherit a forced tool or response schema.
-        if let Some(extra) = api
-            .extra
-            .get_mut("request_extra")
-            .and_then(Value::as_object_mut)
-        {
-            for k in [
-                "tools",
-                "tool_choice",
-                "parallel_tool_calls",
-                "messages",
-                "input",
-                "system",
-                "instructions",
-                "max_tokens",
-                "max_completion_tokens",
-                "max_output_tokens",
-                "response_format",
-                "text",
-            ] {
-                extra.remove(k);
-            }
-        }
+        // Summaries are independent requests, never continuations of the live transcript.
+        run.client.invalidate_context();
         let mut summary = String::new();
         for (part, split) in [
             (Some(&plan.input), false),
@@ -523,12 +488,7 @@ impl Session {
             let Some(text) = part.filter(|v| !v.is_empty()) else {
                 continue;
             };
-            let cap = self
-                .config
-                .option("max_output_tokens")
-                .as_u64()
-                .unwrap_or(16384);
-            let items = [api.provider.user(text)];
+            let items = [freehand_openai::user(text)];
             let limit = self
                 .config
                 .context_window
@@ -539,18 +499,17 @@ impl Session {
                             + 1024,
                     )
                 })
-                .unwrap_or(cap)
-                .min(cap);
+                .unwrap_or(u64::MAX);
             if limit < 256 {
                 (run.emit)(Event::CompactionFailed {
                     error: "not enough context space to generate a summary".into(),
                 });
                 return Ok(false);
             }
-            api.extra.insert("max_output_tokens".into(), json!(limit));
+            run.client.invalidate_context();
             let req = Request {
-                api: &api,
-                key,
+                api: &self.config.api,
+                access,
                 session_id: &self.meter.session_id,
                 prompt: &plan.prompt,
                 items: &items,
@@ -560,6 +519,7 @@ impl Session {
                 _=run.cancel.cancelled()=>return Ok(false),
                 reply=run.client.observe(req,|_|{},recorder(trace,self.meter.turn))=>reply,
             };
+            run.client.invalidate_context();
             let reply = match response {
                 Ok(reply) => reply,
                 Err(e) => {
@@ -713,14 +673,12 @@ impl Session {
     }
 }
 
-fn rejected_edit(e: &freehand_providers::Error) -> bool {
+fn rejected_edit(e: &freehand_openai::Error) -> bool {
     let message = e.to_string().to_lowercase();
     match e.status() {
         Some(400) => !message.contains("effort"),
         Some(422) => {
-            ["messages[", "messages.", "input[", "input."]
-                .iter()
-                .any(|s| message.contains(s))
+            ["input[", "input."].iter().any(|s| message.contains(s))
                 && [
                     "missing field",
                     "invalid type",

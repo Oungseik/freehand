@@ -23,7 +23,6 @@ pub struct View {
     pub id: String,
     pub cwd: String,
     pub model: String,
-    pub provider: String,
     pub effort: String,
     pub meter: String,
     pub history: Vec<Entry>,
@@ -75,7 +74,6 @@ pub enum Update {
     },
     Account {
         login: bool,
-        service: String,
     },
     Prefill(String),
     Theme(String),
@@ -86,7 +84,7 @@ pub enum Update {
 pub enum Action {
     Submit(String),
     Trust(bool),
-    AccountChanged { login: bool, service: String },
+    AccountChanged { login: bool },
     Cancel,
     Quit,
 }
@@ -133,7 +131,7 @@ async fn edit(path: Option<&Path>, state: &mut State) -> Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 enum External {
     Edit(Option<PathBuf>),
-    Account { login: bool, service: String },
+    Account { login: bool },
 }
 
 impl External {
@@ -143,34 +141,25 @@ impl External {
                 edit(path.as_deref(), state).await?;
                 Ok(None)
             }
-            Self::Account { login, service } => {
+            Self::Account { login } => {
                 // The normal CLI handles hidden input. Neither credentials nor output
                 // from the account process enter this terminal's conversation.
-                let mut command = account_command(login, &service)?;
+                let mut command = account_command(login)?;
                 let success = command.status().await.is_ok_and(|s| s.success());
                 ensure!(
                     success,
                     "Account command failed. Check the terminal for details."
                 );
-                Ok(Some(Action::AccountChanged { login, service }))
+                Ok(Some(Action::AccountChanged { login }))
             }
         }
     }
 }
 
-fn account_command(login: bool, service: &str) -> Result<tokio::process::Command> {
-    ensure!(
-        !service.is_empty()
-            && !service.starts_with('-')
-            && service
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "Invalid account service"
-    );
+fn account_command(login: bool) -> Result<tokio::process::Command> {
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
         .arg(if login { "login" } else { "logout" })
-        .arg(service)
         .kill_on_drop(true);
     Ok(command)
 }

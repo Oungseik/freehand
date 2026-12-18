@@ -1,6 +1,6 @@
 # Freehand for Linux
 
-A standalone terminal coding agent written in Rust. This is an independent CLI rewrite of
+A Linux terminal coding agent for ChatGPT subscriptions, written in Rust. This is an independent CLI rewrite of
 [Microsoft FreeHand](https://github.com/microsoft/FreeHand/tree/f0e2395f46d07c3b55b51c285fd200db9df9979c).
 It runs the same agent loop in a Ratatui terminal and in scripts. The model has one tool,
 `bash`, and can edit the conversation it receives on the next call.
@@ -38,7 +38,7 @@ same `FREEHAND_HOME` in future shells to reuse your login and sessions.
 
 ```sh
 export FREEHAND_HOME="$HOME/.freehand-rust"
-./target/release/freehand login --default
+./target/release/freehand login
 ./target/release/freehand status
 ./target/release/freehand check
 ./target/release/freehand
@@ -54,48 +54,49 @@ signing keys and loads your account's visible models. It keeps an available conf
 model or picks the first listed one. Use `/model` to fetch the current choices. If the
 catalog was unavailable at sign-in, retry with `freehand models` and use `--model ID`.
 
-`login --default` selects `"auth": "chatgpt"` for new sessions. They require ChatGPT
-authorization even when an API key exists. Older sessions keep their saved connections.
-`status` checks local credentials. `check` sends a short live request that uses your
-plan allowance. [Manage usage](https://chatgpt.com/settings/usage) if the app or account
-reaches a limit. The CLI tracks token counts and estimates API costs locally.
-Check ChatGPT settings for remaining plan usage.
+Freehand uses only ChatGPT OAuth. It ignores saved API keys and key environment
+variables for model calls. `status` checks local credentials. `check` opens a real
+WebSocket and sends a short request that uses your plan allowance. Use
+[ChatGPT settings](https://chatgpt.com/settings/usage) to check usage. Local cost
+estimates are based on API rates and do not track your subscription balance.
 
-[Plan requests over HTTP](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
-stream with `store: false`. The CLI resends the active local transcript, including tool
-results, on each request. It does not require a persistent server conversation.
+## What travels over the socket
 
-### Other providers
+The [Responses WebSocket](https://developers.openai.com/api/docs/guides/websocket-mode)
+at `wss://api.openai.com/v1/responses` is the only inference transport. The network
+must allow a direct WebSocket connection. Authentication and model discovery use
+HTTPS. The CLI never falls back to HTTP inference.
 
-For these examples, install the command on PATH or substitute `./target/release/freehand`.
+| Situation | What Freehand sends |
+| --- | --- |
+| First request, new process, resume or fork | Active local transcript |
+| Same socket, unchanged history and settings | Previous response ID and just the new items, including Bash results |
+| Edit, summary, model or effort change | Full current context without the old response ID |
+| Lost connection, token rotation or expired response ID | Full current context, including completed tool results |
 
-```sh
-freehand login openai              # or OPENAI_API_KEY
-freehand login anthropic --default # or ANTHROPIC_API_KEY and --provider anthropic
-freehand status                    # credential sources, without their values
-```
+The client keeps the transcript locally and uses `store: false`. A continuation ID
+is valid only on the [authenticated connection](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+that produced it. Esc cancels an in-flight request by dropping that socket. Automatic
+network retries stop after visible text has streamed. Only finalized tool calls can
+run. Replaying previously completed results does not execute those commands again.
 
-`freehand check` makes a small live request that may incur charges.
-`freehand models` queries the provider. Add `--sync` to save its IDs for the model picker.
+### Moving from the multi-provider build
 
-For a local OpenAI-compatible Chat Completions server, replace MODEL with an installed
-model that supports tool calls.
+Run `freehand login` to authorize the account and select an available model. The
+previous `login --default` command is accepted for compatibility. `freehand models`
+lists choices in account order. Add `--sync` to replace an unavailable default with
+the first listed model. Use a model ID from the list with `--model`.
 
-```sh
-freehand --provider openai-chat --api-base http://127.0.0.1:11434/v1 --model MODEL
-```
-
-A custom endpoint receives no implicit provider key. Pass `--api-key-env NAME` to choose
-one. `freehand login --key-env NAME` stores a key under that name in `auth.json` with
-mode 0600. Environment variables win over saved values. The ChatGPT sign-in is restricted
-to the official OpenAI Responses endpoint.
+Sessions saved with ChatGPT OAuth can resume. Sessions explicitly configured for
+a different endpoint, API key or protocol cannot send their history. They remain
+available for export. Start a new session with `freehand`. The old `--provider`,
+`--api-base` and `--api-key-env` options have been removed.
 
 ## Terminal
 
 Start in a project directory with `freehand` or `freehand "Review the last commit"`.
 Choose whether to load project instructions when prompted. Use `?` for shortcuts and
-`/` for commands. The footer tracks model, context and token usage. It shows the ChatGPT plan
-or an estimated API cost when pricing is known.
+`/` for commands. The footer shows the model, context usage, token counts and ChatGPT plan.
 
 | Input | Action |
 | --- | --- |
@@ -138,27 +139,25 @@ freehand gc --dry-run --days 30
 Plain `-p` writes activity to stderr and the final answer to stdout. `--json` writes
 newline-delimited events. The first session event gives its ID and directory. The
 final result includes status, summary and usage. Check the status for budget stops.
-Ctrl-C returns 130. Sessions resume in their original working directory and retain
-their API connection. A unique session ID prefix works wherever an ID is accepted.
+Ctrl-C returns 130. Sessions resume in their original working directory with a new
+WebSocket connection. A unique session ID prefix works wherever an ID is accepted.
 
 Each session includes the prompt, configuration, editable `transcript.json`, human-facing
 message history and full command logs. Trace files under `$FREEHAND_HOME/trace` let
-you reconstruct model requests. They, exports and snapshots can contain sensitive
+you reconstruct individual WebSocket requests. A continuation records its delta and
+previous response ID. They, exports and snapshots can contain sensitive
 project data, including content removed from the model's context. Treat them as private.
 Removal moves a conversation and its trace into trash. Garbage collection removes
 expired entries marked by this build.
 
 ## Settings, skills and MCP
 
-For example, these settings in `$FREEHAND_HOME/config.json` select a local model and
-reduce inherited environment variables. Replace MODEL before starting.
+These optional settings in `$FREEHAND_HOME/config.json` set reasoning effort and
+reduce the environment inherited by Bash.
 
 ```json
 {
-  "provider": "openai-chat",
-  "api_base": "http://127.0.0.1:11434/v1",
-  "model": "MODEL",
-  "auth": "none",
+  "reasoning_effort": "high",
   "bash_timeout_s": 120,
   "tool_output_max_chars": 40000,
   "shell_environment_policy": {
@@ -168,19 +167,22 @@ reduce inherited environment variables. Replace MODEL before starting.
 }
 ```
 
-The three protocols are `openai-responses`, `openai-chat` and `anthropic`. Supported
-settings include `stream`, `reasoning_effort`, `service_tier`, `request_extra`,
-`max_turns`, `max_cost_usd`, `pricing_per_token`, `context_window`, `max_output_tokens`,
-`request_max_retries`, `stream_max_retries` and `stream_idle_timeout_ms`.
+Other settings include `model`, `service_tier`, `max_turns`, `max_cost_usd`,
+`pricing_per_token`, `context_window`, `request_max_retries`, `stream_max_retries`
+and `stream_idle_timeout_ms`. Dollar limits use the estimated API cost.
 Proactive summaries are off by default. Set `compaction.enabled` within a `compaction`
 object to enable them. At the context limit the agent can still request a recovery
 summary. The original items are archived under the session's `log/outputs` directory.
 
 - Personal instructions live in `$FREEHAND_HOME/AGENTS.md`. Trusted projects also load
   `AGENTS.md` or `CLAUDE.md` along the path from the Git root to the working directory.
-- Place skills in `$FREEHAND_HOME/skills/NAME/SKILL.md` or a trusted project's
-  `.agents/skills` or `.freehand/skills`. Markdown commands in `$FREEHAND_HOME/commands`
-  and trusted `.freehand/commands` can reference `$ARGUMENTS`.
+- Place personal skills in `~/.agents/skills/NAME/SKILL.md`. A trusted project can
+  add or override them in `.agents/skills/NAME/SKILL.md` at the Git root, or in the
+  working directory outside Git. These are the only two skill locations, regardless
+  of `FREEHAND_HOME`. List skills with `freehand skills` or `/skills`. Use `/NAME` to
+  invoke one.
+- Markdown commands in `$FREEHAND_HOME/commands` and trusted `.freehand/commands`
+  can reference `$ARGUMENTS`.
 - Global lifecycle hooks support `on_session_start`, `pre_bash`, `post_bash` and
   `post_turn`. A failed pre-hook blocks the model's command.
 - MCP servers are reached through Bash. Use `freehand mcp add NAME -- COMMAND [ARGS...]`
@@ -190,7 +192,7 @@ summary. The original items are archived under the session's `log/outputs` direc
 ## Development and compatibility
 
 The workspace separates the executable in `src/`, session and agent behavior in
-`rust/core`, HTTP and SSE in `rust/providers`, Linux process control and snapshots in
+`rust/core`, the Responses WebSocket in `rust/openai`, Linux process control and snapshots in
 `rust/shell`, and the Ratatui front end in `rust/tui`. See [the migration notes](rust/MAP.md)
 for the reference revision, offline comparisons and remaining differences.
 
@@ -204,15 +206,14 @@ python3 rust/oauth-smoke.py target/debug/freehand
 ```
 
 The optional Python scripts exercise the binary with local fixtures. The OAuth fixture
-uses the OpenSSL command line from `nix develop` to sign temporary test tokens. The two comparisons
-below also require the reference checkout and its Python dependencies. Run the first
+uses the OpenSSL command line from `nix develop` to sign temporary test tokens. The comparison
+below requires the reference checkout and its Python dependencies. Run it
 inside `nix develop` and set `PYTHON` to the reference virtual environment's interpreter.
 
 ```sh
 PYTHON=/path/to/venv/bin/python rust/compare.sh /path/to/FreeHand target/debug/freehand
-/path/to/venv/bin/python -B rust/providers-smoke.py /path/to/FreeHand target/debug/freehand
 ```
 
-The original FreeHand prompt, tool schema, command templates, provider and pricing
+The original FreeHand prompt, tool schema, command templates, context and pricing
 tables and branding come from Microsoft FreeHand under the [MIT license](LICENSE).
 Compaction includes adaptations credited in the [Earendil notice](rust/core/data/compaction-LICENSE).

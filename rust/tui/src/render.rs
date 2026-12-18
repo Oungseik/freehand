@@ -120,7 +120,7 @@ fn welcome(frame: &mut Frame, area: Rect, state: &State, p: Palette) {
             view.model.as_str().fg(p.accent),
             format!("   {}", view.effort).fg(p.dim),
         ]));
-        lines.push(Line::from(view.provider.as_str()).fg(p.dim));
+        lines.push(Line::from("ChatGPT · WebSocket").fg(p.dim));
     }
     if logo {
         for (line, (mark, color)) in lines.iter_mut().zip(MARK.into_iter().zip(COLORS)) {

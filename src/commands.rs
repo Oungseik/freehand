@@ -1,29 +1,21 @@
 use super::{Command, SessionAction, mcp, model_catalog};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
-use freehand_core::{
-    Config, Home, Overrides, Session, auth, config::SERVICES, context::Project, now, read_json,
-};
-use freehand_providers::{Client, Provider, Request};
-use serde_json::{Value, json};
+use freehand_core::{Config, Home, Overrides, Session, auth, context::Project, now, read_json};
+use freehand_openai::{Client, Request};
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
 };
 
 #[derive(clap::Args)]
 pub struct Login {
-    /// chatgpt, openai, anthropic or an OpenAI-compatible service preset
-    #[arg(default_value = "chatgpt")]
-    service: String,
-    /// Save a key for a named environment variable
-    #[arg(long)]
-    key_env: Option<String>,
-    /// Use this service for new sessions
-    #[arg(long)]
+    // Retain compatibility with the previous ChatGPT setup command.
+    #[arg(long, hide = true)]
     default: bool,
     #[arg(long, default_value_t = 1455)]
     port: u16,
@@ -31,150 +23,32 @@ pub struct Login {
     new_account: bool,
     #[arg(long)]
     no_browser: bool,
-    #[arg(long)]
-    region: Option<String>,
-    #[arg(long)]
-    resource: Option<String>,
-    #[arg(long)]
-    deployment: Option<String>,
-}
-
-fn key_name<'a>(service: &str, key_env: Option<&'a str>) -> Result<&'a str> {
-    key_env
-        .or_else(|| SERVICES[service]["api_key_env"].as_str())
-        .context("Unknown service. Use login openai, login anthropic or login --key-env NAME.")
-}
-
-fn default_service(home: &Home, preset: &Value) -> Result<()> {
-    home.update(|v| {
-        let obj = v
-            .as_object_mut()
-            .context("Expected a configuration object")?;
-        for k in [
-            "gateway",
-            "api_base",
-            "api_key_env",
-            "model",
-            "auth",
-            "request_extra",
-            "service_tier",
-            "context_window",
-            "model_options",
-            "max_output_tokens",
-        ] {
-            obj.remove(k);
-        }
-        for k in ["provider", "model", "api_base", "api_key_env", "auth"] {
-            if let Some(value) = preset.get(k) {
-                obj.insert(k.into(), value.clone());
-            }
-        }
-        Ok(())
-    })
 }
 
 async fn login(home: &Home, options: Login) -> Result<()> {
-    let service = options.service.as_str();
-    if service == "chatgpt" && options.key_env.is_none() {
-        auth::login(home, options.port, options.no_browser, options.new_account).await?;
-        let current = home.settings()?;
-        let can_use_plan = current["provider"].as_str().unwrap_or("openai-responses")
-            == "openai-responses"
-            && current["gateway"]["api_base"].is_null()
-            && current["api_base"]
-                .as_str()
-                .is_none_or(|base| base.trim_end_matches('/') == Provider::Responses.api_base())
-            && matches!(current["auth"].as_str(), None | Some("chatgpt" | "auto"))
-            && current["api_key_env"]
-                .as_str()
-                .is_none_or(|name| name == "OPENAI_API_KEY");
-        if !options.default && !can_use_plan {
-            eprintln!(
-                "New sessions still use the configured connection. Use `freehand login --default` to select the ChatGPT plan."
-            );
+    auth::login(home, options.port, options.no_browser, options.new_account).await?;
+    let choices = match model_catalog::fetch(home).await {
+        Ok(models) => models,
+        Err(e) => {
+            eprintln!("Could not load ChatGPT models. Retry with `freehand models`. {e}");
             return Ok(());
         }
-        let mut preset = json!({"provider":"openai-responses","auth":"chatgpt"});
-        let cfg = Config::new(&env::current_dir()?, &preset, &Overrides::default(), false)?;
-        match model_catalog::fetch(home, &cfg).await {
-            Ok(choices) => {
-                let selected = choices
-                    .iter()
-                    .find(|m| current["model"] == m.id)
-                    .unwrap_or(&choices[0]);
-                println!("ChatGPT model · {} ({})", selected.label, selected.id);
-                preset["model"] = json!(selected.id);
-            }
-            Err(err) => {
-                eprintln!("Could not load ChatGPT models. Retry with `freehand models`. {err}")
-            }
-        }
-        if options.default && !can_use_plan {
-            default_service(home, &preset)?;
-        } else {
-            home.update(|v| {
-                v["auth"] = json!("chatgpt");
-                if !preset["model"].is_null() && v["model"] != preset["model"] {
-                    v["model"] = preset["model"].clone();
-                    v.as_object_mut().unwrap().remove("context_window");
-                }
-                Ok(())
-            })?;
-        }
-        return Ok(());
-    }
-    let name = key_name(service, options.key_env.as_deref())?;
-    let mut preset = SERVICES[service].clone();
-    let existing = home.settings()?;
-    let first = [
-        "provider",
-        "gateway",
-        "model",
-        "api_base",
-        "api_key_env",
-        "active_connection",
-    ]
-    .iter()
-    .all(|key| existing.get(*key).is_none());
-    if let Some(url) = preset["api_base"].as_str() {
-        let mut url = url.to_owned();
-        for (field, value) in [
-            ("region", options.region.as_deref().or(Some("us-east-1"))),
-            ("resource", options.resource.as_deref()),
-        ] {
-            let placeholder = format!("{{{field}}}");
-            if url.contains(&placeholder) {
-                let value = value.with_context(|| format!("Provide --{field}"))?;
-                ensure!(
-                    !value.is_empty()
-                        && value
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                    "Invalid {field}"
-                );
-                url = url.replace(&placeholder, value);
-            }
-        }
-        preset["api_base"] = json!(url);
-        if preset["deployment"] == true {
-            preset["model"] = json!(options.deployment.context("Provide --deployment")?);
-        }
-    }
-    let key = if io::stdin().is_terminal() {
-        rpassword::prompt_password(format!("{name} (hidden): "))?
-    } else {
-        let mut key = String::new();
-        io::stdin().read_line(&mut key)?;
-        key
     };
-    ensure!(!key.trim().is_empty(), "No API key entered");
-    auth::set_key(home, name, Some(key.trim()))?;
-    if preset.is_object() && (options.default || first) && options.key_env.is_none() {
-        preset["auth"] = json!("api_key");
-        default_service(home, &preset)?;
-    }
-    println!("Saved {name} in {}", home.0.join("auth.json").display());
-    Ok(())
+    home.update(|v| {
+        let selected = choices
+            .iter()
+            .find(|m| v["model"] == m.id)
+            .unwrap_or(&choices[0]);
+        println!("ChatGPT model · {} ({})", selected.label, selected.id);
+        v["auth"] = json!("chatgpt");
+        if v["model"] != selected.id {
+            v["model"] = json!(selected.id);
+            v.as_object_mut()
+                .context("Expected a settings object")?
+                .remove("context_window");
+        }
+        Ok(())
+    })
 }
 
 pub fn skills(project: &Project, trusted: bool) -> String {
@@ -189,7 +63,7 @@ pub fn skills(project: &Project, trusted: bool) -> String {
         ));
     }
     if found.is_empty() {
-        lines.push("No skills. A skill is a directory with a SKILL.md that opens with `name:` and `description:`, in:".to_owned());
+        lines.push("No skills found. Add NAME/SKILL.md under one of these directories.".to_owned());
         for d in project.skill_dirs(trusted) {
             lines.push(format!("  {}", d.display()));
         }
@@ -200,23 +74,19 @@ pub fn skills(project: &Project, trusted: bool) -> String {
     lines.join("\n")
 }
 
-async fn models(home: &Home, cfg: &Config, sync: bool) -> Result<()> {
-    let base = cfg.api.api_base.trim_end_matches('/');
-    let entries: Vec<_> = model_catalog::fetch(home, cfg)
-        .await?
-        .into_iter()
-        .map(|model| model.id)
-        .collect();
-    for name in &entries {
-        println!("{name}");
+async fn models(home: &Home, sync: bool) -> Result<()> {
+    let models = model_catalog::fetch(home).await?;
+    for m in &models {
+        println!("{}", m.id);
     }
     if sync {
         home.update(|v| {
-            ensure!(
-                v["model_lists"].is_null() || v["model_lists"].is_object(),
-                "Invalid model_lists setting"
-            );
-            v["model_lists"][base] = json!(entries);
+            if !models.iter().any(|m| v["model"] == m.id) {
+                v["model"] = json!(models[0].id);
+                v.as_object_mut()
+                    .context("Expected settings object")?
+                    .remove("context_window");
+            }
             Ok(())
         })?;
     }
@@ -233,7 +103,7 @@ fn doctor(home: &Home, cwd: &Path) -> Result<()> {
     let private = home.0.metadata()?.permissions().mode() & 0o077 == 0;
     let cfg = Config::new(cwd, &home.settings()?, &Overrides::default(), false)?;
     println!(
-        "Freehand {} · Linux {}\nHome  {}\nBash  {}\nWorking directory  {}\nProject instructions  {}\nModel  {} · {}",
+        "Freehand {} · Linux {}\nHome  {}\nBash  {}\nWorking directory  {}\nProject instructions  {}\nModel  ChatGPT · {}",
         env!("CARGO_PKG_VERSION"),
         env::consts::ARCH,
         home.0.display(),
@@ -244,13 +114,12 @@ fn doctor(home: &Home, cwd: &Path) -> Result<()> {
         } else {
             "disabled"
         },
-        cfg.api.provider,
         cfg.api.model
     );
     if !private {
         println!("Warning: Freehand home is accessible to other users. Set permissions to 0700.");
     }
-    if let Some(reason) = auth::problem(home, &cfg)? {
+    if let Some(reason) = auth::problem(home)? {
         println!("{reason}");
     }
     println!("Bash runs without a sandbox or approval prompts.");
@@ -321,66 +190,39 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
             return Ok(u8::from(!any));
         }
         Command::Login(opts) => login(home, opts).await?,
-        Command::Logout { service, key_env } => {
-            if service == "chatgpt" && key_env.is_none() {
-                auth::logout(home).await?;
-            } else {
-                let name = key_name(&service, key_env.as_deref())?;
-                if auth::set_key(home, name, None)? {
-                    println!("Removed the saved {name} key.");
-                } else {
-                    println!("No {name} key is saved.");
-                }
-            }
-        }
+        Command::Logout => auth::logout(home).await?,
         Command::Doctor => doctor(home, &cwd)?,
         Command::Skills => {
             let p = Project::load(home, &cwd)?;
             println!("{}", skills(&p, p.trust == Some(true)));
         }
         Command::Mcp(opts) => mcp::run(home, opts).await?,
-        Command::Models { sync } => {
-            models(
-                home,
-                &Config::new(&cwd, &home.settings()?, &args, false)?,
-                sync,
-            )
-            .await?
-        }
+        Command::Models { sync } => models(home, sync).await?,
         Command::Check => {
             let cfg = Config::new(&cwd, &home.settings()?, &args, false)?;
-            if let Some(reason) = auth::problem(home, &cfg)? {
-                bail!(reason);
-            }
-            let client = Client::new()?;
+            let mut client = Client::default();
             let mut refresh = false;
-            let (reply, plan) = loop {
-                let auth::Connection { api, key } = auth::connect(home, &cfg, refresh).await?;
+            let reply = loop {
+                let access = auth::access(home, refresh).await?;
                 let result = client
-                    .complete(
-                        Request {
-                            api: &api,
-                            key: key.as_deref(),
-                            session_id: "freehand-check",
-                            prompt: "Reply briefly.",
-                            items: &[api.provider.user("Reply with OK.")],
-                            tools: &[],
-                        },
-                        |_| {},
-                    )
+                    .complete(Request {
+                        api: &cfg.api,
+                        access: &access,
+                        session_id: "freehand-check",
+                        prompt: "Reply briefly.",
+                        items: &[freehand_openai::user("Reply with OK.")],
+                        tools: &[],
+                    })
                     .await;
                 match result {
-                    Err(e) if api.is_chatgpt() && e.status() == Some(401) && !refresh => {
-                        refresh = true
-                    }
-                    other => break (other?, api.is_chatgpt()),
+                    Err(err) if err.status() == Some(401) && !refresh => refresh = true,
+                    other => break other?,
                 }
             };
-            ensure!(!reply.text.is_empty(), "The provider returned no text");
-            let source = if plan { "ChatGPT plan · " } else { "" };
+            ensure!(!reply.text.is_empty(), "ChatGPT returned no text");
             println!(
-                "{source}{} · {} · {}",
-                cfg.api.provider, cfg.api.model, reply.text
+                "ChatGPT plan · WebSocket · {} · {}",
+                cfg.api.model, reply.text
             );
         }
         Command::Sessions {

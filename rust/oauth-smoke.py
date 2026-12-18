@@ -9,6 +9,7 @@ import runpy
 import secrets
 import select
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -37,7 +38,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         srv = self.server
-        if self.path == "/v1/models":
+        if self.path == "/v1/responses":
+            self.websocket()
+        elif self.path == "/v1/models":
             assert self.headers["Authorization"] == "Bearer " + srv.access
             self.send_body({"models": [
                 {"slug": "hidden-model", "visibility": "hide"},
@@ -50,21 +53,54 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body({"issuer": srv.base, "jwks_uri": srv.base + "/.well-known/jwks.json",
                             "revocation_endpoint": srv.base + "/oauth/revoke"})
 
-    def inference(self, body):
+    def websocket(self):
+        # This fixture only handles the small, unfragmented text frames in the scenario.
         srv = self.server
         assert self.headers["Authorization"] == "Bearer " + srv.access
-        assert body["store"] is False and body["stream"] is True
-        assert "max_output_tokens" not in body and "previous_response_id" not in body
-        assert body["model"] == "plan-model"
+        assert self.headers["Upgrade"].lower() == "websocket"
+        self.protocol_version = "HTTP/1.1"
+        self.close_connection = True
         if srv.reject_once:
             srv.reject_once = False
             self.send_body({"error": {"message": "Expired"}}, status=401)
             return
+        key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        last_id = None
+        while True:
+            head = self.rfile.read(2)
+            if not head or head[0] == 0x88:
+                return
+            assert head[0] == 0x81 and head[1] & 0x80
+            size = head[1] & 127
+            if size == 126:
+                size = int.from_bytes(self.rfile.read(2), "big")
+            elif size == 127:
+                size = int.from_bytes(self.rfile.read(8), "big")
+            assert size < 1_000_000
+            mask = self.rfile.read(4)
+            body = json.loads(bytes(v ^ mask[i % 4] for i, v in enumerate(self.rfile.read(size))))
+            assert body.get("previous_response_id") == last_id
+            last_id = self.inference(body)
+
+    def inference(self, body):
+        srv = self.server
+        assert body["type"] == "response.create" and body["store"] is False
+        assert "max_output_tokens" not in body and "stream" not in body
+        assert body["model"] == "plan-model"
         if body["tools"]:
             tools = body["tools"][0]
             assert tools["type"] == "namespace" and tools["name"] == "freehand"
             assert tools["tools"][0]["name"] == "bash"
-            srv.requests.append(body)
+            if srv.interactive:
+                srv.chat.append(body)
+            else:
+                srv.requests.append(body)
         events = []
         if len(srv.requests) == 1:
             items = [
@@ -74,27 +110,30 @@ class Handler(BaseHTTPRequestHandler):
                                                             "description": "Test Bash"})},
             ]
         else:
-            text = ["OK", "", "Completed", "Resumed"][len(srv.requests)]
+            if srv.interactive:
+                text = ["Acknowledged", "Continued"][len(srv.chat) - 1]
+            else:
+                text = ["OK", "", "Completed", "Resumed"][len(srv.requests)]
             events.append({"type": "response.output_text.delta", "delta": text})
             items = [{"type": "message", "role": "assistant", "id": "msg", "phase": "final_answer",
                       "content": [{"type": "output_text", "text": text}]}]
         for index, item in enumerate(items):
             events.append({"type": "response.output_item.done", "item": item, "output_index": index})
+        response_id = "resp_" + secrets.token_hex(6)
         events.append({"type": "response.completed", "response": {
-            "output": items, "status": "completed", "usage": {"input_tokens": 500, "output_tokens": 10}}})
-        wire = "".join("data: " + json.dumps(event) + "\n\n" for event in events).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(wire)))
-        self.end_headers()
-        self.wfile.write(wire)
+            "id": response_id, "output": items, "status": "completed",
+            "usage": {"input_tokens": 500, "output_tokens": 10}}})
+        for event in events:
+            data = json.dumps(event).encode()
+            size = len(data)
+            header = bytes([0x81, size]) if size < 126 else struct.pack("!BBH", 0x81, 126, size)
+            self.wfile.write(header + data)
+        return response_id
 
     def do_POST(self):
         srv = self.server
         data = self.rfile.read(int(self.headers["Content-Length"]))
-        if self.path == "/v1/responses":
-            self.inference(json.loads(data))
-            return
+        assert self.path != "/v1/responses", "Inference must use WebSockets"
         form = dict(parse_qsl(data.decode()))
         assert form["client_id"] == srv.client_id
         if self.path == "/oauth/revoke":
@@ -184,7 +223,11 @@ def picker(binary, project, env):
                 expect(master, b"ChatGPT fixture")
                 os.write(master, b"\r")
                 expect(master, b"plan-model")
-                os.write(master, b"\x04")
+                os.write(master, b"First user turn\r")
+                expect(master, b"Acknowledged", b"Ask anything")
+                os.write(master, b"Next user turn\r")
+                expect(master, b"Continued", b"Ask anything")
+                os.write(master, b"\x04\x04")
                 assert child.wait(timeout=5) == 0
             finally:
                 if child.poll() is None:
@@ -199,6 +242,7 @@ def exercise(binary, server, home):
     server.client_id = "issued_" + secrets.token_urlsafe()
     server.revoked = False
     server.requests, server.secrets = [], []
+    server.interactive, server.chat = False, []
     server.reject_once, server.rotations = False, 0
     project = home / "project"
     project.mkdir()
@@ -233,18 +277,29 @@ def exercise(binary, server, home):
     assert config["auth"] == "chatgpt" and config["model"] == "plan-model"
     assert run("models").stdout.strip() == b"plan-model"
     assert run("check").stdout.strip().endswith(b"OK")
+    server.interactive = True
     picker(binary, project, env)
+    server.interactive = False
+    first, second = server.chat
+    assert "previous_response_id" not in first and "previous_response_id" in second
+    assert "First user turn" in str(first["input"])
+    assert "Next user turn" in str(second["input"]) and "First user turn" not in str(second["input"])
     server.reject_once = True
     result = run("-p", "Test tool handling")
     assert result.stdout.strip() == b"Completed" and b"ChatGPT plan" in result.stderr
-    assert server.rotations == 1 and len(server.requests) == 2
+    assert server.rotations == 1 and len(server.requests) == 2, (server.rotations, len(server.requests))
     items = server.requests[-1]["input"]
-    assert any(i.get("encrypted_content") == "opaque" for i in items)
-    assert any(i.get("namespace") == "freehand" and i.get("call_id") == "demo" for i in items)
+    assert "previous_response_id" in server.requests[-1]
+    assert items[0]["type"] == "function_call_output" and "opaque" not in str(items)
     assert any(i.get("call_id") == "demo" and "fixture-result" in i.get("output", "") for i in items)
     assert all("id" not in i for i in items)
     assert run("-c", "-p", "Follow up").stdout.strip() == b"Resumed"
-    assert any(i.get("phase") == "final_answer" for i in server.requests[-1]["input"])
+    assert "previous_response_id" not in server.requests[-1]
+    replay = server.requests[-1]["input"]
+    assert any(i.get("encrypted_content") == "opaque" for i in replay)
+    assert any(i.get("phase") == "final_answer" for i in replay)
+    assert any(i.get("namespace") == "freehand" and i.get("call_id") == "demo" for i in replay)
+    assert all("id" not in i for i in replay)
     assert len(server.requests) == 3
     for directory in ("trace", "sessions"):
         for f in (home / directory).rglob("*"):
@@ -271,4 +326,4 @@ if __name__ == "__main__":
             exercise(executable, fake, Path(temp))
         finally:
             fake.shutdown()
-    print("Offline ChatGPT sign-in, Ratatui model picker, streaming, Bash, refresh, resume and logout passed.")
+    print("Offline ChatGPT sign-in, Ratatui model picker, WebSocket continuation, Bash, refresh, resume and logout passed.")

@@ -17,6 +17,7 @@ pub struct Project {
     pub trust: Option<bool>,
     git: bool,
     home: Home,
+    personal_skills: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +91,7 @@ impl Project {
         };
         Ok(Self {
             home: home.clone(),
+            personal_skills: env::home_dir().map(|home| home.join(".agents/skills")),
             root,
             cwd,
             git,
@@ -133,10 +135,11 @@ impl Project {
         paths
     }
     pub fn skill_dirs(&self, trusted: bool) -> Vec<PathBuf> {
-        let mut dirs = vec![self.home.0.join("skills")];
+        let mut dirs: Vec<_> = self.personal_skills.iter().cloned().collect();
         if trusted {
-            for base in self.bases() {
-                dirs.extend([base.join(".agents/skills"), base.join(".freehand/skills")]);
+            let project = self.root.join(".agents/skills");
+            if !dirs.contains(&project) {
+                dirs.push(project);
             }
         }
         dirs
@@ -147,7 +150,7 @@ impl Project {
                 .bases()
                 .iter()
                 .any(|d| d.join(".freehand/commands").is_dir())
-            || self.skill_dirs(true).iter().skip(1).any(|d| d.is_dir())
+            || self.root.join(".agents/skills").is_dir()
     }
     pub fn skills(&self, trusted: bool) -> Vec<Skill> {
         let mut found = BTreeMap::new();
@@ -182,8 +185,9 @@ impl Project {
                 let visible = !meta
                     .get("disable-model-invocation")
                     .is_some_and(|s| matches!(s.to_lowercase().as_str(), "true" | "1" | "yes"));
+                // Slash commands are case-insensitive. Project skills take precedence.
                 found.insert(
-                    name.clone(),
+                    name.to_lowercase(),
                     Skill {
                         name,
                         description,
@@ -345,7 +349,8 @@ mod tests {
             "---\nname: build\ndescription: >\n  two\n  lines\n---\n",
         )?;
         fs::write(cwd.join("AGENTS.md"), "private instructions")?;
-        let project = Project::load(&Home(tmp.path().into()), &cwd)?;
+        let mut project = Project::load(&Home(tmp.path().into()), &cwd)?;
+        project.personal_skills = None;
         let msg = project.context(false)?;
         assert!(!msg.contains("private instructions"));
         assert!(!msg.contains("SKILL.md"));

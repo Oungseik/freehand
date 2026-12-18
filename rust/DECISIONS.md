@@ -13,3 +13,12 @@ runtime and CLIs into one blocked unit. Replace their interfaces directly with R
 Compare stable command output and exit codes exactly. Exercise network, time, and terminal
 behavior with local fixtures and interaction tests. These checks do not establish full
 upstream parity or constitute an app lift.
+
+## ADR-003  ChatGPT plan and WebSocket inference
+
+Use ChatGPT OAuth for all model requests. Keep HTTPS only for authorization and model
+discovery in the OpenAI integration. Compare the saved local transcript prefix and
+request settings before continuing over the same socket. Send full input over WebSocket
+whenever that comparison fails. Stop after a partial text stream instead of automatically
+replaying visible output. The current [protocol notes](research/openai.md) describe
+the recovery behavior and offline checks.

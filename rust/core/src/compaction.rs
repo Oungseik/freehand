@@ -3,7 +3,7 @@
 //! See ../data/compaction-LICENSE for the MIT license.
 use crate::{Config, Session, context};
 use anyhow::{Context, Result, bail, ensure};
-use freehand_providers::Error;
+use freehand_openai::Error;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,8 +45,8 @@ pub fn validate(cfg: &Config) -> Result<()> {
                         .context("compaction.model_overrides must be an object")?
                     {
                         ensure!(
-                            key.contains('/') && options.is_object(),
-                            "compaction.model_overrides uses provider/model keys and object values"
+                            !key.is_empty() && options.is_object(),
+                            "compaction.model_overrides uses model IDs and object values"
                         );
                         settings(options, true)?;
                     }
@@ -74,7 +74,10 @@ pub fn validate(cfg: &Config) -> Result<()> {
 
 fn budgets(cfg: &Config) -> (Option<u64>, u64) {
     let opts = cfg.option("compaction");
-    let model = &opts["model_overrides"][format!("{}/{}", cfg.api.provider, cfg.api.model)];
+    let overrides = &opts["model_overrides"];
+    let model = overrides
+        .get(&cfg.api.model)
+        .unwrap_or(&overrides[format!("openai-responses/{}", cfg.api.model)]);
     let get = |key: &str| model.get(key).unwrap_or(&opts[key]).as_u64();
     let mut limit = if opts["enabled"] == true {
         get("threshold_tokens")
@@ -131,7 +134,7 @@ fn fingerprint(data: &(impl Serialize + ?Sized)) -> String {
 }
 
 fn request(cfg: &Config, prompt: &str, tools: &[Value]) -> String {
-    fingerprint(&(&cfg.api.model, cfg.api.provider, prompt, tools))
+    fingerprint(&(&cfg.api.model, prompt, tools))
 }
 
 /// Save the exact request boundary before appending any response items.
@@ -190,27 +193,11 @@ fn tools(item: &Value) -> Vec<Tool<'_>> {
     use Tool::{Call, Result};
     match item["type"].as_str() {
         Some("function_call") => {
-            return vec![Call(&item["call_id"], &item["name"], &item["arguments"])];
+            vec![Call(&item["call_id"], &item["name"], &item["arguments"])]
         }
-        Some("function_call_output") => return vec![Result(&item["call_id"], &item["output"])],
-        _ if item["role"] == "tool" => {
-            return vec![Result(&item["tool_call_id"], &item["content"])];
-        }
-        _ => {}
+        Some("function_call_output") => vec![Result(&item["call_id"], &item["output"])],
+        _ => vec![],
     }
-    let mut parts = vec![];
-    for call in item["tool_calls"].as_array().into_iter().flatten() {
-        let f = &call["function"];
-        parts.push(Call(&call["id"], &f["name"], &f["arguments"]));
-    }
-    for block in item["content"].as_array().into_iter().flatten() {
-        match block["type"].as_str() {
-            Some("tool_use") => parts.push(Call(&block["id"], &block["name"], &block["input"])),
-            Some("tool_result") => parts.push(Result(&block["tool_use_id"], &block["content"])),
-            _ => {}
-        }
-    }
-    parts
 }
 
 fn input(items: &[Value], previous: &str, template: &str) -> String {
@@ -358,11 +345,7 @@ pub fn apply(s: &mut Session, plan: Plan, summary: &str) -> bool {
     if summary.trim().is_empty() || plan.keep_from >= s.items.len() {
         return false;
     }
-    let replacement = s
-        .config
-        .api
-        .provider
-        .user(&format!("{PREFIX}{}{SUFFIX}", summary.trim()));
+    let replacement = freehand_openai::user(&format!("{PREFIX}{}{SUFFIX}", summary.trim()));
     let (old, kept) = s.items.split_at(plan.keep_from);
     let tail = kept.iter().map(chars).sum::<u64>();
     if (chars(&replacement) + tail).div_ceil(4)
@@ -416,7 +399,7 @@ pub fn overflow(error: &Error) -> bool {
 mod tests {
     use super::*;
     use crate::{Home, Overrides};
-    use freehand_providers::Provider::{Anthropic, Chat, Responses};
+    use freehand_openai::{tool_result, user};
 
     fn session(opts: Value) -> (tempfile::TempDir, Session) {
         let dir = tempfile::tempdir().unwrap();
@@ -457,7 +440,7 @@ mod tests {
             json!({"threshold_tokens":1.5}),
             json!({"threshold_tokens":1u64<<53}),
             json!({"model_overrides":[]}),
-            json!({"model_overrides":{"bad":{}}}),
+            json!({"model_overrides":{"":{}}}),
             json!({"model_overrides":{"p/m":{"enabled":false}}}),
             json!({"typo":1}),
         ] {
@@ -469,7 +452,7 @@ mod tests {
     fn checkpoint_requires_unchanged_model_prompt_and_prefix() {
         let (_dir, mut s) =
             session(json!({"enabled":true,"threshold_tokens":50,"keep_recent_tokens":1}));
-        s.items = vec![Responses.user(&"a".repeat(400)), Responses.user("current")];
+        s.items = vec![user(&"a".repeat(400)), user("current")];
         let system = s.prompt().unwrap();
         s.meter.last_context_tokens = 50;
         checkpoint(&mut s, &system);
@@ -478,14 +461,14 @@ mod tests {
         assert_eq!(context_tokens(&s, &system), 50);
         assert!(plan(&s, false).is_none());
         assert!(plan(&s, true).is_some());
-        s.items.push(Responses.user("new request"));
+        s.items.push(user("new request"));
         assert!(plan(&s, false).is_some());
         s.items.pop();
         assert_ne!(context_tokens(&s, "changed"), 50);
         s.config.api.model = "different".into();
         assert_ne!(context_tokens(&s, &system), 50);
         s.config.api.model = "local".into();
-        s.items[0] = Responses.user("edited");
+        s.items[0] = user("edited");
         assert_ne!(context_tokens(&s, &system), 50);
     }
 
@@ -493,9 +476,9 @@ mod tests {
     fn disabled_only_falls_back_at_window_edge_or_forced_overflow() {
         let (_dir, mut s) =
             session(json!({"threshold_tokens":1,"reserve_tokens":500,"keep_recent_tokens":10}));
-        s.items = vec![Responses.user(&"a".repeat(1000))];
+        s.items = vec![user(&"a".repeat(1000))];
         assert!(plan(&s, true).is_none());
-        s.items.push(Responses.user(&"b".repeat(200)));
+        s.items.push(user(&"b".repeat(200)));
         let prompt = s.prompt().unwrap();
         checkpoint(&mut s, &prompt);
         assert!(!s.meter.extra.contains_key("compaction_usage"));
@@ -513,49 +496,37 @@ mod tests {
     #[test]
     fn split_rolls_forward_prior_summary_and_preserves_complete_native_tool_groups() {
         let (_dir, mut s) = session(json!({"keep_recent_tokens":10}));
-        for provider in [Responses, Chat, Anthropic] {
-            s.config.api.provider = provider;
-            let call = |id| match provider {
-                Responses => {
-                    json!({"type":"function_call","call_id":id,"name":"bash","arguments":"{}"})
-                }
-                Chat => {
-                    json!({"role":"assistant","tool_calls":[{"id":id,"function":{"name":"bash","arguments":"{}"}}]})
-                }
-                Anthropic => {
-                    json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"bash","input":{}}]})
-                }
-            };
-            s.items = vec![
-                provider.user(&format!("{PREFIX}before{SUFFIX}")),
-                provider.user("old task"),
-                provider.user("current task"),
-                call("old"),
-                provider.tool_result("old", &"界".repeat(2002)),
-            ];
-            let cut = s.items.len();
-            if provider == Responses {
-                s.items
-                    .push(json!({"type":"reasoning","encrypted_content":"native"}));
-            }
+        let call =
+            |id: &str| json!({"type":"function_call","call_id":id,"name":"bash","arguments":"{}"});
+        s.items = vec![
+            user(&format!("{PREFIX}before{SUFFIX}")),
+            user("old task"),
+            user("current task"),
+            call("old"),
+            tool_result("old", &"界".repeat(2002)),
+        ];
+        let cut = s.items.len();
+        {
             s.items
-                .extend([call("a"), call("b"), provider.tool_result("b", "done")]);
-            assert!(plan(&s, true).is_none());
-            s.items.push(provider.tool_result("a", &"x".repeat(100)));
-            let original = s.items.clone();
-            let p = plan(&s, true).unwrap();
-            assert_eq!(p.keep_from, cut);
-            assert!(p.input.contains("<previous-summary>\nbefore") && p.input.contains("old task"));
-            let split = p.split_input.as_ref().unwrap();
-            assert!(split.contains("current task") && split.contains("bash({})"));
-            assert!(split.contains("2 more characters truncated") && !split.contains("native"));
-            assert!(!apply(&mut s, p, &"x".repeat(5000)));
-            assert_eq!(s.items, original);
-            let p = plan(&s, true).unwrap();
-            assert!(apply(&mut s, p, "short"));
-            assert_eq!(s.items[0], provider.user(&format!("{PREFIX}short{SUFFIX}")));
-            assert_eq!(s.items[1..], original[cut..]);
+                .push(json!({"type":"reasoning","encrypted_content":"native"}));
         }
+        s.items
+            .extend([call("a"), call("b"), tool_result("b", "done")]);
+        assert!(plan(&s, true).is_none());
+        s.items.push(tool_result("a", &"x".repeat(100)));
+        let original = s.items.clone();
+        let p = plan(&s, true).unwrap();
+        assert_eq!(p.keep_from, cut);
+        assert!(p.input.contains("<previous-summary>\nbefore") && p.input.contains("old task"));
+        let split = p.split_input.as_ref().unwrap();
+        assert!(split.contains("current task") && split.contains("bash({})"));
+        assert!(split.contains("2 more characters truncated") && !split.contains("native"));
+        assert!(!apply(&mut s, p, &"x".repeat(5000)));
+        assert_eq!(s.items, original);
+        let p = plan(&s, true).unwrap();
+        assert!(apply(&mut s, p, "short"));
+        assert_eq!(s.items[0], user(&format!("{PREFIX}short{SUFFIX}")));
+        assert_eq!(s.items[1..], original[cut..]);
     }
 
     #[test]

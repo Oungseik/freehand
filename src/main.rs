@@ -9,11 +9,8 @@ mod model_catalog;
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use freehand_core::{
-    Config, Event, Home, Overrides, Run, Session, Status, auth, config::CHAT_ERROR,
-    context::Project,
-};
-use freehand_providers::{Client, Provider};
+use freehand_core::{Config, Event, Home, Overrides, Run, Session, Status, auth, context::Project};
+use freehand_openai::Client;
 use serde_json::json;
 use std::{
     env,
@@ -67,51 +64,34 @@ enum Effort {
 
 #[derive(Args)]
 struct Endpoint {
-    /// Model API [openai-responses, openai-chat, anthropic]
-    #[arg(long, global = true)]
-    provider: Option<Provider>,
-    /// Model or deployment ID
+    /// ChatGPT model ID
     #[arg(long, global = true)]
     model: Option<String>,
     /// Override reasoning effort
     #[arg(long, global = true, value_enum)]
     effort: Option<Effort>,
-    /// API base URL (include /v1 for OpenAI-compatible servers)
-    #[arg(long, global = true)]
-    api_base: Option<String>,
-    /// Name of the environment variable or saved key for this endpoint
-    #[arg(long, global = true)]
-    api_key_env: Option<String>,
 }
 impl Endpoint {
     fn overrides(&self) -> Overrides {
         Overrides {
             model: self.model.clone(),
-            provider: self.provider,
             effort: self
                 .effort
                 .and_then(|e| e.to_possible_value())
                 .map(|v| v.get_name().into()),
-            api_base: self.api_base.clone(),
-            api_key_env: self.api_key_env.clone(),
         }
     }
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in with ChatGPT or store a provider's API key
+    /// Sign in with ChatGPT to use your plan
     Login(commands::Login),
-    /// Sign out or remove a saved API key
-    Logout {
-        #[arg(default_value = "chatgpt")]
-        service: String,
-        #[arg(long)]
-        key_env: Option<String>,
-    },
-    /// Show credential sources without key values
+    /// Sign out and revoke the ChatGPT refresh token
+    Logout,
+    /// Show ChatGPT sign-in status
     Status,
-    /// Ask the configured provider for its available models
+    /// List models available to your ChatGPT account
     Models {
         #[arg(long)]
         sync: bool,
@@ -260,12 +240,6 @@ async fn run(args: Cli) -> Result<u8> {
     let resumed = previous.is_some();
     let mut session = if let Some(row) = previous {
         let mut s = Session::open(&home, &row.id)?;
-        if overrides.provider.is_some()
-            || overrides.api_base.is_some()
-            || overrides.api_key_env.is_some()
-        {
-            eprintln!("A resumed session keeps its original provider, endpoint and key variable.");
-        }
         if let Some(model) = overrides.model {
             s.change_model(&model)?;
         }
@@ -274,11 +248,6 @@ async fn run(args: Cli) -> Result<u8> {
         }
         if args.fork { s.fork()? } else { s }
     } else {
-        if overrides.provider == Some(Provider::Chat)
-            && (overrides.api_base.is_none() || overrides.model.is_none())
-        {
-            return Ok(usage_error(CHAT_ERROR, args.json));
-        }
         let project = Project::load(&home, &cwd)?;
         let mut cfg = match Config::new(&cwd, &settings, &overrides, task.is_none()) {
             Ok(cfg) => cfg,
@@ -291,7 +260,7 @@ async fn run(args: Cli) -> Result<u8> {
                     "This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, run `freehand` here once and trust the folder."
                 );
             }
-            if let Some(problem) = auth::problem(&home, &cfg)? {
+            if let Some(problem) = auth::problem(&home)? {
                 return Ok(usage_error(&problem, args.json));
             }
         }
@@ -346,7 +315,7 @@ fn print_event(event: Event, json: bool) {
 }
 
 async fn headless(session: &mut Session, task: &str, json: bool, resumed: bool) -> Result<u8> {
-    let client = Client::new()?;
+    let mut client = Client::default();
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
     let signal = tokio::spawn(async move {
@@ -364,7 +333,7 @@ async fn headless(session: &mut Session, task: &str, json: bool, resumed: bool) 
         .submit(
             task,
             Run {
-                client: &client,
+                client: &mut client,
                 cancel: &cancel,
                 incoming: None,
                 emit: &|e| print_event(e, json),

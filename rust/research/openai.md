@@ -1,0 +1,18 @@
+# ChatGPT plan and Responses WebSocket
+
+[OpenAI's plan constraints](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+limit continuation to the authenticated socket. [WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)
+uses response.create and a previous response ID. With storage disabled, an evicted
+response ID cannot be recovered from a server archive.
+
+The session owns its transcript. The connection remembers the ID of the latest
+completed response, its settings and a SHA-256 digest of the input and output items.
+The digest excludes results generated locally after that response. This lets a Bash
+result be the first item in the next incremental request. An edit or summary
+invalidates the local baseline. An authorization change or cancellation discards
+the connection. An evicted response ID triggers one full submission without that ID.
+
+The [CLI tests](../../tests/cli.rs) compare the WebSocket frames with recorded trace
+requests and ensure recovery does not rerun a completed command. The [OAuth smoke
+test](../oauth-smoke.py) checks browser sign-in, model discovery and a WebSocket
+upgrade against a loopback issuer with short-lived signed test credentials.

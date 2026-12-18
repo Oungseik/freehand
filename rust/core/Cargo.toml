@@ -13,7 +13,7 @@ anyhow.workspace = true
 tokio.workspace = true
 base64.workspace = true
 chrono.workspace = true
-freehand-providers.workspace = true
+freehand-openai.workspace = true
 freehand-shell.workspace = true
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 reqwest.workspace = true
