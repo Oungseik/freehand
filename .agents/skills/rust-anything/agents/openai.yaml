@@ -1,0 +1,6 @@
+interface:
+  display_name: "Rust Anything"
+  short_description: "Plan and verify Rust migrations in Freehand"
+
+policy:
+  allow_implicit_invocation: false

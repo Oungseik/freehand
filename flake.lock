@@ -68,7 +68,29 @@
       "inputs": {
         "flake-parts": "flake-parts",
         "import-tree": "import-tree",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "rust-anything": "rust-anything"
+      }
+    },
+    "rust-anything": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797280815,
+        "narHash": "sha256-K9uzO7hqoA+CaHs2XUFs9dKQpM0okoR9keJvfprlOCA=",
+        "owner": "erkamyaman",
+        "repo": "rust-anything",
+        "rev": "489969b887e6b9d2fa78944a19869a4f7675db2a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "erkamyaman",
+        "ref": "v6.1.0",
+        "repo": "rust-anything",
+        "type": "github"
       }
     }
   },
