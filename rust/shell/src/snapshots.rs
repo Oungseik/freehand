@@ -1,0 +1,464 @@
+//! File-only undo. Never consult or mutate the project's Git index.
+//! Store just the files that changed between the two ends of a turn.
+use anyhow::{Context, Result, bail, ensure};
+use ignore::WalkBuilder;
+use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat, unlinkat};
+use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use similar::TextDiff;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File, Permissions},
+    io::{ErrorKind, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+use tempfile::NamedTempFile;
+
+const MAX_FILE: u64 = 1024 * 1024;
+const MAX_TREE: usize = 64 * 1024 * 1024;
+const MAX_DIFF: usize = 400_000;
+
+#[derive(Clone)]
+pub struct Snapshots {
+    workdir: PathBuf,
+    session: PathBuf,
+}
+
+pub struct Checkpoint {
+    root: PathBuf,
+    before: Tree,
+}
+
+#[derive(Default)]
+struct Tree {
+    files: BTreeMap<PathBuf, Contents>,
+    excluded: HashSet<PathBuf>,
+}
+
+#[derive(PartialEq)]
+struct Contents {
+    data: Vec<u8>,
+    mode: u32,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Version {
+    digest: String,
+    mode: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Change {
+    before: Option<Version>,
+    after: Option<Version>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Turn {
+    root: PathBuf,
+    changes: BTreeMap<PathBuf, Change>,
+}
+
+impl Contents {
+    fn version(&self) -> Version {
+        Version {
+            digest: format!("{:x}", Sha256::digest(&self.data)),
+            mode: self.mode,
+        }
+    }
+
+    fn read(file: File) -> Result<Option<Self>> {
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_FILE || meta.nlink() != 1 {
+            return Ok(None);
+        }
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_FILE + 1).read_to_end(&mut data)?;
+        Ok((data.len() as u64 <= MAX_FILE).then(|| Self {
+            data,
+            mode: meta.mode() & 0o777,
+        }))
+    }
+
+    fn save(&self, store: &Path) -> Result<Version> {
+        let version = self.version();
+        let path = store.join(&version.digest);
+        if !path.try_exists()? {
+            let mut temp = NamedTempFile::new_in(store)?;
+            temp.write_all(&self.data)?;
+            temp.persist(path)?;
+        }
+        Ok(version)
+    }
+}
+
+impl Version {
+    fn load(&self, store: &Path) -> Result<Vec<u8>> {
+        ensure!(
+            self.digest.len() == 64
+                && self.digest.bytes().all(|b| b.is_ascii_hexdigit())
+                && self.mode <= 0o777,
+            "Invalid snapshot file metadata"
+        );
+        let mut data = Vec::new();
+        File::open(store.join(&self.digest))?
+            .take(MAX_FILE + 1)
+            .read_to_end(&mut data)?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&data)) == self.digest,
+            "Damaged undo snapshot"
+        );
+        Ok(data)
+    }
+}
+
+impl Tree {
+    fn omitted(&self, path: &Path) -> bool {
+        path.ancestors().any(|p| self.excluded.contains(p))
+    }
+
+    fn scan(root: &Path, session: &Path) -> Result<Self> {
+        let mut tree = Self::default();
+        let mut size = 0;
+        let session = session.canonicalize()?;
+        let private = match session
+            .parent()
+            .filter(|p| p.ends_with("sessions"))
+            .and_then(Path::parent)
+        {
+            Some(home) if home.starts_with(root) && home != root => home.to_owned(),
+            _ => session,
+        };
+        let walk = WalkBuilder::new(root)
+            .hidden(false)
+            .ignore(false)
+            .require_git(false)
+            .current_dir(root)
+            .filter_entry(move |e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                if e.path() == private
+                    || e.file_name().to_str().is_none()
+                    || e.file_name() == ".git"
+                {
+                    return false;
+                }
+                if e.file_type().is_some_and(|kind| kind.is_dir()) {
+                    return !matches!(
+                        e.file_name().to_str(),
+                        Some(
+                            "target"
+                                | "node_modules"
+                                | ".venv"
+                                | "venv"
+                                | "__pycache__"
+                                | ".mypy_cache"
+                                | ".pytest_cache"
+                                | ".ruff_cache"
+                                | ".tox"
+                        )
+                    ) && e.path().join(".git").symlink_metadata().is_err();
+                }
+                e.path().extension().is_none_or(|ext| ext != "pyc")
+            })
+            .build();
+        for entry in walk {
+            let entry = entry?;
+            let rel = entry.path().strip_prefix(root)?;
+            let kind = entry.file_type().context("Unknown snapshot file type")?;
+            if kind.is_dir() {
+                // Track excluded names without reading their contents. A file
+                // unignored during this turn must never be considered newly created.
+                tree.excluded.remove(rel);
+                for child in entry.path().read_dir()? {
+                    tree.excluded.insert(rel.join(child?.file_name()));
+                }
+            } else if kind.is_file() {
+                let fd = rustix::fs::open(
+                    entry.path(),
+                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                    Mode::empty(),
+                )?;
+                if let Some(contents) = Contents::read(fd.into())? {
+                    size += contents.data.len();
+                    ensure!(
+                        size <= MAX_TREE,
+                        "Undo disabled for a working tree over 64 MiB"
+                    );
+                    tree.excluded.remove(rel);
+                    tree.files.insert(rel.to_owned(), contents);
+                }
+            }
+        }
+        Ok(tree)
+    }
+}
+
+impl Snapshots {
+    pub fn new(session: &Path, workdir: &Path) -> Self {
+        Self {
+            workdir: workdir.to_owned(),
+            session: session.to_owned(),
+        }
+    }
+
+    fn root(&self) -> Result<PathBuf> {
+        let root = self.workdir.canonicalize()?;
+        let home = std::env::var_os("HOME").and_then(|h| fs::canonicalize(h).ok());
+        ensure!(
+            root.is_dir()
+                && root.parent().is_some()
+                && home.as_ref() != Some(&root)
+                && !root.components().any(|c| c.as_os_str() == ".git")
+                && !root.starts_with(self.session.canonicalize()?),
+            "Undo disabled in {}",
+            root.display()
+        );
+        Ok(root)
+    }
+
+    fn store(&self) -> Result<PathBuf> {
+        let mut path = self.session.clone();
+        for name in [".state", "snapshots"] {
+            path.push(name);
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    ensure!(
+                        path.symlink_metadata()?.is_dir(),
+                        "Unsafe snapshot directory"
+                    );
+                }
+                result => result?,
+            }
+        }
+        Ok(path)
+    }
+
+    pub fn checkpoint(&self) -> Result<Checkpoint> {
+        let root = self.root()?;
+        let before = Tree::scan(&root, &self.session)?;
+        Ok(Checkpoint { root, before })
+    }
+
+    pub fn finish(&self, checkpoint: Checkpoint) -> Result<()> {
+        let Checkpoint { root, before } = checkpoint;
+        ensure!(
+            self.root()? == root,
+            "Working directory changed during the turn"
+        );
+        let after = Tree::scan(&root, &self.session)?;
+        let store = self.store()?;
+        let mut turns = history(&store)?;
+        let mut changes = BTreeMap::new();
+        for path in before.files.keys().chain(after.files.keys()) {
+            if changes.contains_key(path) || before.omitted(path) || after.omitted(path) {
+                continue;
+            }
+            let old = before.files.get(path);
+            let new = after.files.get(path);
+            if old != new {
+                changes.insert(
+                    path.clone(),
+                    Change {
+                        before: old.map(|file| file.save(&store)).transpose()?,
+                        after: new.map(|file| file.save(&store)).transpose()?,
+                    },
+                );
+            }
+        }
+        turns.push(Turn { root, changes });
+        save_history(&store, &turns)
+    }
+
+    /// Compare recorded start and end versions. Later manual edits are excluded.
+    pub fn diff(&self, all: bool, path: Option<&Path>) -> Result<String> {
+        let store = self.store()?;
+        let turns = history(&store)?;
+        let mut files = BTreeMap::<PathBuf, Change>::new();
+        for turn in turns
+            .into_iter()
+            .rev()
+            .take(if all { usize::MAX } else { 1 })
+        {
+            for (name, change) in turn.changes {
+                if path.is_none_or(|p| name.starts_with(p)) {
+                    files
+                        .entry(name)
+                        .and_modify(|latest| latest.before.clone_from(&change.before))
+                        .or_insert(change);
+                }
+            }
+        }
+        let mut patch = String::new();
+        for (name, change) in files {
+            if change.before == change.after {
+                continue;
+            }
+            let name = name.display().to_string();
+            let before = change.before.as_ref();
+            let after = change.after.as_ref();
+            patch.push_str(&format!("diff --git a/{name} b/{name}\n"));
+            match (before, after) {
+                (None, Some(v)) => patch.push_str(&format!("new file mode 100{:03o}\n", v.mode)),
+                (Some(v), None) => {
+                    patch.push_str(&format!("deleted file mode 100{:03o}\n", v.mode))
+                }
+                (Some(a), Some(b)) if a.mode != b.mode => patch.push_str(&format!(
+                    "old mode 100{:03o}\nnew mode 100{:03o}\n",
+                    a.mode, b.mode
+                )),
+                _ => {}
+            }
+            let old = before
+                .map(|v| v.load(&store))
+                .transpose()?
+                .unwrap_or_default();
+            let new = after
+                .map(|v| v.load(&store))
+                .transpose()?
+                .unwrap_or_default();
+            if old.contains(&0) || new.contains(&0) {
+                patch.push_str("Binary files differ\n");
+            } else {
+                let a = before.map_or_else(|| "/dev/null".into(), |_| format!("a/{name}"));
+                let b = after.map_or_else(|| "/dev/null".into(), |_| format!("b/{name}"));
+                let old = String::from_utf8_lossy(&old);
+                let new = String::from_utf8_lossy(&new);
+                let diff = TextDiff::configure()
+                    .timeout(Duration::from_millis(100))
+                    .diff_lines(&*old, &*new);
+                patch.push_str(&diff.unified_diff().header(&a, &b).to_string());
+            }
+            if patch.len() > MAX_DIFF {
+                patch.truncate(patch.floor_char_boundary(MAX_DIFF));
+                patch.push_str("\n… diff truncated\n");
+                break;
+            }
+        }
+        Ok(patch)
+    }
+
+    pub fn undo(&self) -> Result<Vec<PathBuf>> {
+        let store = self.store()?;
+        let mut turns = history(&store)?;
+        let turn = turns.pop().context("No turn to undo")?;
+        let root = self.root()?;
+        ensure!(
+            turn.root == root,
+            "Undo belongs to another working directory"
+        );
+        let current = Tree::scan(&root, &self.session)?;
+        let mut plan = Vec::new();
+        for (path, change) in &turn.changes {
+            ensure!(
+                path.file_name().is_some()
+                    && path
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(n) if n != ".git")),
+                "Unsafe undo path {}",
+                path.display()
+            );
+            let actual = current.files.get(path).map(Contents::version);
+            ensure!(
+                !current.omitted(path)
+                    && actual == change.after
+                    && (actual.is_some() || root.join(path).symlink_metadata().is_err()),
+                "{} changed after the turn. Nothing was restored.",
+                path.display()
+            );
+            let old = change
+                .before
+                .as_ref()
+                .map(|v| -> Result<_> { Ok((v.load(&store)?, v.mode)) })
+                .transpose()?;
+            plan.push((path, old, &change.after));
+        }
+        for (path, old, expected) in plan {
+            restore(&root, path, old, expected)
+                .with_context(|| format!("Cannot restore {}", path.display()))?;
+        }
+        save_history(&store, &turns)?;
+        Ok(turn.changes.into_keys().collect())
+    }
+}
+
+fn history(store: &Path) -> Result<Vec<Turn>> {
+    match File::open(store.join("history.json")) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        file => Ok(serde_json::from_reader(file?)?),
+    }
+}
+
+fn save_history(store: &Path, turns: &[Turn]) -> Result<()> {
+    let mut temp = NamedTempFile::new_in(store)?;
+    serde_json::to_writer(temp.as_file_mut(), turns)?;
+    temp.persist(store.join("history.json"))?;
+    Ok(())
+}
+
+// Open each directory under the previous descriptor, so a replaced parent
+// cannot redirect an undo through a symbolic link outside the work tree.
+fn restore(
+    root: &Path,
+    path: &Path,
+    old: Option<(Vec<u8>, u32)>,
+    expected: &Option<Version>,
+) -> Result<()> {
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent = rustix::fs::open(root, flags, Mode::empty())?;
+    for name in path.parent().context("Missing parent")? {
+        parent = match openat(&parent, name, flags, Mode::empty()) {
+            Err(Errno::NOENT) if expected.is_none() => {
+                mkdirat(&parent, name, Mode::RWXU)?;
+                openat(&parent, name, flags, Mode::empty())?
+            }
+            fd => fd?,
+        };
+        ensure!(
+            matches!(
+                statat(&parent, ".git", AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            ),
+            "Nested Git repository"
+        );
+    }
+    let name = path.file_name().context("Missing file name")?;
+    if let Some(version) = expected {
+        let fd = openat(
+            &parent,
+            name,
+            OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        ensure!(
+            Contents::read(fd.into())?.is_some_and(|c| c.version() == *version),
+            "File changed during undo"
+        );
+    }
+    if let Some((data, mode)) = old {
+        // Linux procfs gives tempfile the pinned parent while keeping the
+        // temporary file on the destination filesystem for atomic rename.
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
+        let mut temp = NamedTempFile::new_in(&dir)?;
+        temp.write_all(&data)?;
+        temp.as_file()
+            .set_permissions(Permissions::from_mode(mode))?;
+        if expected.is_some() {
+            temp.persist(dir.join(name))?;
+        } else {
+            temp.persist_noclobber(dir.join(name))?;
+        }
+    } else if expected.is_some() {
+        unlinkat(&parent, name, AtFlags::empty())?;
+    } else {
+        bail!("Invalid empty change");
+    }
+    Ok(())
+}

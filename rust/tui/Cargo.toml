@@ -1,0 +1,20 @@
+[package]
+name = "freehand-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+crossterm = "0.29"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache", "unstable-rendered-line-info"] }
+ratatui-textarea = "0.9.5"
+shell-words = "1"
+tempfile.workspace = true
+tui-markdown = { version = "0.3.15", default-features = false }
+unicode-width = "0.2"

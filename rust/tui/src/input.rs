@@ -1,0 +1,554 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers as Mods};
+use ratatui_textarea::{TextArea, WrapMode};
+
+use crate::{Action, Entry, External, Update, View};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Effect {
+    None,
+    Send(Action),
+    External(External),
+    Clear,
+    Quit,
+}
+
+pub(crate) struct Running {
+    pub command: String,
+    pub description: String,
+    pub tail: String,
+    output: Option<PathBuf>,
+}
+
+impl Running {
+    // Watch only a bounded tail, even if the process is writing megabytes per second.
+    fn tail(&self) -> Option<String> {
+        let path = self.output.as_ref()?;
+        let metadata = path.symlink_metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(metadata.len().saturating_sub(8192)))
+            .ok()?;
+        let mut bytes = Vec::new();
+        file.take(8192).read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let body = text
+            .strip_prefix(&format!("$ {}\n", self.command))
+            .unwrap_or(&text);
+        Some(body.to_owned())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Scroll {
+    pub top: Option<usize>,
+    pub jump: Option<usize>,
+    pub page: usize,
+    pub bottom: usize,
+    pub width: u16,
+    pub heights: Vec<usize>,
+}
+
+pub(crate) enum Kind {
+    Commands,
+    Files(String),
+    Pick(String),
+    History,
+    Find,
+}
+
+pub(crate) struct Menu {
+    pub kind: Kind,
+    pub query: String,
+    pub options: Vec<(String, String)>,
+    pub selected: usize,
+}
+
+impl Menu {
+    fn new(kind: Kind, options: Vec<(String, String)>) -> Self {
+        Self {
+            kind,
+            options,
+            selected: 0,
+            query: String::new(),
+        }
+    }
+
+    pub fn matches(&self) -> Vec<&(String, String)> {
+        let query = self.query.to_lowercase();
+        self.options
+            .iter()
+            .filter(|(name, about)| {
+                query.is_empty()
+                    || name.to_lowercase().contains(&query)
+                    || about.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn completing(&self) -> bool {
+        matches!(self.kind, Kind::Commands | Kind::Files(_))
+    }
+
+    fn cycle(&mut self, previous: bool) {
+        let n = self.matches().len().max(1);
+        self.selected = (self.selected + if previous { n - 1 } else { 1 }) % n;
+    }
+}
+
+fn paths(cwd: &str, prefix: &str) -> Option<Vec<(String, String)>> {
+    let (dir, name) = prefix.split_at(prefix.rfind('/').map_or(0, |i| i + 1));
+    let mut entries: Vec<_> = std::fs::read_dir(Path::new(cwd).join(dir))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            if !file.starts_with(name)
+                || file.starts_with('.') && !name.starts_with('.')
+                || file.chars().any(char::is_control)
+            {
+                return None;
+            }
+            let suffix = if entry.file_type().ok()?.is_dir() {
+                "/"
+            } else {
+                ""
+            };
+            Some((format!("@{dir}{file}{suffix}"), String::new()))
+        })
+        .take(200)
+        .collect();
+    entries.sort();
+    (!entries.is_empty()).then_some(entries)
+}
+
+pub(crate) struct State {
+    pub view: View,
+    pub editor: TextArea<'static>,
+    pub menu: Option<Menu>,
+    pub busy: Option<Instant>,
+    pub stream: String,
+    pub running: Option<Running>,
+    pub expanded: bool,
+    pub shortcuts: bool,
+    pub scroll: Scroll,
+    pub flash: Option<(Instant, &'static str)>,
+    previous: Vec<String>,
+    recall: Option<(usize, String)>,
+}
+
+impl State {
+    pub fn new(view: View) -> Self {
+        let previous = view
+            .history
+            .iter()
+            .filter_map(|item| {
+                if let Entry::User(text) = item {
+                    Some(text.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut editor = TextArea::default();
+        editor.set_wrap_mode(WrapMode::WordOrGlyph);
+        Self {
+            view,
+            editor,
+            previous,
+            menu: None,
+            busy: None,
+            running: None,
+            flash: None,
+            recall: None,
+            expanded: false,
+            shortcuts: false,
+            stream: String::new(),
+            scroll: Scroll::default(),
+        }
+    }
+
+    pub fn update(&mut self, update: Update) -> Effect {
+        match update {
+            Update::Reset(view) if view.id == self.view.id && self.view.trust.is_none() => {
+                // Keep drafts across an Alt-P model switch within this session.
+                self.view = view;
+                self.scroll = Scroll::default();
+                self.menu = None;
+            }
+            Update::Reset(view) => *self = Self::new(view),
+            Update::Append(item) => {
+                if matches!(item, Entry::Assistant(_)) {
+                    self.stream.clear();
+                }
+                self.view.history.push(item);
+            }
+            Update::Delta(text) => self.stream.push_str(&text),
+            Update::ToolStart {
+                command,
+                description,
+                output,
+            } => {
+                self.running = Some(Running {
+                    command,
+                    description,
+                    output,
+                    tail: String::new(),
+                });
+            }
+            Update::ToolEnd(result) => {
+                if let Some(Running {
+                    command,
+                    description,
+                    output,
+                    ..
+                }) = self.running.take()
+                {
+                    self.view.history.push(if output.is_none() {
+                        Entry::Shell {
+                            command,
+                            description,
+                            result,
+                        }
+                    } else {
+                        Entry::Tool {
+                            command,
+                            description,
+                            result,
+                        }
+                    });
+                } else {
+                    self.view.history.push(Entry::Notice(result));
+                }
+            }
+            Update::Busy(active) => {
+                self.busy = active.then(Instant::now);
+                if !active {
+                    self.running = None;
+                    if !self.stream.is_empty() {
+                        self.view
+                            .history
+                            .push(Entry::Assistant(std::mem::take(&mut self.stream)));
+                    }
+                }
+            }
+            Update::Meter(value) => self.view.meter = value,
+            Update::Notice(text) => self.view.history.push(Entry::Notice(text)),
+            Update::Theme(theme) => self.view.theme = theme,
+            Update::Prefill(text) => self.prefill(&text),
+            Update::Pick { command, options } => {
+                self.menu = Some(Menu::new(
+                    Kind::Pick(command.trim_start_matches('/').into()),
+                    options,
+                ));
+            }
+            Update::Edit { path } => return Effect::External(External::Edit(Some(path))),
+            Update::Account { login, service } => {
+                return Effect::External(External::Account { login, service });
+            }
+            Update::Quit => return Effect::Quit,
+        }
+        Effect::None
+    }
+
+    pub fn ticking(&self) -> bool {
+        self.busy.is_some() || self.running.is_some() || self.flash.is_some()
+    }
+
+    pub fn tick(&mut self) -> bool {
+        if let Some(job) = &mut self.running
+            && self.expanded
+            && let Some(output) = job.tail()
+        {
+            job.tail = output;
+        }
+        if self.flash.is_some_and(|(until, _)| Instant::now() > until) {
+            self.flash = None;
+            return true;
+        }
+        self.busy.is_some() || self.running.is_some()
+    }
+
+    pub fn draft(&self) -> String {
+        self.editor.lines().join("\n")
+    }
+
+    pub fn prefill(&mut self, text: &str) {
+        self.editor = TextArea::default();
+        self.editor.set_wrap_mode(WrapMode::WordOrGlyph);
+        self.editor.insert_str(text);
+        self.menu = None;
+        self.recall = None;
+        self.shortcuts = false;
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.view.trust.is_some() {
+            return;
+        }
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(menu) = &mut self.menu
+            && !menu.completing()
+        {
+            menu.query.push_str(&text.replace('\n', " "));
+            menu.selected = 0;
+        } else {
+            self.editor.insert_str(text);
+            self.menu = None;
+            self.shortcuts = false;
+        }
+    }
+
+    fn suggest(&mut self) {
+        self.menu = None;
+        let lines = self.editor.lines();
+        let Some(last) = lines.last() else { return };
+        if self.editor.cursor() != (lines.len() - 1, last.chars().count()) {
+            return;
+        }
+        if lines.len() == 1
+            && let Some(prefix) = last.strip_prefix('/')
+        {
+            let options: Vec<_> = self
+                .view
+                .commands
+                .iter()
+                .filter(|(name, _)| name.starts_with(prefix))
+                .map(|(name, description)| (format!("/{name}"), description.clone()))
+                .collect();
+            if !options.is_empty() && !options.iter().any(|(name, _)| name == last) {
+                self.menu = Some(Menu::new(Kind::Commands, options));
+            }
+        } else if let Some(token) = last.rsplit(char::is_whitespace).next()
+            && let Some(prefix) = token.strip_prefix('@')
+            && let Some(options) = paths(&self.view.cwd, prefix)
+        {
+            let mut base = self.draft();
+            base.truncate(base.len() - token.len());
+            self.menu = Some(Menu::new(Kind::Files(base), options));
+        }
+    }
+
+    fn history(&mut self, older: bool) {
+        let count = self.previous.len();
+        if self.recall.is_none() && (!older || count == 0) {
+            return;
+        }
+        let (pos, draft) = self.recall.take().unwrap_or_else(|| (count, self.draft()));
+        let next = if older {
+            pos.saturating_sub(1)
+        } else {
+            (pos + 1).min(count)
+        };
+        if let Some(text) = self.previous.get(next).cloned() {
+            self.prefill(&text);
+            self.recall = Some((next, draft));
+        } else {
+            self.prefill(&draft);
+        }
+    }
+
+    fn submit(&mut self) -> Effect {
+        let text = self.draft();
+        if text.trim().is_empty() {
+            return Effect::None;
+        }
+        if self.previous.last() != Some(&text) {
+            self.previous.push(text.clone());
+        }
+        self.prefill("");
+        self.scroll.top = None;
+        Effect::Send(Action::Submit(text))
+    }
+
+    fn choose(&mut self, menu: Menu, tab: bool) -> Effect {
+        let matches = menu.matches();
+        let selected = matches.get(menu.selected).map(|(name, _)| name.clone());
+        match (&menu.kind, selected) {
+            (Kind::History, Some(text)) => self.prefill(&text),
+            (Kind::Find, Some(index)) => self.scroll.jump = index.parse().ok(),
+            (Kind::Commands, Some(name)) => {
+                self.prefill(&name);
+                if name == "/rename" {
+                    self.editor.insert_char(' ');
+                } else if !tab {
+                    return self.submit();
+                }
+            }
+            (Kind::Files(base), Some(path)) => {
+                self.prefill(&format!("{base}{path}"));
+                if path.ends_with('/') {
+                    self.suggest();
+                } else {
+                    self.editor.insert_char(' ');
+                }
+            }
+            (Kind::Pick(command), Some(name)) => {
+                return Effect::Send(Action::Submit(format!("/{command} {name}")));
+            }
+            (Kind::Pick(command), None) if command == "model" && !menu.query.trim().is_empty() => {
+                return Effect::Send(Action::Submit(format!("/model {}", menu.query.trim())));
+            }
+            _ => self.menu = Some(menu),
+        }
+        Effect::None
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Effect {
+        let ctrl = key.modifiers.contains(Mods::CONTROL);
+        let alt = key.modifiers.contains(Mods::ALT);
+        let last = self
+            .flash
+            .take()
+            .filter(|(until, _)| *until > Instant::now())
+            .map(|(_, msg)| msg);
+        if self.view.trust.is_some() {
+            return match key.code {
+                Char('y' | 'Y') if !ctrl && !alt => Effect::Send(Action::Trust(true)),
+                Char('n' | 'N') | Esc if !ctrl && !alt => Effect::Send(Action::Trust(false)),
+                Char('c' | 'd') if ctrl => Effect::Send(Action::Quit),
+                _ => Effect::None,
+            };
+        }
+
+        if let Some(mut menu) = self.menu.take() {
+            match key.code {
+                Esc => return Effect::None,
+                Char('c') if ctrl && !menu.completing() => return Effect::None,
+                Up | Down => menu.cycle(key.code == Up),
+                Char('n' | 'p') if ctrl => menu.cycle(key.code == Char('p')),
+                Tab | Enter if !alt => return self.choose(menu, key.code == Tab),
+                Char(c) if !menu.completing() && !ctrl => {
+                    menu.query.push(c);
+                    menu.selected = 0;
+                }
+                Backspace if !menu.completing() => {
+                    menu.query.pop();
+                    menu.selected = 0;
+                }
+                _ if menu.completing() => return self.key(key),
+                _ => (),
+            }
+            self.menu = Some(menu);
+            return Effect::None;
+        }
+
+        const QUIT: &str = "Press Ctrl-C again to quit";
+        const STOP: &str = "Press Ctrl-D again to stop and quit";
+        const CLEAR: &str = "Press Esc again to clear";
+        let empty = self.editor.is_empty();
+        let busy = self.busy.is_some() || self.running.is_some();
+        let until = Instant::now() + Duration::from_secs(2);
+        let scroll = &mut self.scroll;
+        match key.code {
+            Esc if self.shortcuts => self.shortcuts = false,
+            Esc if busy => return Effect::Send(Action::Cancel),
+            Esc if !empty && last == Some(CLEAR) => self.prefill(""),
+            Esc if !empty => self.flash = Some((until, CLEAR)),
+            Esc => scroll.top = None,
+            Char('c') if ctrl => {
+                if busy {
+                    return Effect::Send(Action::Cancel);
+                }
+                if !empty {
+                    self.prefill("");
+                } else if last == Some(QUIT) {
+                    return Effect::Send(Action::Quit);
+                } else {
+                    self.flash = Some((until, QUIT));
+                }
+            }
+            Char('d') if ctrl && empty => {
+                if !busy || last == Some(STOP) {
+                    return Effect::Send(Action::Quit);
+                }
+                self.flash = Some((until, STOP));
+            }
+            Char('?') if empty => self.shortcuts = !self.shortcuts,
+            Char('l') if ctrl => return Effect::Clear,
+            Char('o') if ctrl => {
+                self.expanded = !self.expanded;
+                scroll.heights.clear();
+            }
+            Char('g') if ctrl => return Effect::External(External::Edit(None)),
+            Char('p' | 'P') if alt => return Effect::Send(Action::Submit("/model".into())),
+            Char('r') if ctrl => {
+                let choices = self
+                    .previous
+                    .iter()
+                    .rev()
+                    .map(|text| (text.clone(), String::new()))
+                    .collect();
+                self.menu = Some(Menu::new(Kind::History, choices));
+            }
+            Char('f') if ctrl => {
+                let choices = self
+                    .view
+                    .history
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, entry)| {
+                        let text = match entry {
+                            Entry::User(s) | Entry::Assistant(s) | Entry::Notice(s) => s.clone(),
+                            Entry::Shell {
+                                command, result, ..
+                            }
+                            | Entry::Tool {
+                                command, result, ..
+                            } => format!("$ {command} {result}"),
+                        };
+                        (i.to_string(), text)
+                    })
+                    .collect();
+                self.menu = Some(Menu::new(Kind::Find, choices));
+            }
+            PageUp => {
+                scroll.top = Some(
+                    scroll
+                        .top
+                        .unwrap_or(scroll.bottom)
+                        .saturating_sub(scroll.page),
+                )
+            }
+            PageDown => {
+                scroll.top = scroll
+                    .top
+                    .map(|row| row + scroll.page)
+                    .filter(|row| *row < scroll.bottom)
+            }
+            End if scroll.top.is_some() => scroll.top = None,
+            Up | Down if key.modifiers.is_empty() => {
+                // Navigate soft wraps and multiline drafts before leaving the editor.
+                let cursor = self.editor.cursor();
+                self.editor.input(key);
+                if self.editor.cursor() == cursor {
+                    self.history(key.code == Up);
+                }
+            }
+            Enter if alt || key.modifiers.contains(Mods::SHIFT) => self.editor.insert_newline(),
+            Char('j') if ctrl => self.editor.insert_newline(),
+            Enter => {
+                let ratatui_textarea::DataCursor(row, col) = self.editor.cursor();
+                if col > 0 && self.editor.lines()[row].chars().nth(col - 1) == Some('\\') {
+                    self.editor.delete_char();
+                    self.editor.insert_newline();
+                } else {
+                    return self.submit();
+                }
+            }
+            _ => {
+                self.shortcuts = false;
+                self.editor.input(key);
+                self.suggest();
+            }
+        }
+        Effect::None
+    }
+}

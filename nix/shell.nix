@@ -18,6 +18,7 @@
       devShells.default = pkgs.mkShell {
         packages = [
           pkgs.rustup
+          pkgs.openssl
           pkgs.bacon
           pkgs.cargo-expand
           rust-anything

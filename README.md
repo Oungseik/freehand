@@ -1,0 +1,218 @@
+# Freehand for Linux
+
+A standalone terminal coding agent written in Rust. This is an independent CLI rewrite of
+[Microsoft FreeHand](https://github.com/microsoft/FreeHand/tree/f0e2395f46d07c3b55b51c285fd200db9df9979c).
+It runs the same agent loop in a Ratatui terminal and in scripts. The model has one tool,
+`bash`, and can edit the conversation it receives on the next call.
+
+**Bash runs with your user permissions, without a sandbox or approval prompts.** It inherits
+your environment by default. Use a disposable container or VM for untrusted work. Trusting
+a folder controls whether the agent loads local instructions, commands and skills. It does
+not restrict what Bash can do.
+
+## Build and start
+
+Use Linux, Bash, a system linker and rustup. The repository selects nightly Rust and
+Cranelift for development builds. The release binary runs without Python, Node, Nix or
+the Microsoft checkout.
+
+```sh
+cargo build --release --locked
+./target/release/freehand --help
+./target/release/freehand doctor
+./target/release/freehand
+```
+
+For a command on your PATH, run `cargo install --path . --locked` with Cargo's bin
+directory on PATH. In a Nix environment, `nix develop` provides the Rust tools and the
+pinned rust-anything CLI.
+
+To try this build separately from another Freehand installation, set
+`export FREEHAND_HOME="$HOME/.freehand-rust"` **before** running any commands. The
+default is `~/.freehand`, including credentials, trusted project paths and session files.
+
+### Use a ChatGPT subscription
+
+To keep this installation separate, run these commands in the workspace. Keep the
+same `FREEHAND_HOME` in future shells to reuse your login and sessions.
+
+```sh
+export FREEHAND_HOME="$HOME/.freehand-rust"
+./target/release/freehand login --default
+./target/release/freehand status
+./target/release/freehand check
+./target/release/freehand
+```
+
+Sign in through the browser and grant access to use your plan. For a terminal without
+a browser, add `--no-browser` to print the sign-in link. The browser needs access to
+the local callback port. The CLI prints forwarding instructions over SSH.
+
+The [ChatGPT plan integration](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+requires an eligible account and workspace. Login verifies the ID token against OpenAI's
+signing keys and loads your account's visible models. It keeps an available configured
+model or picks the first listed one. Use `/model` to fetch the current choices. If the
+catalog was unavailable at sign-in, retry with `freehand models` and use `--model ID`.
+
+`login --default` selects `"auth": "chatgpt"` for new sessions. They require ChatGPT
+authorization even when an API key exists. Older sessions keep their saved connections.
+`status` checks local credentials. `check` sends a short live request that uses your
+plan allowance. [Manage usage](https://chatgpt.com/settings/usage) if the app or account
+reaches a limit. The CLI tracks token counts and estimates API costs locally.
+Check ChatGPT settings for remaining plan usage.
+
+[Plan requests over HTTP](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+stream with `store: false`. The CLI resends the active local transcript, including tool
+results, on each request. It does not require a persistent server conversation.
+
+### Other providers
+
+For these examples, install the command on PATH or substitute `./target/release/freehand`.
+
+```sh
+freehand login openai              # or OPENAI_API_KEY
+freehand login anthropic --default # or ANTHROPIC_API_KEY and --provider anthropic
+freehand status                    # credential sources, without their values
+```
+
+`freehand check` makes a small live request that may incur charges.
+`freehand models` queries the provider. Add `--sync` to save its IDs for the model picker.
+
+For a local OpenAI-compatible Chat Completions server, replace MODEL with an installed
+model that supports tool calls.
+
+```sh
+freehand --provider openai-chat --api-base http://127.0.0.1:11434/v1 --model MODEL
+```
+
+A custom endpoint receives no implicit provider key. Pass `--api-key-env NAME` to choose
+one. `freehand login --key-env NAME` stores a key under that name in `auth.json` with
+mode 0600. Environment variables win over saved values. The ChatGPT sign-in is restricted
+to the official OpenAI Responses endpoint.
+
+## Terminal
+
+Start in a project directory with `freehand` or `freehand "Review the last commit"`.
+Choose whether to load project instructions when prompted. Use `?` for shortcuts and
+`/` for commands. The footer tracks model, context and token usage. It shows the ChatGPT plan
+or an estimated API cost when pricing is known.
+
+| Input | Action |
+| --- | --- |
+| Enter, Ctrl-J | Send a message, insert a newline |
+| Esc or Ctrl-C | Interrupt model or Bash work |
+| Ctrl-D | Leave the terminal |
+| ↑ / ↓, Ctrl-R | Recall or search input history |
+| Ctrl-F, PgUp / PgDn, End | Find text, scroll, return to the newest message |
+| Ctrl-O | Expand or fold tool output |
+| Ctrl-G | Edit a draft using `$VISUAL` or `$EDITOR` |
+| Alt-P, `/model`, `/effort`, `/theme` | Choose a model on this connection, effort or palette |
+| `@path` | Complete a file path |
+| `!command`, `!!command` | Run a local command and share its output, or keep it out of model context |
+| `/context`, `/status`, `/skills` | Edit the transcript, inspect usage, list skills |
+| `/diff`, `/diff all`, `/undo` | Review recorded changes or restore files from the last interactive turn |
+| `/new`, `/resume`, `/rename`, `/fork` | Manage conversations |
+| `/export [PATH]`, `/copy [N\|code]` | Save the conversation or copy a reply via wl-copy or xclip |
+
+Messages submitted during a request are queued for the next model call. File undo
+checks for later changes before restoring. It leaves the Git index and conversation
+intact. Snapshots skip links, ignored files, nested repositories, common build directories
+and files over 1 MiB. The total snapshot budget is 64 MiB. Keep independent backups.
+
+## Scripts and history
+
+```sh
+freehand -p "Explain the build failure"
+git diff | freehand -p -
+freehand -c -p "Run the relevant tests" --json
+freehand sessions --all
+freehand --resume ID --fork
+freehand sessions export ID -o conversation.html
+freehand trace ID --verify
+freehand trace ID --request 2
+freehand stats --days 7 --by-model
+freehand sessions rm ID
+freehand gc --dry-run --days 30
+```
+
+Plain `-p` writes activity to stderr and the final answer to stdout. `--json` writes
+newline-delimited events. The first session event gives its ID and directory. The
+final result includes status, summary and usage. Check the status for budget stops.
+Ctrl-C returns 130. Sessions resume in their original working directory and retain
+their API connection. A unique session ID prefix works wherever an ID is accepted.
+
+Each session includes the prompt, configuration, editable `transcript.json`, human-facing
+message history and full command logs. Trace files under `$FREEHAND_HOME/trace` let
+you reconstruct model requests. They, exports and snapshots can contain sensitive
+project data, including content removed from the model's context. Treat them as private.
+Removal moves a conversation and its trace into trash. Garbage collection removes
+expired entries marked by this build.
+
+## Settings, skills and MCP
+
+For example, these settings in `$FREEHAND_HOME/config.json` select a local model and
+reduce inherited environment variables. Replace MODEL before starting.
+
+```json
+{
+  "provider": "openai-chat",
+  "api_base": "http://127.0.0.1:11434/v1",
+  "model": "MODEL",
+  "auth": "none",
+  "bash_timeout_s": 120,
+  "tool_output_max_chars": 40000,
+  "shell_environment_policy": {
+    "inherit": "core",
+    "ignore_default_excludes": false
+  }
+}
+```
+
+The three protocols are `openai-responses`, `openai-chat` and `anthropic`. Supported
+settings include `stream`, `reasoning_effort`, `service_tier`, `request_extra`,
+`max_turns`, `max_cost_usd`, `pricing_per_token`, `context_window`, `max_output_tokens`,
+`request_max_retries`, `stream_max_retries` and `stream_idle_timeout_ms`.
+Proactive summaries are off by default. Set `compaction.enabled` within a `compaction`
+object to enable them. At the context limit the agent can still request a recovery
+summary. The original items are archived under the session's `log/outputs` directory.
+
+- Personal instructions live in `$FREEHAND_HOME/AGENTS.md`. Trusted projects also load
+  `AGENTS.md` or `CLAUDE.md` along the path from the Git root to the working directory.
+- Place skills in `$FREEHAND_HOME/skills/NAME/SKILL.md` or a trusted project's
+  `.agents/skills` or `.freehand/skills`. Markdown commands in `$FREEHAND_HOME/commands`
+  and trusted `.freehand/commands` can reference `$ARGUMENTS`.
+- Global lifecycle hooks support `on_session_start`, `pre_bash`, `post_bash` and
+  `post_turn`. A failed pre-hook blocks the model's command.
+- MCP servers are reached through Bash. Use `freehand mcp add NAME -- COMMAND [ARGS...]`
+  or `freehand mcp add NAME --url URL`, then `freehand mcp tools NAME` and
+  `freehand mcp call NAME TOOL '{}'`. Each invocation connects to a fresh server session.
+
+## Development and compatibility
+
+The workspace separates the executable in `src/`, session and agent behavior in
+`rust/core`, HTTP and SSE in `rust/providers`, Linux process control and snapshots in
+`rust/shell`, and the Ratatui front end in `rust/tui`. See [the migration notes](rust/MAP.md)
+for the reference revision, offline comparisons and remaining differences.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked
+python3 rust/pty-smoke.py target/debug/freehand
+python3 rust/oauth-smoke.py target/debug/freehand
+```
+
+The optional Python scripts exercise the binary with local fixtures. The OAuth fixture
+uses the OpenSSL command line from `nix develop` to sign temporary test tokens. The two comparisons
+below also require the reference checkout and its Python dependencies. Run the first
+inside `nix develop` and set `PYTHON` to the reference virtual environment's interpreter.
+
+```sh
+PYTHON=/path/to/venv/bin/python rust/compare.sh /path/to/FreeHand target/debug/freehand
+/path/to/venv/bin/python -B rust/providers-smoke.py /path/to/FreeHand target/debug/freehand
+```
+
+The original FreeHand prompt, tool schema, command templates, provider and pricing
+tables and branding come from Microsoft FreeHand under the [MIT license](LICENSE).
+Compaction includes adaptations credited in the [Earendil notice](rust/core/data/compaction-LICENSE).

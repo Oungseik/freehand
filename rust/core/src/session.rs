@@ -1,0 +1,471 @@
+use crate::{
+    Config, Home, Meter, context::Project, directory, encode, lock, read_json, save, write,
+};
+use anyhow::{Context, Result, ensure};
+use chrono::Local;
+use freehand_shell::Snapshots;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct Summary {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub title: String,
+    pub updated: f64,
+    pub meter: Meter,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Record {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        command: String,
+        description: String,
+        result: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct Session {
+    pub home: Home,
+    pub id: String,
+    pub path: PathBuf,
+    pub config: Config,
+    pub meter: Meter,
+    pub items: Vec<Value>,
+    pub history: Vec<Record>,
+    pub interactive: bool,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn parse_items(bytes: &[u8]) -> Result<Vec<Value>> {
+    let mut json: Value = serde_json::from_slice(bytes)?;
+    let items = if json.is_array() {
+        json
+    } else {
+        json.get_mut("items")
+            .context("Expected transcript items")?
+            .take()
+    };
+    let items: Vec<Value> =
+        serde_json::from_value(items).context("Expected a list of transcript items")?;
+    ensure!(
+        items.iter().all(Value::is_object),
+        "Each transcript item must be an object"
+    );
+    Ok(items)
+}
+
+fn get_meter(path: &Path) -> Result<Meter> {
+    let meta = path.join(".state/meta.json");
+    if !meta.try_exists()? {
+        return Ok(Meter::default());
+    }
+    Ok(serde_json::from_value(read_json(&meta)?)?)
+}
+
+impl Home {
+    pub fn list(&self, cwd: Option<&Path>) -> Result<Vec<Summary>> {
+        let mut rows = vec![];
+        for dir in fs::read_dir(self.0.join("sessions"))? {
+            let entry = dir?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(id) = entry.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            if !valid_id(&id) {
+                continue;
+            }
+            let path = entry.path();
+            let info = path.join("session.json");
+            let Ok(data) = read_json(&info) else {
+                continue;
+            };
+            let Some(folder) = data["cwd"].as_str().map(PathBuf::from) else {
+                continue;
+            };
+            if cwd.is_some_and(|c| c != folder) {
+                continue;
+            }
+            let modified = fs::metadata(path.join(".state/meta.json"))
+                .or_else(|_| info.metadata())?
+                .modified()?;
+            let updated = modified
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            let title = data["title"].as_str().unwrap_or("(untitled)").to_string();
+            let Ok(meter) = get_meter(&path) else {
+                continue;
+            };
+            if meter.turn == 0 && !path.join("transcript.json").exists() && data["title"].is_null()
+            {
+                continue;
+            }
+            rows.push(Summary {
+                id,
+                cwd: folder,
+                title,
+                updated,
+                meter,
+            });
+        }
+        rows.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+        Ok(rows)
+    }
+
+    pub fn find(&self, prefix: &str) -> Result<Option<Summary>> {
+        if !valid_id(prefix) {
+            return Ok(None);
+        }
+        let mut choices = self
+            .list(None)?
+            .into_iter()
+            .filter(|s| s.id.starts_with(prefix));
+        let first = choices.next();
+        Ok(if choices.next().is_none() {
+            first
+        } else {
+            None
+        })
+    }
+    pub fn trash(&self, id: &str) -> Result<PathBuf> {
+        let path = self.session_path(id)?;
+        let _guard = session_lock(&path)?;
+        let trash = self.0.join("trash");
+        directory(&trash)?;
+        let dest = trash.join(format!("{id}-{}", Uuid::new_v4().simple()));
+        fs::rename(path, &dest)?;
+        write(&dest.join(".trashed"), b"")?;
+        let traces = self.0.join("trace");
+        if traces.is_dir() && !traces.is_symlink() && traces.join(id).is_dir() {
+            fs::rename(traces.join(id), dest.join(".call-trace"))?;
+        }
+        Ok(dest)
+    }
+    fn session_path(&self, id: &str) -> Result<PathBuf> {
+        ensure!(valid_id(id), "Invalid session ID");
+        let root = self.0.join("sessions");
+        let path = root.join(id);
+        ensure!(
+            root.symlink_metadata()?.is_dir() && path.symlink_metadata()?.is_dir(),
+            "Invalid session path"
+        );
+        Ok(path)
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn session_lock(path: &Path) -> Result<File> {
+    directory(&path.join(".state"))?;
+    lock(&path.join(".state/session.lock")).context("Session busy")
+}
+
+impl Session {
+    pub fn create(home: &Home, mut config: Config, interactive: bool) -> Result<Self> {
+        crate::auth::pin_plan(home, &mut config)?;
+        let id = format!(
+            "{}-{}",
+            Local::now().format("%Y%m%d-%H%M%S"),
+            &Uuid::new_v4().simple().to_string()[..6]
+        );
+        let path = home.0.join("sessions").join(&id);
+        fs::create_dir(&path)?;
+        directory(&path.join(".state"))?;
+        let mut prompt = include_str!("../data/prompt.md").to_string();
+        if interactive {
+            prompt.push_str(include_str!("../data/interactive.md"));
+        }
+        write(&path.join("prompt.md"), prompt.as_bytes())?;
+        save(&path.join("config.json"), &config)?;
+        save(
+            &path.join("session.json"),
+            &json!({"id":id,"cwd":config.workdir,"project":config.workdir,"created":Local::now().format("%Y-%m-%dT%H:%M:%S%z").to_string(),"interactive":interactive}),
+        )?;
+        Ok(Self {
+            home: home.clone(),
+            path,
+            id,
+            config,
+            items: vec![],
+            history: vec![],
+            meter: Meter::default(),
+            interactive,
+        })
+    }
+
+    pub fn open(home: &Home, id: &str) -> Result<Self> {
+        let path = home.session_path(id)?;
+        let config: Config = serde_json::from_value(read_json(&path.join("config.json"))?)?;
+        let interactive = read_json(&path.join("session.json"))?["interactive"]
+            .as_bool()
+            .unwrap_or(false);
+        let mut s = Self {
+            home: home.clone(),
+            path,
+            id: id.into(),
+            config,
+            meter: Meter::default(),
+            items: vec![],
+            history: vec![],
+            interactive,
+        };
+        s.reload()?;
+        Ok(s)
+    }
+    pub(crate) fn reload(&mut self) -> Result<()> {
+        self.meter = get_meter(&self.path)?;
+        let transcript = self.path.join("transcript.json");
+        if transcript.try_exists()? {
+            let bytes = fs::read(&transcript)?;
+            if self.meter.transcript_sha.is_empty() || digest(&bytes) == self.meter.transcript_sha {
+                self.items = parse_items(&bytes)?;
+            } else {
+                // The engine compares the externally edited file to this saved prefix.
+                let good = self.path.join(".state/transcript.last_good.json");
+                self.items = if good.try_exists()? {
+                    parse_items(&fs::read(good)?)?
+                } else {
+                    parse_items(&bytes)?
+                };
+            }
+        }
+        let history = self.path.join("messages.jsonl");
+        self.history = if history.try_exists()? {
+            fs::read_to_string(history)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?
+        } else {
+            history_from_items(&self.items)
+        };
+        Ok(())
+    }
+
+    pub fn lock(&self) -> Result<File> {
+        session_lock(&self.path)
+    }
+
+    pub fn change_model(&mut self, model: &str) -> Result<()> {
+        ensure!(!model.trim().is_empty(), "Missing model ID");
+        self.config.api.model = model.into();
+        self.config.context_window = crate::config::WINDOWS[model].as_u64();
+        self.config.validate()
+    }
+
+    pub fn snapshots(&self) -> Snapshots {
+        Snapshots::new(&self.path, &self.config.workdir)
+    }
+
+    pub fn persist_config(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        self.config.validate()?;
+        save(&self.path.join("config.json"), &self.config)
+    }
+
+    pub fn project(&self) -> Result<Project> {
+        Project::load(&self.home, &self.config.workdir)
+    }
+
+    pub fn rename(&self, name: &str) -> Result<()> {
+        ensure!(!name.trim().is_empty(), "A session name is required");
+        let path = self.path.join("session.json");
+        let mut data = read_json(&path)?;
+        data["title"] = json!(
+            name.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(100)
+                .collect::<String>()
+        );
+        save(&path, &data)
+    }
+
+    pub fn fork(&self) -> Result<Self> {
+        let _guard = self.lock()?;
+        let mut source = self.clone();
+        source.reload()?;
+        source.read_edit()?;
+        let mut new = Self::create(&self.home, self.config.clone(), self.interactive)?;
+        crate::images::copy_blobs(&source, &new)?;
+        write(
+            &new.path.join("prompt.md"),
+            &fs::read(self.path.join("prompt.md"))?,
+        )?;
+        new.items = source.items;
+        new.meter = Meter {
+            session_id: new.meter.session_id,
+            ..source.meter
+        };
+        new.meter.status = "idle".into();
+        new.meter.transcript_edit_pending = false;
+        new.save()?;
+        for record in source.history {
+            new.record(record)?;
+        }
+        let title = read_json(&self.path.join("session.json"))?;
+        new.rename(&format!(
+            "{} (fork)",
+            title["title"].as_str().unwrap_or("Session")
+        ))?;
+        Ok(new)
+    }
+
+    pub(crate) fn record(&mut self, record: Record) -> Result<()> {
+        let mut f = File::options()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(self.path.join("messages.jsonl"))?;
+        if f.metadata()?.len() == 0 {
+            for item in &self.history {
+                writeln!(f, "{}", serde_json::to_string(item)?)?;
+            }
+        }
+        writeln!(f, "{}", serde_json::to_string(&record)?)?;
+        self.history.push(record);
+        Ok(())
+    }
+
+    pub(crate) fn save(&mut self) -> Result<()> {
+        #[derive(Serialize)]
+        struct Transcript<'a> {
+            items: &'a [Value],
+        }
+        let data = encode(&Transcript { items: &self.items })?;
+        write(&self.path.join("transcript.json"), &data)?;
+        if !self.meter.transcript_edit_pending {
+            write(&self.path.join(".state/transcript.last_good.json"), &data)?;
+        }
+        self.meter.transcript_sha = digest(&data);
+        self.save_meta()
+    }
+
+    pub(crate) fn save_meta(&self) -> Result<()> {
+        save(&self.path.join(".state/meta.json"), &self.meter)
+    }
+
+    pub(crate) fn restore(&mut self) -> Result<()> {
+        self.items = parse_items(&fs::read(
+            self.path.join(".state/transcript.last_good.json"),
+        )?)?;
+        self.meter.transcript_edit_pending = false;
+        Ok(())
+    }
+
+    pub(crate) fn read_edit(&mut self) -> Result<Option<Vec<Value>>> {
+        let path = self.path.join("transcript.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let bytes = fs::read(path)?;
+        if digest(&bytes) == self.meter.transcript_sha {
+            return Ok(None);
+        }
+        let replacement = parse_items(&bytes)?;
+        let before = std::mem::replace(&mut self.items, replacement);
+        self.meter.transcript_edits += 1;
+        self.meter.transcript_edit_pending = true;
+        Ok(Some(before))
+    }
+
+    pub fn export(&self, html: bool) -> String {
+        let mut md = format!("# Freehand · {}\n\n", self.id);
+        for record in &self.history {
+            match record {
+                Record::User { text } => md += &format!("## You\n\n{text}\n\n"),
+                Record::Assistant { text } => md += &format!("## Assistant\n\n{text}\n\n"),
+                Record::Tool {
+                    command, result, ..
+                } => md += &format!("\n```console\n$ {command}\n{result}\n```\n\n"),
+            }
+        }
+        if html {
+            let text = md
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!(
+                "<!doctype html><meta charset=utf-8><title>Freehand · {}</title><style>body{{margin:4rem auto;max-width:52rem;padding:0 2rem;font:16px/1.6 system-ui}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style><pre>{text}</pre>",
+                self.id
+            )
+        } else {
+            md
+        }
+    }
+}
+
+fn history_from_items(items: &[Value]) -> Vec<Record> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let content = &item["content"];
+            let text = match content {
+                Value::String(s) => s.clone(),
+                Value::Array(v) => v
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => return None,
+            };
+            if text.is_empty() || text.starts_with("[harness]") {
+                return None;
+            }
+            match item["role"].as_str()? {
+                "user" => Some(Record::User {
+                    text: text
+                        .split_once("</context>\n\n")
+                        .map_or(text.as_str(), |(_, s)| s)
+                        .into(),
+                }),
+                "assistant" => Some(Record::Assistant { text }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn edited_transcript_accepts_both_shapes() {
+        assert_eq!(
+            parse_items(br#"{"items":[{}]}"#).unwrap(),
+            parse_items(b"[{}]").unwrap()
+        );
+        for bad in ["[null]", "true", "42", "null", "{}"] {
+            assert!(parse_items(bad.as_bytes()).is_err());
+        }
+        assert!(!valid_id("../root"));
+    }
+}

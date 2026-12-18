@@ -1,0 +1,96 @@
+//! The agent owns its session. Front ends consume the same typed events.
+pub mod auth;
+mod compaction;
+pub mod config;
+pub mod context;
+pub mod engine;
+mod hooks;
+mod images;
+mod meter;
+pub mod session;
+pub mod trace;
+
+pub use config::{Config, Home, Overrides};
+pub use engine::{Event, Run, Status};
+pub use meter::Meter;
+pub use session::{Record, Session, Summary};
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::Path,
+};
+
+fn directory(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "Expected a directory at {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn read_json(path: &Path) -> Result<Value> {
+    serde_json::from_slice(
+        &fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?,
+    )
+    .with_context(|| format!("Invalid JSON in {}", path.display()))
+}
+
+fn settings(path: &Path) -> Result<Value> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
+    };
+    let data: Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Invalid JSON in {}", path.display()))?;
+    ensure!(
+        data.is_object(),
+        "{} must contain a JSON object",
+        path.display()
+    );
+    Ok(data)
+}
+
+fn lock(path: &Path) -> Result<File> {
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    file.try_lock()
+        .with_context(|| format!("Another process holds {}", path.display()))?;
+    Ok(file)
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().context("Missing parent directory")?)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut data = serde_json::to_vec_pretty(value)?;
+    data.push(b'\n');
+    Ok(data)
+}
+
+fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    write(path, &encode(value)?)
+}
+
+pub fn now() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}

@@ -1,0 +1,596 @@
+use crate::{commands, model_catalog};
+use anyhow::{Context, Result, bail, ensure};
+use freehand_core::{
+    Config, Event, Record, Run, Session, Status, auth,
+    config::{SERVICES, WINDOWS},
+};
+use freehand_providers::{Client, Provider};
+use freehand_tui::{Action, Entry, Update, View};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_util::sync::CancellationToken;
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("help", "Commands and shortcuts"),
+    ("model", "Choose a model or enter its ID"),
+    ("effort", "Set reasoning effort"),
+    ("theme", "Choose light, dark or auto"),
+    ("status", "Model, context and credentials"),
+    ("login", "Connect a provider"),
+    ("logout", "Remove a credential"),
+    ("skills", "List skills in this project"),
+    ("mcp", "List configured MCP servers"),
+    ("context", "Edit transcript in $EDITOR"),
+    ("resume", "Pick a session or enter its ID"),
+    ("new", "Start a new session here"),
+    ("rename", "Name the session"),
+    ("fork", "Continue in a copy"),
+    ("export", "Save Markdown or HTML"),
+    ("copy", "Copy the last reply"),
+    ("diff", "Review the latest changes, all or PATH"),
+    ("undo", "Undo the last file changes"),
+    ("quit", "Save and exit"),
+];
+
+fn view(s: &Session, ask: bool) -> Result<View> {
+    let project = s.project()?;
+    let mut cmds: BTreeMap<_, _> = project
+        .commands(s.config.project_instructions)
+        .into_iter()
+        .map(|(k, (d, _))| (k, d))
+        .collect();
+    for &(k, d) in COMMANDS {
+        cmds.insert(k.into(), d.into());
+    }
+    let history = s
+        .history
+        .iter()
+        .map(|entry| match entry {
+            Record::User { text } => Entry::User(text.clone()),
+            Record::Assistant { text } => Entry::Assistant(text.clone()),
+            Record::Tool {
+                command,
+                description,
+                result,
+            } => Entry::Tool {
+                command: command.clone(),
+                description: description.clone(),
+                result: result.clone(),
+            },
+        })
+        .collect();
+    let settings = s.home.settings()?;
+    Ok(View {
+        id: s.id.clone(),
+        cwd: s.config.workdir.display().to_string(),
+        model: s.config.api.model.clone(),
+        provider: s.config.api.provider.to_string(),
+        effort: s.config.api.reasoning_effort.clone().unwrap_or_default(),
+        meter: s.meter.display(&s.config),
+        history,
+        commands: cmds.into_iter().collect(),
+        theme: settings["theme"].as_str().unwrap_or("auto").to_owned(),
+        warning: auth::problem(&s.home, &s.config)?
+            .map(|_| "No credentials yet. Type /login to connect a provider.".into()),
+        trust: (ask && project.trust.is_none()).then(|| project.root.display().to_string()),
+    })
+}
+
+fn entries(options: &[&str]) -> Vec<(String, String)> {
+    options
+        .iter()
+        .map(|s| (s.to_string(), String::new()))
+        .collect()
+}
+
+fn copy(s: &Session, arg: &str) -> Result<String> {
+    let index = if arg.is_empty() || arg == "code" {
+        1
+    } else {
+        arg.parse::<usize>()?
+    };
+    let reply = s
+        .history
+        .iter()
+        .rev()
+        .filter_map(|r| {
+            if let Record::Assistant { text } = r {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        })
+        .nth(index.checked_sub(1).context("Number replies from 1")?)
+        .context("No such reply")?;
+    let data = if arg == "code" {
+        reply
+            .split("```")
+            .nth(1)
+            .and_then(|s| s.split_once('\n'))
+            .map(|(_, s)| s)
+            .context("No fenced code block")?
+    } else {
+        reply
+    };
+    for (program, args) in [
+        ("wl-copy", vec![]),
+        ("xclip", vec!["-selection", "clipboard"]),
+    ] {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        child
+            .stdin
+            .take()
+            .context("No clipboard input")?
+            .write_all(data.as_bytes())?;
+        if child.wait()?.success() {
+            return Ok("Copied to clipboard".into());
+        }
+    }
+    bail!("Clipboard unavailable. Install wl-clipboard or xclip.")
+}
+
+fn event(tx: &UnboundedSender<Update>, e: Event) {
+    let update = match e {
+        Event::CompactionStart { .. } => Update::Notice("Summarizing earlier context…".into()),
+        Event::CompactionFailed { error } => {
+            Update::Notice(format!("Summary unavailable · {error}"))
+        }
+        Event::Compaction {
+            old_items,
+            new_items,
+            ..
+        } => Update::Notice(format!(
+            "Context summarized · {old_items} → {new_items} items"
+        )),
+        Event::ModelCall { .. } => return,
+        Event::Text { delta } => Update::Delta(delta),
+        Event::Assistant { text } => Update::Append(Entry::Assistant(text)),
+        Event::ToolStart { args, output, .. } => Update::ToolStart {
+            command: args["command"].as_str().unwrap_or("").into(),
+            description: args["description"].as_str().unwrap_or("").into(),
+            output,
+        },
+        Event::ToolEnd { result, .. } => Update::ToolEnd(result),
+        Event::Meter { display } => Update::Meter(display),
+        Event::Delivered { text } => Update::Append(Entry::User(text)),
+        Event::Notice { text } => Update::Notice(text),
+        Event::Retry { reason } => Update::Notice(format!("Retrying · {reason}")),
+        Event::ContextEdit { before, after, .. } => {
+            Update::Notice(format!("Context edited · {before} → {after} items"))
+        }
+    };
+    let _ = tx.send(update);
+}
+
+struct Controller {
+    session: Session,
+    updates: UnboundedSender<Update>,
+    actions: UnboundedReceiver<Action>,
+    client: Client,
+}
+
+impl Controller {
+    fn update(&self, msg: Update) {
+        let _ = self.updates.send(msg);
+    }
+    fn notice(&self, text: impl Into<String>) {
+        self.update(Update::Notice(text.into()));
+    }
+    fn refresh(&self) -> Result<()> {
+        self.update(Update::Reset(view(&self.session, false)?));
+        Ok(())
+    }
+    fn picker(&self, command: &str, options: Vec<(String, String)>) {
+        if options.is_empty() {
+            self.notice("No entries available.");
+        } else {
+            self.update(Update::Pick {
+                command: command.into(),
+                options,
+            });
+        }
+    }
+
+    async fn process(&mut self, mut initial: Option<String>, pick: bool, ask: bool) -> Result<()> {
+        if ask {
+            let Some(Action::Trust(trust)) = self.actions.recv().await else {
+                return Ok(());
+            };
+            self.session.project()?.set_trust(trust)?;
+            self.session.config.project_instructions = trust;
+            self.session.persist_config()?;
+            self.refresh()?;
+        }
+        if pick {
+            self.slash("resume", "").await?;
+        }
+        loop {
+            let action = if let Some(msg) = initial.take() {
+                Action::Submit(msg)
+            } else {
+                let Some(action) = self.actions.recv().await else {
+                    break;
+                };
+                action
+            };
+            match self.handle(action).await {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) => self.notice(format!("{e:#}")),
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle(&mut self, action: Action) -> Result<bool> {
+        let text = match action {
+            Action::Quit => return Ok(true),
+            Action::Submit(text) => text,
+            Action::AccountChanged { login, service } => {
+                if login && self.session.history.is_empty() {
+                    let mut overrides = freehand_core::Overrides::default();
+                    let preset = &SERVICES[&service];
+                    if service == "chatgpt" {
+                        overrides.provider = Some(Provider::Responses);
+                    } else if let Some(p) = preset["provider"].as_str() {
+                        overrides.provider = Some(p.parse()?);
+                    }
+                    let settings = if service == "chatgpt" {
+                        let settings = self.session.home.settings()?;
+                        if settings["auth"] == "chatgpt" {
+                            settings
+                        } else {
+                            json!({"auth":"chatgpt"})
+                        }
+                    } else {
+                        preset.clone()
+                    };
+                    let mut new =
+                        Config::new(&self.session.config.workdir, &settings, &overrides, true)?;
+                    new.project_instructions = self.session.config.project_instructions;
+                    self.session.config = new;
+                    self.session.persist_config()?;
+                }
+                self.refresh()?;
+                self.notice(format!("{service} credentials updated."));
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        };
+        if let Some(input) = text.strip_prefix('/') {
+            let (cmd, args) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+            if matches!(cmd, "quit" | "exit") {
+                return Ok(true);
+            }
+            if self.slash(cmd, args.trim()).await? {
+                return Ok(false);
+            }
+            if self
+                .session
+                .project()?
+                .expand(self.session.config.project_instructions, &text)
+                .is_none()
+            {
+                self.notice(format!(
+                    "Unknown command /{cmd}. Type /help to see the commands."
+                ));
+                self.update(Update::Prefill(text));
+                return Ok(false);
+            }
+        }
+        if !text.starts_with('!')
+            && let Some(problem) = auth::problem(&self.session.home, &self.session.config)?
+        {
+            self.notice(problem);
+            self.update(Update::Prefill(text));
+            return Ok(false);
+        }
+        self.update(Update::Busy(true));
+        let result = self.work(&text).await;
+        self.update(Update::Busy(false));
+        result
+    }
+
+    async fn work(&mut self, text: &str) -> Result<bool> {
+        let cancel = CancellationToken::new();
+        let (queue, mut incoming) = unbounded_channel();
+        let tx = &self.updates;
+        let s = &mut self.session;
+        let mut closing = false;
+        let future = async {
+            if let Some(line) = text.strip_prefix('!') {
+                let share = !line.starts_with('!');
+                let cmd = line.strip_prefix('!').unwrap_or(line).trim();
+                ensure!(!cmd.is_empty(), "Add a command after !");
+                let _ = tx.send(Update::ToolStart {
+                    command: cmd.into(),
+                    description: if share {
+                        "Shared shell"
+                    } else {
+                        "Private shell"
+                    }
+                    .into(),
+                    output: None,
+                });
+                let output = s.local_shell(cmd, share, &cancel).await?;
+                let _ = tx.send(Update::ToolEnd(output));
+            } else {
+                let _ = tx.send(Update::Append(Entry::User(text.to_string())));
+                let emit = |e| event(tx, e);
+                let (status, summary) = s
+                    .submit(
+                        text,
+                        Run {
+                            client: &self.client,
+                            cancel: &cancel,
+                            incoming: Some(&mut incoming),
+                            emit: &emit,
+                            resumed: true,
+                        },
+                    )
+                    .await?;
+                if !matches!(status, Status::Done | Status::Replied) {
+                    let _ = tx.send(Update::Notice(summary));
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                done=&mut future=>{done?;break;}
+                action=self.actions.recv(),if !closing=>match action{
+                    None|Some(Action::Quit)=>{closing=true;cancel.cancel();}
+                    Some(Action::Cancel)=>cancel.cancel(),
+                    Some(Action::Submit(message))=>{
+                        if message.starts_with(['!','/']) || text.starts_with('!') || cancel.is_cancelled(){
+                            let _=tx.send(Update::Notice("Wait for the running turn to finish, or press Esc to stop.".into()));
+                            let _=tx.send(Update::Prefill(message));
+                        }else{
+                            queue.send(message)?;
+                            let _=tx.send(Update::Notice("Queued for the next model call".into()));
+                        }
+                    }
+                    _=>{}
+                }
+            }
+        }
+        Ok(closing)
+    }
+
+    async fn slash(&mut self, cmd: &str, arg: &str) -> Result<bool> {
+        let s = &self.session;
+        let cfg = &s.config;
+        match cmd {
+            "help" => self.notice(concat!(
+                "Freehand  ·  Enter to send, Ctrl-J for a newline, Esc to interrupt\n",
+                "PgUp/PgDn scroll  ·  Ctrl-O command output  ·  Ctrl-R history  ·  Ctrl-F find\n",
+                "!command shares output  ·  !!command keeps it private  ·  @ completes paths\n",
+                "/model  /effort  /theme  /login  /logout  /skills  /status  /mcp\n",
+                "/init  /review  /context  /diff [all|PATH]  /undo  /copy [N|code]\n",
+                "/new  /resume  /rename NAME  /fork  /export [PATH]  /quit"
+            )),
+            "status" | "usage" => self.notice(format!(
+                "{} · {} · {}\n{}\n{}\n{}",
+                cfg.api.provider,
+                cfg.api.model,
+                s.id,
+                s.meter.display(cfg),
+                s.path.display(),
+                auth::status(&s.home)?.0
+            )),
+            "skills" => self.notice(commands::skills(&s.project()?, cfg.project_instructions)),
+            "mcp" => {
+                let settings = s.home.settings()?;
+                let names = settings["mcp_servers"]
+                    .as_object()
+                    .map(|map| map.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if names.is_empty() {
+                    self.notice("No servers. Add one with freehand mcp add NAME -- COMMAND.");
+                } else {
+                    self.notice(format!(
+                        "{}\nUse !freehand mcp tools NAME to list tools.",
+                        names.join("\n")
+                    ));
+                }
+            }
+            "login" | "logout" if arg.is_empty() => {
+                self.picker(cmd, entries(&["chatgpt", "openai", "anthropic"]))
+            }
+            "login" | "logout" => {
+                ensure!(
+                    matches!(arg, "chatgpt" | "openai" | "anthropic"),
+                    "Use freehand login or logout from the shell for other providers"
+                );
+                self.update(Update::Account {
+                    login: cmd == "login",
+                    service: arg.into(),
+                });
+            }
+            "context" => {
+                let path = s.path.join("transcript.json");
+                ensure!(path.is_file(), "Send a message to start the transcript");
+                self.update(Update::Edit { path });
+            }
+            "resume" if arg.is_empty() => {
+                let choices = s
+                    .home
+                    .list(Some(&cfg.workdir))?
+                    .into_iter()
+                    .filter(|v| v.meter.turn > 0)
+                    .map(|r| (r.id, r.title))
+                    .collect();
+                self.picker("resume", choices);
+            }
+            "resume" => {
+                let row = s
+                    .home
+                    .find(arg)?
+                    .context("No single session matches that ID")?;
+                self.session = Session::open(&s.home, &row.id)?;
+                self.refresh()?;
+            }
+            "new" | "clear" => {
+                self.session = Session::create(&s.home, s.config.clone(), true)?;
+                self.refresh()?;
+            }
+            "rename" => {
+                s.rename(arg)?;
+                self.notice(format!("Renamed to {arg}"));
+            }
+            "fork" | "branch" => {
+                self.session = s.fork()?;
+                self.refresh()?;
+            }
+            "export" => {
+                let path = if arg.is_empty() {
+                    cfg.workdir.join(format!("freehand-{}.html", s.id))
+                } else {
+                    cfg.workdir.join(arg)
+                };
+                let html = matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("html" | "htm")
+                );
+                fs::File::create_new(&path)?.write_all(s.export(html).as_bytes())?;
+                self.notice(format!("Exported to {}", path.display()));
+            }
+            "copy" => self.notice(copy(s, arg)?),
+            "diff" => {
+                let path = (!matches!(arg, "" | "all")).then(|| Path::new(arg));
+                let diff = s.snapshots().diff(arg == "all", path)?;
+                self.notice(if diff.is_empty() {
+                    "No changes".into()
+                } else {
+                    diff
+                });
+            }
+            "undo" => {
+                let _lock = s.lock()?;
+                let changed = s.snapshots().undo()?;
+                let count = changed.len();
+                let unit = if count == 1 { "file" } else { "files" };
+                self.notice(format!("Restored {count} {unit}"));
+            }
+            "model" if arg.is_empty() && auth::uses_plan(&s.home, cfg)? => {
+                let models = model_catalog::fetch(&s.home, cfg).await?;
+                self.picker(
+                    cmd,
+                    models
+                        .into_iter()
+                        .map(|model| {
+                            let mut label = model.label;
+                            if model.id == cfg.api.model {
+                                label.push_str(" · current");
+                            }
+                            (model.id, label)
+                        })
+                        .collect(),
+                );
+            }
+            "model" if arg.is_empty() => {
+                let settings = s.home.settings()?;
+                let mut names = vec![cfg.api.model.clone()];
+                if let Some(list) = settings["model_lists"][&cfg.api.api_base].as_array() {
+                    names.extend(list.iter().filter_map(Value::as_str).map(String::from));
+                } else if cfg.official() {
+                    let prefix = if cfg.api.provider == Provider::Anthropic {
+                        "claude-"
+                    } else {
+                        "gpt-"
+                    };
+                    names.extend(
+                        WINDOWS
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|m| m.keys())
+                            .filter(|m| m.starts_with(prefix))
+                            .cloned(),
+                    );
+                }
+                names.sort();
+                names.dedup();
+                self.picker(
+                    cmd,
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            let note = if name == cfg.api.model { "current" } else { "" };
+                            (name, note.into())
+                        })
+                        .collect(),
+                );
+            }
+            "effort" if arg.is_empty() => self.picker(
+                cmd,
+                entries(&["none", "low", "medium", "high", "xhigh", "max"]),
+            ),
+            "model" | "effort" => {
+                if cmd == "model" {
+                    self.session.change_model(arg)?;
+                } else {
+                    ensure!(
+                        matches!(arg, "none" | "low" | "medium" | "high" | "xhigh" | "max"),
+                        "Unknown effort"
+                    );
+                    self.session.config.api.reasoning_effort = Some(arg.into());
+                }
+                self.session.persist_config()?;
+                self.refresh()?;
+                self.notice(format!("{cmd} · {arg}"));
+            }
+            "theme" if arg.is_empty() => self.picker(cmd, entries(&["auto", "dark", "light"])),
+            "theme" => {
+                ensure!(
+                    matches!(arg, "auto" | "dark" | "light"),
+                    "Choose auto, dark or light"
+                );
+                s.home.update(|v| {
+                    v["theme"] = json!(arg);
+                    Ok(())
+                })?;
+                self.update(Update::Theme(arg.into()));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+pub async fn start(session: Session, initial: Option<String>, pick: bool, new: bool) -> Result<()> {
+    let initial_view = view(&session, new)?;
+    let ask = initial_view.trust.is_some();
+    let (tx, actions) = unbounded_channel();
+    let (updates, rx) = unbounded_channel();
+    let mut controller = Controller {
+        session,
+        updates,
+        actions,
+        client: Client::new()?,
+    };
+    let ui = tokio::spawn(freehand_tui::run(initial_view, tx, rx));
+    let result = controller.process(initial, pick, ask).await;
+    controller.update(Update::Quit);
+    ui.await??;
+    result?;
+    if !controller.session.history.is_empty() {
+        println!("Resume with freehand --resume {}", controller.session.id);
+    }
+    Ok(())
+}

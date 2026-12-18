@@ -1,0 +1,313 @@
+use std::fs::File;
+use std::io::Write;
+
+use crossterm::event::{
+    KeyCode::{self, *},
+    KeyEvent, KeyModifiers,
+};
+use ratatui::{Terminal, backend::TestBackend};
+
+use super::*;
+
+fn demo() -> State {
+    State::new(View {
+        id: "33dee27cabcdef".into(),
+        cwd: "/home/dev/freehand".into(),
+        provider: "openai-responses".into(),
+        model: "gpt-6.1-sol".into(),
+        effort: "high".into(),
+        meter: "2k / 128k   $0.005".into(),
+        commands: [
+            ("model", "Switch model"),
+            ("resume", "Open a session"),
+            ("review", "Review changes"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect(),
+        ..View::default()
+    })
+}
+
+fn press(state: &mut State, key: KeyCode) -> Effect {
+    state.key(KeyEvent::from(key))
+}
+
+fn ctrl(state: &mut State, c: char) -> Effect {
+    state.key(KeyEvent::new(Char(c), KeyModifiers::CONTROL))
+}
+
+fn screen(state: &mut State, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| state.render(frame)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .chunks(usize::from(width))
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn trust_requires_an_explicit_key() {
+    let mut app = demo();
+    app.view.trust = Some("/work/shop".into());
+    let snapshot = screen(&mut app, 80, 24);
+    for text in ["Trust this folder?", "/work/shop", "No sandbox", "[N]"] {
+        assert!(snapshot.contains(text));
+    }
+    app.paste("y\n");
+    assert_eq!(press(&mut app, Enter), Effect::None);
+    assert_eq!(press(&mut app, Esc), Effect::Send(Action::Trust(false)));
+    assert_eq!(
+        press(&mut app, Char('y')),
+        Effect::Send(Action::Trust(true))
+    );
+    assert!(app.draft().is_empty());
+}
+
+#[test]
+fn keyboard_paste_history_and_drafts() {
+    let mut app = demo();
+    let snapshot = screen(&mut app, 80, 24);
+    assert!(snapshot.contains("Freehand") && snapshot.contains("? shortcuts"));
+    app.paste("fix 🚀\r\n/quit");
+    ctrl(&mut app, 'j');
+    app.paste("世界");
+    let expected = "fix 🚀\n/quit\n世界";
+    assert_eq!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Submit(expected.into()))
+    );
+    app.paste("draft");
+    press(&mut app, Up);
+    assert_eq!(app.draft(), expected);
+    press(&mut app, Down);
+    assert_eq!(app.draft(), "draft");
+    ctrl(&mut app, 'r');
+    press(&mut app, Char('🚀'));
+    press(&mut app, Enter);
+    assert_eq!(app.draft(), expected);
+    assert_eq!(ctrl(&mut app, 'g'), Effect::External(External::Edit(None)));
+}
+
+#[test]
+fn completion_keeps_typed_names_and_distinguishes_choose_from_insert() {
+    let mut app = demo();
+    for c in "/re".chars() {
+        press(&mut app, Char(c));
+    }
+    let snapshot = screen(&mut app, 65, 15);
+    assert!(snapshot.contains("Review changes"));
+    press(&mut app, Down);
+    assert_eq!(press(&mut app, Tab), Effect::None);
+    assert_eq!(app.draft(), "/review");
+    assert_eq!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Submit("/review".into()))
+    );
+    app.update(Update::Pick {
+        command: "/model".into(),
+        options: vec![("example".into(), "".into())],
+    });
+    app.paste("local-model");
+    assert_eq!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Submit("/model local-model".into()))
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    File::create(tmp.path().join("rust.md")).unwrap();
+    app.view.cwd = tmp.path().display().to_string();
+    for c in "read @ru".chars() {
+        press(&mut app, Char(c));
+    }
+    assert_eq!(press(&mut app, Tab), Effect::None);
+    assert_eq!(app.draft(), "read @rust.md ");
+}
+
+#[test]
+fn tool_state_stream_interrupt_and_finish() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::User("Check the build".into())));
+    app.update(Update::Busy(true));
+    app.update(Update::Delta("Checking **Rust**".into()));
+    assert!(screen(&mut app, 72, 16).contains("Checking Rust"));
+    app.update(Update::Append(Entry::Assistant("Checking **Rust**".into())));
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    writeln!(file, "$ cargo check\nCompiling freehand").unwrap();
+    app.update(Update::ToolStart {
+        command: "cargo check".into(),
+        description: "Check workspace".into(),
+        output: Some(file.path().to_owned()),
+    });
+    ctrl(&mut app, 'o');
+    app.tick();
+    let snapshot = screen(&mut app, 72, 20);
+    assert!(snapshot.contains("Compiling freehand"));
+    assert_eq!(snapshot.matches("Checking Rust").count(), 1);
+    assert_eq!(press(&mut app, Esc), Effect::Send(Action::Cancel));
+    assert_eq!(ctrl(&mut app, 'c'), Effect::Send(Action::Cancel));
+    ctrl(&mut app, 'o');
+    app.update(Update::ToolEnd("Build failed\n[exit 1, 1.0s]".into()));
+    app.update(Update::Busy(false));
+    let snapshot = screen(&mut app, 72, 20);
+    assert!(snapshot.contains("Build failed") && !snapshot.contains("Esc stop"));
+    assert_eq!(ctrl(&mut app, 'd'), Effect::Send(Action::Quit));
+}
+
+#[test]
+fn scrolling_search_and_resize_are_stable() {
+    let mut app = demo();
+    for i in 0..20 {
+        app.update(Update::Append(Entry::Assistant(format!("Paragraph {i}"))));
+    }
+    assert!(screen(&mut app, 48, 14).contains("Paragraph 19"));
+    press(&mut app, PageUp);
+    let snapshot = screen(&mut app, 48, 14);
+    app.update(Update::Append(Entry::Assistant("New text".into())));
+    assert_eq!(screen(&mut app, 48, 14), snapshot);
+    ctrl(&mut app, 'f');
+    app.paste("Paragraph 2");
+    press(&mut app, Enter);
+    assert!(screen(&mut app, 48, 14).contains("Paragraph 2"));
+    press(&mut app, End);
+    assert!(screen(&mut app, 48, 14).contains("New text"));
+    app.paste("🦀".repeat(100).as_str());
+    for (w, h) in [(14, 5), (1, 1), (38, 12), (120, 42)] {
+        screen(&mut app, w, h);
+    }
+}
+
+#[test]
+fn narrow_trust_and_busy_keyboard_controls() {
+    let mut app = demo();
+    app.view.trust = Some("/work/folder".into());
+    let screen = screen(&mut app, 38, 12);
+    for text in [
+        "Trust this folder?",
+        "/work/folder",
+        "No sandbox",
+        "[Y]",
+        "[N]",
+    ] {
+        assert!(screen.contains(text));
+    }
+    assert_eq!(ctrl(&mut app, 'y'), Effect::None);
+    app.update(Update::Reset(demo().view));
+    app.update(Update::Busy(true));
+    assert_eq!(ctrl(&mut app, 'd'), Effect::None);
+    assert_eq!(ctrl(&mut app, 'd'), Effect::Send(Action::Quit));
+    assert_eq!(app.update(Update::Quit), Effect::Quit);
+}
+
+#[test]
+fn model_picker_retains_draft_and_applies_theme() {
+    let mut app = demo();
+    app.update(Update::Prefill("draft".into()));
+    let key = KeyEvent::new(Char('p'), KeyModifiers::ALT);
+    assert_eq!(app.key(key), Effect::Send(Action::Submit("/model".into())));
+    app.update(Update::Pick {
+        command: "model".into(),
+        options: vec![("old".into(), "".into()), ("new".into(), "".into())],
+    });
+    press(&mut app, Down);
+    assert_eq!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Submit("/model new".into()))
+    );
+    let mut next = demo().view;
+    next.model = "new".into();
+    app.update(Update::Reset(next));
+    assert_eq!(app.draft(), "draft");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    app.update(Update::Theme("dark".into()));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let dark = terminal.backend().buffer()[(2, 0)].fg;
+    app.update(Update::Theme("light".into()));
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_ne!(terminal.backend().buffer()[(2, 0)].fg, dark);
+    assert_eq!(app.view.model, "new");
+}
+
+#[test]
+fn markdown_literal_shell_and_successful_commands() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Assistant(
+        "### Result\n\nSee **this** and `that`.".into(),
+    )));
+    app.update(Update::Append(Entry::Tool {
+        command: "pwd".into(),
+        description: "Locate project".into(),
+        result: "/tmp/**literal**\n[exit 0, 0.1s]".into(),
+    }));
+    let folded = screen(&mut app, 60, 20);
+    assert!(folded.contains("Result"));
+    assert!(folded.contains("See this and that."));
+    assert!(folded.contains("Locate project"));
+    assert!(!folded.contains("literal"));
+    ctrl(&mut app, 'o');
+    assert!(screen(&mut app, 60, 20).contains("/tmp/**literal**"));
+    app.paste("!!echo ok");
+    assert!(screen(&mut app, 80, 24).contains("Private shell"));
+    assert_eq!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Submit("!!echo ok".into()))
+    );
+}
+
+#[test]
+fn account_handoff_uses_only_the_selected_command_and_service() {
+    for (login, cmd) in [(true, "login"), (false, "logout")] {
+        let service = String::from("openai");
+        let mut state = demo();
+        assert_eq!(
+            state.update(Update::Account {
+                login,
+                service: service.clone()
+            }),
+            Effect::External(External::Account {
+                login,
+                service: service.clone()
+            })
+        );
+        let command = account_command(login, &service).unwrap();
+        let command = command.as_std();
+        assert_eq!(command.get_program(), std::env::current_exe().unwrap());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), vec![cmd, "openai"]);
+        assert!(state.view.history.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn invalid_account_command_is_rejected_without_echoing_arguments() {
+    let mut state = demo();
+    for invalid in ["--version", "", "not a service"] {
+        let outcome = External::Account {
+            login: true,
+            service: invalid.into(),
+        }
+        .run(&mut state)
+        .await;
+        assert_eq!(outcome.unwrap_err().to_string(), "Invalid account service");
+    }
+}
+#[test]
+fn local_command_output_is_visible_without_expanding_agent_commands() {
+    let mut app = demo();
+    app.update(Update::ToolStart {
+        command: "pwd".into(),
+        description: "Private shell".into(),
+        output: None,
+    });
+    app.update(Update::ToolEnd("/tmp/example\n[exit 0, 0.1s]".into()));
+    assert!(screen(&mut app, 80, 24).contains("/tmp/example"));
+    assert!(!app.expanded);
+}

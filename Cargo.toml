@@ -1,17 +1,67 @@
 cargo-features = ["codegen-backend", "profile-rustflags"]
 
 [workspace]
+members = ["rust/core", "rust/providers", "rust/shell", "rust/tui"]
 resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.5"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+freehand-core = { path = "rust/core" }
+freehand-providers = { path = "rust/providers" }
+freehand-shell = { path = "rust/shell" }
+freehand-tui = { path = "rust/tui" }
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "process", "io-util", "net", "fs"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
 
 [package]
 name = "freehand"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
+base64.workspace = true
+futures-util.workspace = true
+eventsource-stream2 = "0.4"
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+freehand-core.workspace = true
+freehand-providers.workspace = true
+freehand-tui.workspace = true
+reqwest.workspace = true
+rpassword = "7"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tempfile.workspace = true
 
 [profile.dev]
 codegen-backend = "cranelift"
 debug = "line-tables-only"
-# Let rustc parallelize each crate across the available CPUs.
 rustflags = ["-Zunstable-options", "--jobs-frontend=0"]
