@@ -114,7 +114,8 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | ↑ / ↓, Ctrl-R | Recall or search input history |
 | Mouse wheel or PgUp / PgDn | Scroll through the conversation |
 | Ctrl-F, End | Find text, return to the newest message |
-| Ctrl-O | Expand or fold tool output |
+| Click a tool description | Show or hide that command and its output |
+| Ctrl-O | Expand or fold all tool calls |
 | Ctrl-G | Edit a draft using `$VISUAL` or `$EDITOR` |
 | Alt-P, `/model`, `/effort`, `/theme` | Choose a model on this connection, effort or palette |
 | `@path` | Complete a file path |

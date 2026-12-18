@@ -250,7 +250,7 @@ pub async fn run(
             event = input.events.recv() => match event.transpose()? {
                 Some(Event::Key(key)) if key.kind != KeyEventKind::Release => state.key(key),
                 Some(Event::Mouse(mouse)) => {
-                    redraw = state.mouse(mouse.kind);
+                    redraw = state.mouse(mouse);
                     Effect::None
                 }
                 Some(Event::Paste(text)) => { state.paste(&text); Effect::None }

@@ -1,9 +1,13 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers as Mods, MouseEventKind};
+use crossterm::event::{
+    KeyCode::*, KeyEvent, KeyModifiers as Mods, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use ratatui_textarea::{TextArea, WrapMode};
 
 use crate::{Action, Entry, External, Update, View};
@@ -21,7 +25,7 @@ pub(crate) struct Running {
     pub command: String,
     pub description: String,
     pub tail: String,
-    output: Option<PathBuf>,
+    pub output: Option<PathBuf>,
 }
 
 impl Running {
@@ -45,8 +49,29 @@ impl Running {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ToolId {
+    History(usize),
+    Running,
+}
+
+#[derive(Default)]
+pub(crate) struct ToolFolds {
+    pub expand_all: bool,
+    // Clicks override the Ctrl-O setting until the next global toggle.
+    overrides: HashSet<ToolId>,
+}
+
+impl ToolFolds {
+    pub fn expanded(&self, id: ToolId) -> bool {
+        self.expand_all ^ self.overrides.contains(&id)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scroll {
+    pub headers: Vec<(Rect, ToolId)>,
+    pub reveal: Option<ToolId>,
     pub top: Option<usize>,
     pub jump: Option<usize>,
     pub page: isize,
@@ -145,7 +170,7 @@ pub(crate) struct State {
     pub busy: Option<Instant>,
     pub stream: String,
     pub running: Option<Running>,
-    pub expanded: bool,
+    pub tools: ToolFolds,
     pub shortcuts: bool,
     pub scroll: Scroll,
     pub flash: Option<(Instant, &'static str)>,
@@ -177,7 +202,7 @@ impl State {
             running: None,
             flash: None,
             recall: None,
-            expanded: false,
+            tools: ToolFolds::default(),
             shortcuts: false,
             stream: String::new(),
             scroll: Scroll::default(),
@@ -189,6 +214,7 @@ impl State {
             Update::Reset(view) if view.id == self.view.id && self.view.trust.is_none() => {
                 // Keep drafts across an Alt-P model switch within this session.
                 self.view = view;
+                self.tools.overrides.clear();
                 self.scroll = Scroll::default();
                 self.menu = None;
             }
@@ -234,6 +260,11 @@ impl State {
                     ..
                 }) = self.running.take()
                 {
+                    if self.tools.overrides.remove(&ToolId::Running) {
+                        self.tools
+                            .overrides
+                            .insert(ToolId::History(self.view.history.len()));
+                    }
                     self.view.history.push(if output.is_none() {
                         Entry::Shell {
                             command,
@@ -255,6 +286,7 @@ impl State {
                 self.busy = active.then(Instant::now);
                 if !active {
                     self.running = None;
+                    self.tools.overrides.remove(&ToolId::Running);
                     if !self.stream.is_empty() {
                         self.view
                             .history
@@ -287,7 +319,7 @@ impl State {
 
     pub fn tick(&mut self) -> bool {
         if let Some(job) = &mut self.running
-            && self.expanded
+            && self.tools.expanded(ToolId::Running)
             && let Some(output) = job.tail()
         {
             job.tail = output;
@@ -434,11 +466,30 @@ impl State {
         Effect::None
     }
 
-    pub fn mouse(&mut self, kind: MouseEventKind) -> bool {
+    pub fn mouse(&mut self, event: MouseEvent) -> bool {
         if self.view.trust.is_some() || self.menu.is_some() {
             return false;
         }
-        let rows = match kind {
+        let rows = match event.kind {
+            MouseEventKind::Down(MouseButton::Left) if event.modifiers.is_empty() => {
+                let pos = (event.column, event.row).into();
+                let Some(&(_, id)) = self
+                    .scroll
+                    .headers
+                    .iter()
+                    .find(|(area, _)| area.contains(pos))
+                else {
+                    return false;
+                };
+                if !self.tools.overrides.insert(id) {
+                    self.tools.overrides.remove(&id);
+                }
+                if let ToolId::History(index) = id {
+                    self.scroll.ends.truncate(index);
+                }
+                self.scroll.reveal = Some(id);
+                return true;
+            }
             MouseEventKind::ScrollUp => -3,
             MouseEventKind::ScrollDown => 3,
             _ => return false,
@@ -541,7 +592,8 @@ impl State {
             }
             Char('l') if ctrl => return Effect::Clear,
             Char('o') if ctrl => {
-                self.expanded = !self.expanded;
+                self.tools.expand_all = !self.tools.expand_all;
+                self.tools.overrides.clear();
                 scroll.ends.clear();
             }
             Char('g') if ctrl => return Effect::External(External::Edit(None)),

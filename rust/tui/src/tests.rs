@@ -3,7 +3,7 @@ use std::io::Write;
 
 use crossterm::event::{
     KeyCode::{self, *},
-    KeyEvent, KeyModifiers, MouseEventKind,
+    KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -34,6 +34,24 @@ fn press(state: &mut State, key: KeyCode) -> Effect {
 
 fn ctrl(state: &mut State, c: char) -> Effect {
     state.key(KeyEvent::new(Char(c), KeyModifiers::CONTROL))
+}
+
+fn mouse(kind: MouseEventKind, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        row,
+        column: 6,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn click(app: &mut State, screen: &str, label: &str) {
+    let row = screen
+        .lines()
+        .position(|line| line.contains(label))
+        .unwrap();
+    app.mouse(mouse(MouseEventKind::Down(MouseButton::Left), row as u16));
+    app.mouse(mouse(MouseEventKind::Up(MouseButton::Left), row as u16));
 }
 
 fn screen(state: &mut State, width: u16, height: u16) -> String {
@@ -246,6 +264,84 @@ fn tool_state_stream_interrupt_and_finish() {
 }
 
 #[test]
+fn click_toggles_only_the_selected_tool_even_on_a_wrapped_description() {
+    let mut app = demo();
+    for (description, command, output) in [
+        ("Find project root", "pwd", "/workshop"),
+        (
+            "Check the current branch in this repository",
+            "git branch",
+            "* main",
+        ),
+    ] {
+        app.update(Update::Append(Entry::Tool {
+            command: command.into(),
+            description: description.into(),
+            result: format!("{output}\n[exit 0]"),
+        }));
+    }
+    let folded = screen(&mut app, 30, 20);
+    click(&mut app, &folded, "repository");
+    let one = screen(&mut app, 30, 20);
+    assert!(
+        one.contains("git branch") && one.contains("* main"),
+        "{one}"
+    );
+    assert!(!one.contains("/workshop"));
+    click(&mut app, &one, "* main");
+    assert_eq!(screen(&mut app, 30, 20), one);
+    click(&mut app, &one, "project root");
+    let both = screen(&mut app, 72, 20);
+    assert!(both.contains("/workshop") && both.contains("* main"));
+    click(&mut app, &both, "repository");
+    let first = screen(&mut app, 72, 20);
+    assert!(first.contains("/workshop") && !first.contains("* main"));
+    ctrl(&mut app, 'o');
+    let all = screen(&mut app, 72, 20);
+    assert!(all.contains("/workshop") && all.contains("* main"));
+    ctrl(&mut app, 'o');
+    assert_eq!(screen(&mut app, 30, 20), folded);
+}
+
+#[test]
+fn opening_a_long_result_near_the_bottom_reveals_its_start_not_its_tail() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Notice("earlier\n".repeat(10))));
+    app.update(Update::Append(Entry::Tool {
+        command: "seq 50".into(),
+        description: "List numbers".into(),
+        result: (1..=50).map(|n| format!("{n}\n")).collect::<String>() + "[exit 0]",
+    }));
+    let folded = screen(&mut app, 48, 14);
+    click(&mut app, &folded, "List numbers");
+    let open = screen(&mut app, 48, 14);
+    assert!(
+        open.contains("List numbers") && open.contains("│ 1"),
+        "{open}"
+    );
+    click(&mut app, &open, "List numbers");
+    assert_eq!(screen(&mut app, 48, 14), folded);
+}
+
+#[test]
+fn clicked_live_call_keeps_its_output_open_on_completion() {
+    let mut app = demo();
+    let mut log = tempfile::NamedTempFile::new().unwrap();
+    writeln!(log, "$ make\nbuilding").unwrap();
+    app.update(Update::ToolStart {
+        command: "make".into(),
+        description: "Compile project".into(),
+        output: Some(log.path().to_owned()),
+    });
+    let running = screen(&mut app, 60, 14);
+    click(&mut app, &running, "Compile project");
+    app.tick();
+    assert!(screen(&mut app, 60, 14).contains("building"));
+    app.update(Update::ToolEnd("built\n[exit 0]".into()));
+    assert!(screen(&mut app, 60, 14).contains("built"));
+}
+
+#[test]
 fn wheel_keeps_position_while_streaming_and_follows_again_at_bottom() {
     use MouseEventKind::{Moved, ScrollDown, ScrollUp};
     let mut app = demo();
@@ -254,17 +350,17 @@ fn wheel_keeps_position_while_streaming_and_follows_again_at_bottom() {
         "first\n\nsecond\n\nthird\n\nfourth\n\nfifth".into(),
     ));
     assert!(screen(&mut app, 60, 12).contains("fifth"));
-    assert!(!app.mouse(Moved));
-    assert!(!app.mouse(ScrollDown));
-    assert!(app.mouse(ScrollUp));
+    assert!(!app.mouse(mouse(Moved, 2)));
+    assert!(!app.mouse(mouse(ScrollDown, 2)));
+    assert!(app.mouse(mouse(ScrollUp, 2)));
     let before = screen(&mut app, 60, 12);
     app.update(Update::Delta("\n\nsixth".into()));
     let after = screen(&mut app, 60, 12);
     assert!(before.lines().take(7).eq(after.lines().take(7)));
     assert!(!after.contains("sixth"));
-    assert!(app.mouse(ScrollDown));
-    assert!(app.mouse(ScrollDown));
-    assert!(!app.mouse(ScrollDown));
+    assert!(app.mouse(mouse(ScrollDown, 2)));
+    assert!(app.mouse(mouse(ScrollDown, 2)));
+    assert!(!app.mouse(mouse(ScrollDown, 2)));
     app.update(Update::Delta("\n\nseventh".into()));
     assert!(screen(&mut app, 60, 12).contains("seventh"));
 }
@@ -387,12 +483,17 @@ fn account_handoff_uses_only_chatgpt() {
 #[test]
 fn local_command_output_is_visible_without_expanding_agent_commands() {
     let mut app = demo();
+    app.update(Update::Append(Entry::Tool {
+        command: "ls".into(),
+        description: "List files".into(),
+        result: "example.txt\n[exit 0]".into(),
+    }));
     app.update(Update::ToolStart {
         command: "pwd".into(),
         description: "Private shell".into(),
         output: None,
     });
     app.update(Update::ToolEnd("/tmp/example\n[exit 0, 0.1s]".into()));
-    assert!(screen(&mut app, 80, 24).contains("/tmp/example"));
-    assert!(!app.expanded);
+    let snapshot = screen(&mut app, 80, 24);
+    assert!(snapshot.contains("/tmp/example") && !snapshot.contains("example.txt"));
 }

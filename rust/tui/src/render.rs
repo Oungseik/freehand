@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     Entry,
-    input::{Kind, Menu, State},
+    input::{Kind, Menu, State, ToolFolds, ToolId},
 };
 
 #[derive(Clone, Copy)]
@@ -197,13 +197,34 @@ fn reply(text: &str, p: Palette, width: u16) -> Text<'_> {
     tui_markdown::from_str_with_options(text, &options)
 }
 
+fn wrapped<'a>(text: impl Into<Text<'a>>) -> Paragraph<'a> {
+    Paragraph::new(text).wrap(Wrap { trim: false })
+}
+
+#[derive(Default)]
+struct Message<'a> {
+    paragraph: Paragraph<'a>,
+    header: Option<(ToolId, Line<'a>)>,
+}
+
+impl<'a> Message<'a> {
+    fn plain(text: Text<'a>) -> Self {
+        Self {
+            paragraph: wrapped(text),
+            header: None,
+        }
+    }
+}
+
 fn tool<'a>(
     command: &'a str,
     description: &'a str,
     result: &'a str,
-    expanded: bool,
+    id: Option<ToolId>,
+    tools: &ToolFolds,
     p: Palette,
-) -> Text<'a> {
+) -> Message<'a> {
+    let expanded = id.is_none_or(|id| tools.expanded(id));
     let tail = result.lines().next_back().unwrap_or_default();
     let success = tail.starts_with("[exit 0,") || tail == "[exit 0]";
     let failed = !success
@@ -213,10 +234,11 @@ fn tool<'a>(
             || tail.starts_with("unknown tool ")
             || tail.contains("tool call failed"));
     let mut lines = vec![];
-    if !description.is_empty() && description != command {
-        lines.push(Line::from(vec!["$ ".fg(p.shell), description.fg(p.dim)]));
+    let described = !description.is_empty() && description != command;
+    if described {
+        lines.push(Line::from(description.fg(p.dim)));
     }
-    if expanded || description.is_empty() || description == command || failed {
+    if expanded || !described || failed {
         for (i, line) in command.lines().enumerate() {
             let sign = if i == 0 { "$ " } else { "  " };
             lines.push(Line::from(vec![sign.fg(p.shell), line.fg(p.dim)]));
@@ -242,10 +264,27 @@ fn tool<'a>(
     } else if success && let Some(line) = lines.last_mut() {
         line.push_span("  ✓".fg(p.ok));
     }
-    Text::from(lines)
+    if let Some(header) = lines.first_mut() {
+        if id.is_some() {
+            let marker = if expanded { "▾ " } else { "▸ " };
+            header.spans.insert(0, marker.fg(p.accent));
+        } else if described {
+            header.spans.insert(0, "$ ".fg(p.shell));
+        }
+    }
+    Message {
+        header: id.zip(lines.first().cloned()),
+        paragraph: wrapped(lines),
+    }
 }
 
-fn message(entry: &Entry, p: Palette, width: u16, expanded: bool) -> Paragraph<'_> {
+fn message<'a>(
+    entry: &'a Entry,
+    index: usize,
+    p: Palette,
+    width: u16,
+    tools: &ToolFolds,
+) -> Message<'a> {
     let text = match entry {
         Entry::User(text) => {
             let mut text = Text::raw(text.as_str());
@@ -259,15 +298,18 @@ fn message(entry: &Entry, p: Palette, width: u16, expanded: bool) -> Paragraph<'
             command,
             description,
             result,
-        } => tool(command, description, result, true, p),
-        Entry::Tool {
+        }
+        | Entry::Tool {
             command,
             description,
             result,
-        } => tool(command, description, result, expanded, p),
+        } => {
+            let id = matches!(entry, Entry::Tool { .. }).then_some(ToolId::History(index));
+            return tool(command, description, result, id, tools, p);
+        }
         Entry::Notice(text) => Text::raw(text.as_str()).fg(p.dim),
     };
-    Paragraph::new(text).wrap(Wrap { trim: false })
+    Message::plain(text)
 }
 
 fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
@@ -282,8 +324,11 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
     // Only remeasure committed messages when the width or expansion changes.
     let history = &state.view.history;
     let mut total = scroll.ends.last().copied().unwrap_or(0);
-    for entry in history.iter().skip(scroll.ends.len()) {
-        total += message(entry, p, area.width, state.expanded).line_count(area.width) + 1;
+    for (i, entry) in history.iter().enumerate().skip(scroll.ends.len()) {
+        total += message(entry, i, p, area.width, &state.tools)
+            .paragraph
+            .line_count(area.width)
+            + 1;
         scroll.ends.push(total);
     }
     if let Some(index) = scroll.jump.take() {
@@ -295,22 +340,35 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
         );
     }
     let live = [
-        (!state.stream.is_empty()).then(|| reply(&state.stream, p, area.width)),
-        state
-            .running
-            .as_ref()
-            .map(|job| tool(&job.command, &job.description, &job.tail, state.expanded, p)),
+        (!state.stream.is_empty()).then(|| Message::plain(reply(&state.stream, p, area.width))),
+        state.running.as_ref().map(|job| {
+            let id = job.output.as_ref().map(|_| ToolId::Running);
+            tool(
+                &job.command,
+                &job.description,
+                &job.tail,
+                id,
+                &state.tools,
+                p,
+            )
+        }),
     ];
-    let mut live = live
-        .into_iter()
-        .flatten()
-        .map(|text| {
-            let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
-            total += paragraph.line_count(area.width) + 1;
-            scroll.ends.push(total);
-            paragraph
-        })
-        .collect::<Vec<_>>();
+    let mut live = live.into_iter().flatten().collect::<Vec<_>>();
+    for msg in &live {
+        total += msg.paragraph.line_count(area.width) + 1;
+        scroll.ends.push(total);
+    }
+    if let Some(id) = scroll.reveal.take() {
+        // Move just enough to show the result, never past the clicked title.
+        let index = match id {
+            ToolId::History(i) => i,
+            ToolId::Running => scroll.ends.len() - 1,
+        };
+        let start = scroll.ends[..index].last().copied().unwrap_or(0);
+        let fit = scroll.ends[index].saturating_sub(usize::from(area.height));
+        let top = scroll.top.unwrap_or(scroll.bottom);
+        scroll.top = Some(top.max(fit.min(start)));
+    }
     scroll.bottom = total.saturating_sub(usize::from(area.height));
     scroll.page = area.height.saturating_sub(2).max(1) as isize;
     let top = scroll.top.unwrap_or(scroll.bottom).min(scroll.bottom);
@@ -331,15 +389,21 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
             .saturating_sub(1 + top.saturating_sub(start))
             .min(usize::from(area.height) - offset);
         let bounds = Rect::new(area.x, area.y + offset as u16, area.width, lines as u16);
-        let paragraph = if let Some(entry) = history.get(i) {
-            message(entry, p, area.width, state.expanded)
+        let msg = if let Some(entry) = history.get(i) {
+            message(entry, i, p, area.width, &state.tools)
         } else {
             std::mem::take(&mut live[i - history.len()])
         };
-        frame.render_widget(
-            paragraph.scroll((top.saturating_sub(start) as u16, 0)),
-            bounds,
-        );
+        let skipped = top.saturating_sub(start);
+        if let Some((id, header)) = msg.header {
+            // Only the visible, wrapped title toggles. Leave output and spacers alone.
+            let rows = wrapped(header).line_count(area.width);
+            let height = rows.saturating_sub(skipped).min(lines) as u16;
+            if height > 0 {
+                scroll.headers.push((Rect { height, ..bounds }, id));
+            }
+        }
+        frame.render_widget(msg.paragraph.scroll((skipped as u16, 0)), bounds);
     }
     // Live text can grow before the next draw; only committed offsets are stable.
     scroll.ends.truncate(history.len());
@@ -409,14 +473,15 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
 }
 
-const SHORTCUTS: [&str; 10] = [
+const SHORTCUTS: [&str; 11] = [
     "Enter    Send          Alt-Enter    New line",
     "Ctrl-U   Delete back to start of line",
     "Ctrl-J/N Next in menu  Ctrl-K/P     Previous in menu",
     "↑ ↓      History       Ctrl-R       Search input",
     "PgUp/Dn  Scroll        Wheel        Scroll three lines",
     "Ctrl-F   Find in chat  End          Jump to latest",
-    "Ctrl-O   Tool output   Ctrl-G       Open editor",
+    "Click    Tool details  Ctrl-O       All tool details",
+    "Ctrl-G   Open editor",
     "Alt-P    Model         Ctrl-L       Redraw",
     "Esc Esc  Rewind with an empty draft",
     "Esc      Stop/close    Ctrl-D       Quit",
@@ -424,6 +489,7 @@ const SHORTCUTS: [&str; 10] = [
 
 impl State {
     pub fn render(&mut self, frame: &mut Frame) {
+        self.scroll.headers.clear();
         let p = Palette::resolve(&self.view.theme);
         let area = frame.area();
         if area.width < 14 || area.height < 5 {
@@ -562,7 +628,7 @@ impl State {
             "Private shell"
         } else if shell {
             "Output shared with model"
-        } else if self.expanded {
+        } else if self.tools.expand_all {
             "Ctrl-O fold output"
         } else {
             "? shortcuts"
