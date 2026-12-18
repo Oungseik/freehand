@@ -1,14 +1,20 @@
 use crate::Session;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Seek, Write},
     time::Duration,
 };
-use tokio::{process::Command, time::timeout};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 /// Commands come exclusively from the user's settings. Fail closed for a broken pre-hook.
-pub async fn invoke(session: &Session, event: &str, mut body: Value) -> Result<()> {
+pub async fn invoke(
+    session: &Session,
+    event: &str,
+    mut body: Value,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let settings = session.home.settings()?;
     let specs = &settings["hooks"][event];
     let list = specs
@@ -37,11 +43,12 @@ pub async fn invoke(session: &Session, event: &str, mut body: Value) -> Result<(
             .current_dir(&session.config.workdir)
             .stdin(stdin)
             .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .kill_on_drop(true);
-        let status = timeout(Duration::from_secs_f64(secs), hook.status())
-            .await
-            .context("hook timed out")??;
+            .stderr(stderr.try_clone()?);
+        let (status, timed_out) =
+            freehand_shell::run_job(&mut hook, Duration::from_secs_f64(secs), cancel).await?;
+        if timed_out {
+            bail!("hook timed out");
+        }
         if !status.success() && event == "pre_bash" {
             for file in [&mut stderr, &mut stdout] {
                 file.rewind()?;

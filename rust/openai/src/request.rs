@@ -98,7 +98,7 @@ impl Request<'_> {
         settings
     }
 
-    pub(crate) fn body(&self, settings: &Value, baseline: Option<&Baseline>) -> Value {
+    pub(crate) fn body(&self, settings: &Value, baseline: Option<&Baseline>) -> (Value, bool) {
         let mut body = settings.clone();
         let mode = baseline
             .and_then(|b| b.continuation(settings, self.items))
@@ -131,7 +131,8 @@ impl Request<'_> {
             }
             true
         });
+        let reusable = self.expand_images.is_none_or(|expand| expand(&mut input));
         body["input"] = Value::Array(input);
-        body
+        (body, reusable)
     }
 }

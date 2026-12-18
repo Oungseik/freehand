@@ -248,8 +248,29 @@ async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> R
             {"type":"input_image","image_url":format!("data:image/png;base64,{other}")}
         ])
     );
+    // Interrupt before the next queued prompt can be delivered. Keep a newer draft too.
+    tty.send("review this\x16\rnew draft")?;
+    tty.expect(&["› new draft", "Queued for the next model call"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["interrupted by the user", "› new draft", "unsent"])?;
+    tty.send("\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let resumed = socket.request().await?;
+    assert!(!resumed["input"].to_string().contains("review this"));
     socket.answer("Second answer").await?;
-    tty.expect(&["[Image #1] [Image #2]", "Second answer", "Ask anything"])?;
+    tty.expect(&["› review this", "[Image #1]", "Second answer"])?;
+    tty.send("\r")?;
+    let retried = socket.request().await?;
+    let prompt = retried["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["role"] == "user")
+        .unwrap();
+    assert_eq!(prompt["content"][0]["text"], "review this");
+    assert_eq!(prompt["content"][1], follow["content"][2]);
+    socket.answer("Reviewed").await?;
+    tty.expect(&["Reviewed", "Ask anything"])?;
     tty.quit().await?;
     let session = fs::read_dir(sandbox.home.join("sessions"))?
         .next()

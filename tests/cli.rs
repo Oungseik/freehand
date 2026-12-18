@@ -34,9 +34,10 @@ impl Sandbox {
                 "expires_at":4102444800u64,"plan_usage":true,"scopes":["chatgpt.tokens.use.direct"]
             }}
         }).to_string()).unwrap();
-        options["request_max_retries"] = json!(0);
-        if options["stream_max_retries"].is_null() {
-            options["stream_max_retries"] = json!(0);
+        for key in ["request_max_retries", "stream_max_retries"] {
+            if options[key].is_null() {
+                options[key] = json!(0);
+            }
         }
         fs::write(self.home.join("config.json"), options.to_string()).unwrap();
     }
@@ -598,16 +599,25 @@ fn model_can_attach_a_local_image_then_remove_the_original() {
         bash(
             r#"printf '\211PNG\r\n\032\n' > local.png; echo '[{"role":"user","content":[{"type":"input_image","image_url":"local.png"}]}]' > "$FREEHAND_SESSION/transcript.json""#,
         ),
-        bash("rm local.png"),
+        bash(r#"rm local.png; echo replaced > "$FREEHAND_SESSION"/image-blobs/*"#),
+        (0, json!([])),
         reply("inspected"),
     ]);
-    sandbox.configure(&url, json!({}));
+    sandbox.configure(&url, json!({"stream_max_retries": 1}));
     let events = json_lines(&sandbox.run(&["-p", "inspect local.png", "--json"]));
     let requests = worker.join().unwrap();
     let url = &requests[1]["input"][0]["content"][0]["image_url"];
     assert!(url.as_str().unwrap().starts_with("data:image/png;base64,"));
     assert_eq!(requests[2]["previous_response_id"], "resp_2");
+    // An existing prefix needs no local file. A new socket must check the blob again.
     assert!(!requests[2]["input"].to_string().contains("data:image/png"));
+    assert!(requests[3].get("previous_response_id").is_none());
+    assert!(
+        requests[3]["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("image not sent")
+    );
     let session = PathBuf::from(events[0]["path"].as_str().unwrap());
     let transcript = fs::read_to_string(session.join("transcript.json")).unwrap();
     assert!(transcript.contains("freehand-image:"));
@@ -652,8 +662,12 @@ fn tool_results_only_cross_the_wire_once_and_trace_matches() {
     for (i, expected) in [(1, "result-one"), (2, "result-two")] {
         assert_eq!(requests[i]["previous_response_id"], format!("resp_{i}"));
         let items = requests[i]["input"].as_array().unwrap();
-        assert_eq!(items[0]["type"], "function_call_output");
-        assert!(items[0]["output"].as_str().unwrap().contains(expected));
+        let outputs: Vec<_> = items
+            .iter()
+            .filter(|v| v["type"] == "function_call_output")
+            .map(|v| v["output"].as_str().unwrap().lines().next().unwrap())
+            .collect();
+        assert_eq!(outputs, [expected]);
         assert!(!requests[i]["input"].to_string().contains("first task"));
         let recorded = s.run(&[
             "trace",
@@ -760,7 +774,7 @@ async fn interrupt_while_offline_does_not_commit_the_failed_stream() {
                 session = event["path"].as_str().unwrap().into();
             }
             if event["type"] == "reconnect" && event["attempt"] == 2 {
-                assert_eq!(event["wait_ms"], 5000);
+                assert!(event["wait_ms"].as_u64().unwrap() > 0);
                 break;
             }
         }
@@ -790,19 +804,42 @@ async fn offline_wait_respects_opt_out_and_budget() {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap(); // Reserved, not listening.
     let url = format!("http://{}", socket.local_addr().unwrap());
-    for options in [
-        json!({"unbounded_connection_retries":false}),
-        json!({"retry_budget_s":1}),
+    for (options, expired) in [
+        (json!({"unbounded_connection_retries":false}), false),
+        (json!({"retry_budget_s":1}), false),
+        (
+            json!({"request_max_retries":1, "unbounded_connection_retries":false}),
+            true,
+        ),
     ] {
         let s = Sandbox::new();
         s.configure(&url, options);
+        if expired {
+            let path = s.home.join("auth.json");
+            let mut auth = freehand_core::read_json(&path).unwrap();
+            auth["accounts"]["fixture"]["expires_at"] = json!(0);
+            fs::write(path, auth.to_string()).unwrap();
+        }
         let mut command = tokio::process::Command::from(s.cmd());
-        command.args(["-p", "work"]).kill_on_drop(true);
+        command.args(["-p", "work", "--json"]).kill_on_drop(true);
         let out = tokio::time::timeout(Duration::from_secs(2), command.output())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(out.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("WebSocket unavailable"));
+        let events = json_lines(&out);
+        let waits = events.iter().filter(|e| e["type"] == "reconnect").count();
+        assert_eq!(waits, usize::from(expired));
+        let expected = if expired {
+            "token endpoint"
+        } else {
+            "WebSocket unavailable"
+        };
+        assert!(
+            events.last().unwrap()["summary"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
     }
 }

@@ -201,9 +201,7 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
         Command::Check => {
             let mut cfg = Config::new(&cwd, &home.settings()?, &args, false)?;
             // A diagnostic should report an outage, not wait for it to end.
-            cfg.api
-                .extra
-                .insert("unbounded_connection_retries".into(), json!(false));
+            cfg.api.retry.unbounded_connection_retries = false;
             let mut client = Client::default();
             let mut refresh = false;
             let reply = loop {
@@ -215,6 +213,7 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
                         session_id: "freehand-check",
                         prompt: "Reply briefly.",
                         items: &[freehand_openai::user("Reply with OK.")],
+                        expand_images: None,
                         tools: &[],
                     })
                     .await;

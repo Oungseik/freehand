@@ -2,7 +2,7 @@
 use std::{
     collections::BTreeMap,
     env,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{ErrorKind, Read},
     os::unix::fs::OpenOptionsExt,
     process::Stdio,
@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use freehand_openai::Access;
+use freehand_openai::{Access, Progress, Retries};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use reqwest::{Client, Url, redirect};
 use serde::{Deserialize, Serialize};
@@ -199,6 +199,15 @@ pub fn problem(home: &Home) -> Result<Option<String>> {
 }
 
 pub async fn access(home: &Home, force_refresh: bool) -> Result<Access> {
+    access_with_retry(home, force_refresh, None, |_| {}).await
+}
+
+pub(crate) async fn access_with_retry(
+    home: &Home,
+    force_refresh: bool,
+    mut retries: Option<&mut Retries>,
+    mut progress: impl FnMut(Progress<'_>),
+) -> Result<Access> {
     let store = Store::load(home)?;
     let account = store.active().filter(|a| a.signed_in()).context(NO_LOGIN)?;
     ensure!(account.has_plan(), NO_GRANT);
@@ -210,7 +219,22 @@ pub async fn access(home: &Home, force_refresh: bool) -> Result<Access> {
     let token = if !force_refresh && let Some(token) = account.fresh() {
         token.into()
     } else {
-        refresh(home, account, force_refresh, &base).await?
+        loop {
+            // Drop the rotation lock before waiting. Refresh reloads credentials
+            // under that lock in case a second client already rotated the token.
+            match refresh(home, account, force_refresh, &base).await {
+                Ok(token) => break token,
+                Err(e) => {
+                    if let Some(retries) = retries.as_deref_mut()
+                        && let Some(err) = e.downcast_ref::<freehand_openai::Error>()
+                        && retries.wait(err, &mut progress).await
+                    {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
     };
     // Test accounts can only talk to the same loopback origin that issued their tokens.
     if base == ISSUER {
@@ -264,18 +288,40 @@ fn client(base: &str) -> Result<Client> {
 }
 
 async fn auth_lock(home: &Home) -> Result<File> {
-    // Refresh tokens rotate. Wait for concurrent refreshers without blocking the Tokio executor.
-    let path = home.0.join("auth.lock");
-    tokio::task::spawn_blocking(move || {
-        let file = File::options()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
-        file.lock()?;
-        Ok(file)
-    })
-    .await?
+    // A blocking lock would outlive a cancelled turn and hold up runtime shutdown.
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(home.0.join("auth.lock"))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+// Never retry after sending a refresh request: the issuer may have already
+// rotated the token. Certificate and permission failures also need user action.
+fn token_connection_error(e: reqwest::Error) -> anyhow::Error {
+    const MESSAGE: &str = "Cannot reach the ChatGPT token endpoint";
+    if !e.is_connect() {
+        return anyhow!(MESSAGE);
+    }
+    let error = anyhow::Error::new(e);
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                ErrorKind::InvalidData | ErrorKind::PermissionDenied
+            )
+        {
+            return anyhow!(MESSAGE);
+        }
+    }
+    freehand_openai::Error::Connection(MESSAGE).into()
 }
 
 async fn token_request(base: &str, fields: &[(&str, &str)]) -> Result<(u16, Value)> {
@@ -285,7 +331,7 @@ async fn token_request(base: &str, fields: &[(&str, &str)]) -> Result<(u16, Valu
         .form(fields)
         .send()
         .await
-        .map_err(|_| anyhow!("Cannot reach the ChatGPT token endpoint"))?;
+        .map_err(token_connection_error)?;
     let status = response.status().as_u16();
     let body = response
         .json()

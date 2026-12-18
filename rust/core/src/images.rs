@@ -121,8 +121,14 @@ fn image_url(s: &Session, data: &[u8], existing: Option<&str>) -> Result<String>
     Ok(reference)
 }
 
-fn parts(s: &Session, blocks: &mut [Value], expand: bool) {
-    for part in blocks {
+pub fn convert(s: &Session, items: &mut [Value], expand: bool) -> bool {
+    let parts = items
+        .iter_mut()
+        .filter(|item| item["role"] == "user")
+        .filter_map(|item| item.get_mut("content")?.as_array_mut())
+        .flatten();
+    let mut complete = true;
+    for part in parts {
         if part["type"] != "input_image" {
             continue;
         }
@@ -132,6 +138,7 @@ fn parts(s: &Session, blocks: &mut [Value], expand: bool) {
         match snapshot(s, url, expand) {
             Ok(None) => (),
             Err(e) => {
+                complete = false;
                 *part = json!({"type":"input_text","text":format!("[harness] image not sent: {e}")})
             }
             Ok(Some(url)) => {
@@ -142,16 +149,7 @@ fn parts(s: &Session, blocks: &mut [Value], expand: bool) {
             }
         }
     }
-}
-
-pub fn convert(s: &Session, items: &mut [Value], expand: bool) {
-    for item in items {
-        if item["role"] == "user"
-            && let Some(blocks) = item["content"].as_array_mut()
-        {
-            parts(s, blocks, expand);
-        }
-    }
+    complete
 }
 
 pub fn copy_blobs(src: &Session, dest: &Session) -> Result<()> {

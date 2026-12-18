@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -237,6 +237,45 @@ impl Session {
         })
     }
 
+    fn begin_turn(
+        &mut self,
+        run: &mut Run<'_>,
+        trace: &mut Trace,
+        just_saved: bool,
+        remind: bool,
+    ) -> Result<()> {
+        // No await or hook runs between saving a tool result and the next iteration.
+        // On first entry and after retries we still need to check for external edits.
+        let queued = run.incoming.as_ref().is_some_and(|r| !r.is_empty());
+        let changed = !just_saved || queued || remind;
+        if changed {
+            self.merge_edit(vec![], run, trace)?;
+            if let Some(incoming) = &mut run.incoming {
+                while let Ok(prompt) = incoming.try_recv() {
+                    let delivered = Event::Delivered {
+                        text: prompt.text.clone(),
+                        images: prompt.images.len(),
+                    };
+                    self.add_message(prompt, None)?;
+                    (run.emit)(delivered);
+                }
+            }
+            if remind {
+                self.note(include_str!("../data/reminder.md"));
+            }
+        }
+        self.meter.turn += 1;
+        if changed {
+            self.save()?;
+        } else {
+            self.save_meta()?;
+        }
+        (run.emit)(Event::ModelCall {
+            turn: self.meter.turn,
+        });
+        Ok(())
+    }
+
     pub async fn submit(&mut self, prompt: Prompt, mut run: Run<'_>) -> Result<(Status, String)> {
         let _lock = self.lock()?;
         self.config.validate()?;
@@ -254,7 +293,7 @@ impl Session {
         self.add_message(prompt, snapshot.clone())?;
         self.meter.status = "running".into();
         self.save()?;
-        let _ = hooks::invoke(self, "on_session_start", json!({})).await;
+        let _ = hooks::invoke(self, "on_session_start", json!({}), run.cancel).await;
         let snapshots = self.snapshots();
         let checkpoint = if run.incoming.is_some() {
             let store = snapshots.clone();
@@ -292,6 +331,7 @@ impl Session {
             self,
             "post_turn",
             json!({"status":status,"summary":summary}),
+            run.cancel,
         )
         .await;
         Ok((status, summary))
@@ -306,6 +346,7 @@ impl Session {
         let mut last_update = Instant::now();
         let mut refresh = false;
         let mut compacted = false;
+        let mut just_saved = false;
         loop {
             if run.cancel.is_cancelled() {
                 return Ok(stopped());
@@ -317,35 +358,22 @@ impl Session {
             {
                 return Ok((Status::StoppedMaxTurns, format!("max_turns={max} reached")));
             }
-            self.merge_edit(vec![], run, trace)?;
-            if let Some(incoming) = &mut run.incoming {
-                while let Ok(prompt) = incoming.try_recv() {
-                    let delivered = Event::Delivered {
-                        text: prompt.text.clone(),
-                        images: prompt.images.len(),
-                    };
-                    self.add_message(prompt, None)?;
-                    (run.emit)(delivered);
-                }
-            }
-            if self.config.progress_updates
+            let remind = self.config.progress_updates
                 && silence > 0
                 && reminders < 3
-                && (silence >= 5 || last_update.elapsed().as_secs() >= 60)
-            {
-                self.note(include_str!("../data/reminder.md"));
+                && (silence >= 5 || last_update.elapsed().as_secs() >= 60);
+            self.begin_turn(run, trace, just_saved, remind)?;
+            just_saved = false;
+            if remind {
                 reminders += 1;
                 silence = 0;
                 last_update = Instant::now();
             }
-            self.meter.turn += 1;
-            self.save()?;
-            (run.emit)(Event::ModelCall {
-                turn: self.meter.turn,
-            });
+            let mut retries = self.config.api.retry.retries();
             let access = tokio::select! {
-                _=run.cancel.cancelled()=>return Ok(stopped()),
-                auth=auth::access(&self.home,refresh)=>auth?,
+                _ = run.cancel.cancelled() => return Ok(stopped()),
+                auth = auth::access_with_retry(&self.home, refresh, Some(&mut retries),
+                    |p| progress(run.emit, None, p)) => auth?,
             };
             if !compacted && !refresh {
                 compacted = self.compact(false, &access, run, trace).await?;
@@ -354,21 +382,23 @@ impl Session {
                 return Ok(stopped());
             }
             let prompt = self.prompt()?;
-            let mut outgoing = self.items.clone();
-            images::convert(self, &mut outgoing, true);
             let request = Request {
                 api: &self.config.api,
                 access: &access,
                 session_id: &self.meter.session_id,
                 prompt: &prompt,
-                items: &outgoing,
+                items: &self.items,
+                expand_images: Some(&|items| images::convert(self, items, true)),
                 tools: &tools,
             };
             let mut partial = String::new();
             let response = tokio::select! {
-                _=run.cancel.cancelled()=>None,
-                reply=run.client.observe(request, |p| progress(run.emit, Some(&mut partial), p),
-                    recorder(trace,self.meter.turn))=>Some(reply),
+                _ = run.cancel.cancelled() => None,
+                reply = run.client.observe(
+                    request, &mut retries,
+                    |p| progress(run.emit, Some(&mut partial), p),
+                    recorder(trace, self.meter.turn),
+                ) => Some(reply),
             };
             let reply = match response {
                 None => {
@@ -466,6 +496,7 @@ impl Session {
                 self.note(&self.meter.line(&self.config));
             }
             self.save()?;
+            just_saved = true;
             if run.cancel.is_cancelled() {
                 return Ok(stopped());
             }
@@ -539,12 +570,17 @@ impl Session {
                 session_id: &self.meter.session_id,
                 prompt: &plan.prompt,
                 items: &items,
+                expand_images: None,
                 tools: &[],
             };
+            let mut retries = self.config.api.retry.retries();
             let response = tokio::select! {
-                _=run.cancel.cancelled()=>return Ok(false),
-                reply=run.client.observe(req, |p| progress(run.emit, None, p),
-                    recorder(trace,self.meter.turn))=>reply,
+                _ = run.cancel.cancelled() => return Ok(false),
+                reply = run.client.observe(
+                    req, &mut retries,
+                    |p| progress(run.emit, None, p),
+                    recorder(trace, self.meter.turn),
+                ) => reply,
             };
             run.client.invalidate_context();
             let reply = match response {
@@ -634,30 +670,7 @@ impl Session {
         } else if name != "bash" {
             format!("unknown tool {name}")
         } else {
-            match BashArgs::parse(&args) {
-                Err(reason) => reason,
-                Ok(bash) => {
-                    if let Err(error) =
-                        hooks::invoke(self, "pre_bash", json!({"command":command})).await
-                    {
-                        format!("bash: blocked by hook: {error}")
-                    } else {
-                        match self.shell().run(&bash, &output, run.cancel).await {
-                            Ok(outcome) => {
-                                self.meter.bash_calls += 1;
-                                let event = json!({
-                                    "command": command,
-                                    "exit_code": outcome.exit_code,
-                                    "duration_s": outcome.duration.as_secs_f64()
-                                });
-                                let _ = hooks::invoke(self, "post_bash", event).await;
-                                outcome.result
-                            }
-                            Err(e) => e.to_string(),
-                        }
-                    }
-                }
-            }
+            self.run_bash(&args, &output, run.cancel).await
         };
         self.record(Record::Tool {
             command,
@@ -669,6 +682,35 @@ impl Session {
             result: result.clone(),
         });
         Ok(result)
+    }
+
+    // Command failures are tool results, not errors that end the model turn.
+    async fn run_bash(
+        &mut self,
+        args: &Value,
+        output: &Path,
+        cancel: &CancellationToken,
+    ) -> String {
+        let bash = match BashArgs::parse(args) {
+            Ok(bash) => bash,
+            Err(reason) => return reason,
+        };
+        let event = json!({"command": bash.command});
+        if let Err(e) = hooks::invoke(self, "pre_bash", event, cancel).await {
+            return format!("bash: blocked by hook: {e}");
+        }
+        let outcome = match self.shell().run(&bash, output, cancel).await {
+            Ok(outcome) => outcome,
+            Err(e) => return e.to_string(),
+        };
+        self.meter.bash_calls += 1;
+        let event = json!({
+            "command": bash.command,
+            "exit_code": outcome.exit_code,
+            "duration_s": outcome.duration.as_secs_f64()
+        });
+        let _ = hooks::invoke(self, "post_bash", event, cancel).await;
+        outcome.result
     }
 
     pub async fn local_shell(

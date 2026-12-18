@@ -12,6 +12,10 @@ result be the first item in the next incremental request. An edit or summary
 invalidates the local baseline. An authorization change or cancellation discards
 the connection. An evicted response ID triggers one full submission without that ID.
 
+The prefix digest uses local content-addressed image references. Only items selected
+for transmission have their images read, verified and expanded. If verification fails,
+the model sees a text notice instead and that reply cannot anchor a continuation.
+
 A lost socket discards its prefix and any in-progress reply, including proposed tool
 calls. A new socket gets the current input once. Its first completed response gives
 the next request a new continuation ID. Failed connection attempts do not serialize

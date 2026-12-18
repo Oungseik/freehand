@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -181,6 +181,7 @@ pub(crate) struct State {
     pub flash: Option<(Instant, &'static str)>,
     pub clipboard: Option<ClipboardRead>,
     pub images: Vec<Attachment>,
+    unsent: VecDeque<Prompt>,
     previous: Vec<String>,
     recall: Option<(usize, Prompt)>,
 }
@@ -201,6 +202,7 @@ impl State {
             view,
             editor,
             previous,
+            unsent: VecDeque::new(),
             images: Vec::new(),
             clipboard: None,
             menu: None,
@@ -317,6 +319,16 @@ impl State {
             Update::Notice(text) => self.view.history.push(Entry::Notice(text)),
             Update::Theme(theme) => self.view.theme = theme,
             Update::Prefill(prompt) => self.prefill(prompt),
+            Update::Unsent(prompt) => {
+                let notice = if self.editor.is_empty() && self.images.is_empty() {
+                    self.prefill(prompt);
+                    "Restored unsent message. Press Enter to send."
+                } else {
+                    self.unsent.push_back(prompt);
+                    "Kept unsent message. Send or clear your draft to review it."
+                };
+                self.view.history.push(Entry::Notice(notice.into()));
+            }
             Update::Pick { command, options } => {
                 self.menu = Some(Menu::new(
                     Kind::Pick(command.trim_start_matches('/').into()),
@@ -454,6 +466,11 @@ impl State {
         }
     }
 
+    fn next_draft(&mut self) {
+        let next = self.unsent.pop_front().unwrap_or_default();
+        self.prefill(next);
+    }
+
     fn submit(&mut self) -> Effect {
         if !self.images.is_empty() && self.editor.lines()[0].starts_with(['!', '/']) {
             return self.update(Update::Notice(
@@ -467,7 +484,7 @@ impl State {
         if !prompt.text.trim().is_empty() && self.previous.last() != Some(&prompt.text) {
             self.previous.push(prompt.text.clone());
         }
-        self.prefill(Prompt::default());
+        self.next_draft();
         self.scroll.top = None;
         Effect::Send(Action::Submit(prompt))
     }
@@ -600,7 +617,7 @@ impl State {
         match key.code {
             Esc if self.shortcuts => self.shortcuts = false,
             Esc if busy => return Effect::Send(Action::Cancel),
-            Esc if !empty && last == Some(CLEAR) => self.prefill(Prompt::default()),
+            Esc if !empty && last == Some(CLEAR) => self.next_draft(),
             Esc if !empty => self.flash = Some((until, CLEAR)),
             Esc if last == Some(REWIND) => return Effect::Send(Action::Submit("/rewind".into())),
             Esc => {
@@ -614,7 +631,7 @@ impl State {
                     return Effect::Send(Action::Cancel);
                 }
                 if !empty {
-                    self.prefill(Prompt::default());
+                    self.next_draft();
                 } else if last == Some(QUIT) {
                     return Effect::Send(Action::Quit);
                 } else {

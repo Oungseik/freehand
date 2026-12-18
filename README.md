@@ -175,8 +175,12 @@ original conversation. Usage totals, traces and command logs are not erased.
 File options appear only for prompts with their own snapshot. Queued messages,
 older sessions and prompts copied into a fork may have no file snapshot.
 
-Messages submitted during a request are queued for the next model call. File undo
-checks for later changes before restoring. It leaves the Git index and conversation
+Messages submitted during a request are queued for the next model call. If the
+turn ends before delivery, unsent messages and images return to the editor for
+review. Send or clear your current draft to see the next one. They stay in memory
+only and are never resent automatically.
+
+File undo checks for later changes before restoring. It leaves the Git index and conversation
 intact. Snapshots skip links, ignored files, nested repositories, common build directories
 and files over 1 MiB. The total snapshot budget is 64 MiB. Keep independent backups.
 
@@ -231,12 +235,15 @@ Other settings include `model`, `service_tier` and `max_turns`. Astra 6.3 has no
 context limit. Set `context_window` to show context usage as a percentage.
 
 Interrupted replies get up to five retries (`stream_max_retries`); the default idle
-timeout is 300000 ms (`stream_idle_timeout_ms`). Connection attempts and temporary
+timeout is 300000 ms (`stream_idle_timeout_ms`). WebSocket pings do not reset
+this timer. Connection attempts and temporary
 HTTP errors get four retries (`request_max_retries`). If the network is still down,
 Freehand keeps trying to connect, backing off to one attempt per minute. Set
 `unbounded_connection_retries` to `false` for bounded runs, or set `retry_budget_s`
 to cap the total time spent **waiting between retries** per request. `freehand check`
-always uses bounded retries.
+always uses bounded retries. The same limits apply if the client cannot connect
+to refresh an expired token. A refresh request that may have reached the server
+is not replayed, because the server may have already rotated the token.
 
 Proactive summaries are off by default. Set `compaction.enabled` within a `compaction`
 object to enable them. At the context limit the agent can still request a recovery

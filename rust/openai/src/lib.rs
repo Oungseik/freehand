@@ -1,9 +1,11 @@
 //! ChatGPT plan inference over a single authenticated Responses WebSocket.
 mod decode;
 mod request;
+mod retry;
 mod stream;
 mod transport;
 
+pub use retry::{Retries, RetryPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 pub use transport::{Attempt, Client, Error, Progress};
@@ -12,6 +14,8 @@ pub use transport::{Attempt, Client, Error, Progress};
 pub struct Api {
     pub model: String,
     pub reasoning_effort: Option<String>,
+    #[serde(flatten)]
+    pub retry: RetryPolicy,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -22,9 +26,6 @@ impl Api {
             .get(option)
             .and_then(Value::as_bool)
             .unwrap_or(true)
-    }
-    fn number(&self, option: &str) -> Option<u64> {
-        self.extra.get(option).and_then(Value::as_u64)
     }
 }
 
@@ -85,12 +86,17 @@ impl Access {
     }
 }
 
+/// Expand content-addressed images only in the selected wire items. A failed
+/// expansion replaces the image with text, so that response cannot anchor a prefix.
+pub type ExpandImages<'a> = dyn Fn(&mut [Value]) -> bool + Sync + 'a;
+
 pub struct Request<'a> {
     pub api: &'a Api,
     pub access: &'a Access,
     pub session_id: &'a str,
     pub prompt: &'a str,
     pub items: &'a [Value],
+    pub expand_images: Option<&'a ExpandImages<'a>>,
     pub tools: &'a [Value],
 }
 

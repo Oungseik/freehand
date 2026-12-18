@@ -188,6 +188,27 @@ fn event(tx: &UnboundedSender<Update>, e: Event) {
     let _ = tx.send(update);
 }
 
+fn submit_while_busy(
+    message: Prompt,
+    can_queue: bool,
+    queue: &UnboundedSender<Prompt>,
+    updates: &UnboundedSender<Update>,
+) {
+    if !can_queue || message.text.starts_with(['!', '/']) {
+        let _ = updates.send(Update::Notice(
+            "Wait for the running turn to finish, or press Esc to stop.".into(),
+        ));
+        let _ = updates.send(Update::Unsent(message));
+        return;
+    }
+    // The receiver stays with the controller until the work future is dropped.
+    if let Err(e) = queue.send(message) {
+        let _ = updates.send(Update::Unsent(e.0));
+    } else {
+        let _ = updates.send(Update::Notice("Queued for the next model call".into()));
+    }
+}
+
 struct Controller {
     session: Session,
     updates: UnboundedSender<Update>,
@@ -384,26 +405,30 @@ impl Controller {
             }
             Ok::<_, anyhow::Error>(())
         };
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                done=&mut future=>{done?;break;}
-                action=self.actions.recv(),if !closing=>match action{
-                    None|Some(Action::Quit)=>{closing=true;cancel.cancel();}
-                    Some(Action::Cancel)=>cancel.cancel(),
-                    Some(Action::Submit(message))=>{
-                        if message.text.starts_with(['!','/']) || shell || cancel.is_cancelled(){
-                            let _=tx.send(Update::Notice("Wait for the running turn to finish, or press Esc to stop.".into()));
-                            let _=tx.send(Update::Prefill(message));
-                        }else{
-                            queue.send(message)?;
-                            let _=tx.send(Update::Notice("Queued for the next model call".into()));
+        let result = {
+            tokio::pin!(future);
+            loop {
+                tokio::select! {
+                    done = &mut future => break done,
+                    action = self.actions.recv(), if !closing => match action {
+                        None | Some(Action::Quit) => {
+                            closing = true;
+                            cancel.cancel();
                         }
+                        Some(Action::Cancel) => cancel.cancel(),
+                        Some(Action::Submit(message)) => {
+                            submit_while_busy(message, !shell && !cancel.is_cancelled(), &queue, tx);
+                        }
+                        _ => {}
                     }
-                    _=>{}
                 }
             }
+        };
+        // Esc, errors and turn limits can all end work before the next model call.
+        while let Ok(prompt) = incoming.try_recv() {
+            self.update(Update::Unsent(prompt));
         }
+        result?;
         Ok(closing)
     }
 

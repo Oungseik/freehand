@@ -124,7 +124,17 @@ impl Config {
         if let Some(e) = &args.effort {
             data["reasoning_effort"] = json!(e);
         }
-        let cfg: Self = serde_json::from_value(data).context("Invalid Freehand settings")?;
+        let cfg: Self = serde_json::from_value(data).with_context(|| {
+            // Serde's flattened maps report the wrong type but omit the key.
+            for (key, value) in settings.as_object().into_iter().flatten() {
+                if serde_json::from_value::<freehand_openai::RetryPolicy>(json!({(key):value}))
+                    .is_err()
+                {
+                    return format!("Invalid Freehand setting: {key}");
+                }
+            }
+            "Invalid Freehand settings".to_owned()
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -158,6 +168,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.api.retry.validate()?;
         crate::compaction::validate(self)?;
         check_model(&self.api.model)?;
         ensure!(
@@ -192,6 +203,25 @@ mod tests {
         let cfg = Config::new(Path::new("/"), &json!({"gateway":{"api_base":"http://example.org"},"api_key_env":"MY_KEY","auth":"api_key","api_base":"https://example.org","provider":"old"}),&Overrides::default(),false).unwrap();
         assert!(cfg.option("api_base").is_null() && cfg.option("auth").is_null());
         assert!(cfg.option("api_key_env").is_null() && cfg.option("provider").is_null());
+    }
+
+    #[test]
+    fn malformed_retry_limits_do_not_silently_enable_defaults() {
+        for (key, value) in [
+            ("unbounded_connection_retries", json!("false")),
+            ("request_max_retries", json!(-1)),
+            ("retry_budget_s", json!(-1)),
+            ("stream_idle_timeout_ms", json!(0)),
+        ] {
+            let err = Config::new(
+                Path::new("/"),
+                &json!({(key):value}),
+                &Overrides::default(),
+                false,
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(key), "{err:#}");
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
@@ -102,6 +102,11 @@ pub enum ShellError {
 struct Job(Child);
 
 impl Job {
+    fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        cmd.as_std_mut().setsid(true);
+        Ok(Self(cmd.kill_on_drop(true).spawn()?))
+    }
+
     fn stop(&self) {
         if let Some(id) = self.0.id().and_then(|id| Pid::from_raw(id as i32)) {
             let _ = kill_process_group(id, Signal::KILL);
@@ -113,6 +118,30 @@ impl Drop for Job {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Run a command in a private Linux session. Timeout and cancellation kill
+/// the group, not just the shell. A completed job may leave background work.
+pub async fn run_job(
+    cmd: &mut Command,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Result<(ExitStatus, bool), ShellError> {
+    if cancel.is_cancelled() {
+        return Err(ShellError::Cancelled);
+    }
+    let mut job = Job::spawn(cmd)?;
+    tokio::select! {
+        status = job.0.wait() => return Ok((status?, false)),
+        _ = cancel.cancelled() => (),
+        _ = tokio::time::sleep(limit) => (),
+    }
+    job.stop();
+    let status = job.0.wait().await?;
+    if cancel.is_cancelled() {
+        return Err(ShellError::Cancelled);
+    }
+    Ok((status, true))
 }
 
 impl Shell<'_> {
@@ -152,10 +181,8 @@ impl Shell<'_> {
         // A shared file preserves stdout/stderr ordering and lets a detached
         // job inherit the descriptors without holding a captured pipe open.
         let mut cmd = Command::new(shell);
-        cmd.as_std_mut().setsid(true);
         let start = Instant::now();
-        let mut job = Job(cmd
-            .arg("-lc")
+        cmd.arg("-lc")
             .arg(&args.command)
             .current_dir(self.workdir)
             .env_clear()
@@ -163,21 +190,8 @@ impl Shell<'_> {
             .env("FREEHAND_SESSION", self.session)
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
-            .stderr(file.try_clone()?)
-            .kill_on_drop(true)
-            .spawn()?);
-        let (status, killed) = tokio::select! {
-            _ = cancel.cancelled() => {
-                job.stop();
-                job.0.wait().await?;
-                return Err(ShellError::Cancelled);
-            }
-            status = job.0.wait() => (status?, false),
-            _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
-                job.stop();
-                (job.0.wait().await?, true)
-            }
-        };
+            .stderr(file.try_clone()?);
+        let (status, killed) = run_job(&mut cmd, Duration::from_secs(timeout), cancel).await?;
         if cancel.is_cancelled() {
             return Err(ShellError::Cancelled);
         }

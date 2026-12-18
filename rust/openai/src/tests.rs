@@ -11,10 +11,12 @@ fn api() -> Api {
     Api {
         model: "fixture".into(),
         reasoning_effort: Some("high".into()),
-        extra: Map::from_iter([
-            ("stream_max_retries".into(), json!(0)),
-            ("request_max_retries".into(), json!(0)),
-        ]),
+        retry: RetryPolicy {
+            stream_max_retries: 0,
+            request_max_retries: 0,
+            ..RetryPolicy::default()
+        },
+        extra: Map::new(),
     }
 }
 fn request<'a>(api: &'a Api, access: &'a Access, items: &'a [Value]) -> Request<'a> {
@@ -22,6 +24,7 @@ fn request<'a>(api: &'a Api, access: &'a Access, items: &'a [Value]) -> Request<
         api,
         access,
         items,
+        expand_images: None,
         session_id: "session",
         prompt: "instructions",
         tools: &[],
@@ -42,7 +45,7 @@ fn extension_requires_matching_input_output_and_settings() {
         ..Reply::default()
     };
     let base = Baseline::completed(Some("resp".into()), first.settings(), &first, &reply);
-    let body = |req: &Request<'_>| req.body(&req.settings(), base.as_ref());
+    let body = |req: &Request<'_>| req.body(&req.settings(), base.as_ref()).0;
     let wire = body(&request(&api, &access, &items));
     assert_eq!(wire["previous_response_id"], "resp");
     assert_eq!(wire["input"], json!([items[2]]));
@@ -87,7 +90,7 @@ fn full_input_replays_only_portable_reasoning_and_call_fields() {
         json!({"type":"message","role":"system","content":"rules"}),
     ];
     let req = request(&api, &access, &items);
-    let body = req.body(&req.settings(), None);
+    let (body, _) = req.body(&req.settings(), None);
     for key in [
         "stream",
         "stream_id",
@@ -228,7 +231,7 @@ async fn repeated_stream_interruptions_are_bounded_even_when_connection_retries_
         }
     };
     let mut api = api();
-    api.extra.insert("stream_max_retries".into(), json!(1));
+    api.retry.stream_max_retries = 1;
     let mut client = Client::default();
     let call = client.complete(request(&api, &access, &[]));
     let (_, result) = timeout(Duration::from_secs(3), async { tokio::join!(server, call) })

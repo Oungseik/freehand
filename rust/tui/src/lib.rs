@@ -96,6 +96,7 @@ pub enum Update {
         login: bool,
     },
     Prefill(Prompt),
+    Unsent(Prompt),
     Theme(String),
     Quit,
 }
