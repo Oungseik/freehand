@@ -73,6 +73,7 @@ impl Config {
             "stream_max_retries",
             "stream_idle_timeout_ms",
             "retry_budget_s",
+            "unbounded_connection_retries",
             "shell_environment_policy",
             "max_cost_usd",
             "max_turns",

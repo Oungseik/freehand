@@ -6,7 +6,7 @@ mod transport;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-pub use transport::{Attempt, Client, Error};
+pub use transport::{Attempt, Client, Error, Progress};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Api {

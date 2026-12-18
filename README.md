@@ -80,9 +80,16 @@ HTTPS. The CLI never falls back to HTTP inference.
 
 The client keeps the transcript locally and uses `store: false`. A continuation ID
 is valid only on the [authenticated connection](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
-that produced it. Esc cancels an in-flight request by dropping that socket. Automatic
-network retries stop after visible text has streamed. Only finalized tool calls can
-run. Replaying previously completed results does not execute those commands again.
+that produced it. If the socket drops during Bash, the command keeps running. On
+reconnection, Freehand sends the current context once, then returns to sending only
+new items with `previous_response_id`.
+
+When a reply breaks mid-stream, Freehand replaces the unfinished text and retries
+that model request. It never runs tools from the failed attempt or reruns completed
+commands to recover their results. A restarted reply can differ and use more plan
+allowance. The terminal shows a reconnect countdown. Esc (Ctrl-C with `-p`) stops
+the wait or cancels an in-flight request. In `--json` output a `reconnect` event
+includes `attempt`, `wait_ms` and `reason`; discard provisional text for that request.
 
 ### Moving from the multi-provider build
 
@@ -213,6 +220,15 @@ reduce the environment inherited by Bash.
 Other settings include `model`, `service_tier`, `max_turns`, `max_cost_usd`,
 `pricing_per_token`, `context_window`, `request_max_retries`, `stream_max_retries`
 and `stream_idle_timeout_ms`. Dollar limits use the estimated API cost.
+
+Interrupted replies get up to five retries (`stream_max_retries`); the default idle
+timeout is 300000 ms (`stream_idle_timeout_ms`). Connection attempts and temporary
+HTTP errors get four retries (`request_max_retries`). If the network is still down,
+Freehand keeps trying to connect, backing off to one attempt per minute. Set
+`unbounded_connection_retries` to `false` for bounded runs, or set `retry_budget_s`
+to cap the total time spent **waiting between retries** per request. `freehand check`
+always uses bounded retries.
+
 Proactive summaries are off by default. Set `compaction.enabled` within a `compaction`
 object to enable them. At the context limit the agent can still request a recovery
 summary. The original items are archived under the session's `log/outputs` directory.

@@ -23,6 +23,8 @@ pub enum Error {
         message: String,
         retry_after: Option<Duration>,
     },
+    #[error("Responses WebSocket unavailable: {0}")]
+    Connection(&'static str),
     #[error("Responses WebSocket interrupted: {0}")]
     Interrupted(&'static str),
     #[error("OpenAI: {0}")]
@@ -136,6 +138,16 @@ impl Error {
                 }
                 err
             }
+            // The rustls connector also reports certificate failures as invalid I/O data.
+            tungstenite::Error::Io(e) => match e.kind() {
+                std::io::ErrorKind::InvalidData => {
+                    Self::Configuration("Invalid TLS or WebSocket handshake")
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    Self::Configuration("WebSocket connection denied")
+                }
+                _ => Self::Connection("could not reach OpenAI"),
+            },
             tungstenite::Error::Tls(_) => {
                 Self::Configuration("Could not establish TLS with the OpenAI WebSocket endpoint")
             }
@@ -144,6 +156,16 @@ impl Error {
             ),
         }
     }
+}
+
+/// Text is provisional until the response completes. A reconnect replaces it.
+pub enum Progress<'a> {
+    Text(&'a str),
+    Reconnect {
+        attempt: u64,
+        wait: Duration,
+        reason: &'static str,
+    },
 }
 
 pub enum Attempt<'a> {
@@ -191,7 +213,7 @@ impl Connection {
             connect_async_with_config(upgrade, None, true),
         )
         .await
-        .map_err(|_| Error::Interrupted("connection timed out"))?
+        .map_err(|_| Error::Connection("connection timed out"))?
         .map_err(Error::handshake)?;
         Ok(Self {
             socket,
@@ -255,7 +277,7 @@ impl Client {
     pub async fn observe(
         &mut self,
         request: Request<'_>,
-        mut on_delta: impl FnMut(&str) + Send,
+        mut progress: impl FnMut(Progress<'_>) + Send,
         mut record: impl FnMut(Attempt<'_>) -> anyhow::Result<()> + Send,
     ) -> Result<Reply, Error> {
         let api = request.api;
@@ -264,81 +286,107 @@ impl Client {
                 .filter(|v| *v > 0)
                 .unwrap_or(300_000),
         );
-        let mut attempts = api.number("request_max_retries").unwrap_or(3).min(100);
-        let mut interruptions = api.number("stream_max_retries").unwrap_or(3).min(100);
+        let mut requests = api.number("request_max_retries").unwrap_or(4).min(100);
+        let mut interruptions = api.number("stream_max_retries").unwrap_or(5).min(100);
+        let mut attempt = 0;
         let mut backoff = Duration::from_millis(200);
         let mut budget = api
             .extra
             .get("retry_budget_s")
             .and_then(Value::as_f64)
-            .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .unwrap_or(Duration::from_secs(60));
+            .map(|s| Duration::try_from_secs_f64(s).unwrap_or_default());
         let settings = request.settings();
         let mut conn = self
             .connection
             .take()
             .filter(|c| c.identity == Connection::identity(&request));
         loop {
-            let body = request.body(&settings, conn.as_ref().and_then(|c| c.baseline.as_ref()));
-            record(Attempt::Sending(&body)).map_err(Error::Recording)?;
-            let mut streamed = false;
-            let result = async {
-                if conn.is_none() {
-                    conn = Some(Connection::open(&request).await?);
-                }
-                let c = conn.as_mut().expect("socket opened");
-                let (id, reply) = c
-                    .exchange(&body, idle, |s| {
-                        streamed = true;
-                        on_delta(s);
-                    })
-                    .await?;
-                c.baseline = Baseline::completed(id, settings.clone(), &request, &reply);
-                Ok::<_, Error>(reply)
-            }
-            .await
-            .map_err(|e| e.redact(request.access.bearer()));
-            record(Attempt::Received(&result)).map_err(Error::Recording)?;
-            let err = match result {
-                Ok(reply) => {
-                    self.connection = conn;
-                    if !streamed && !reply.text.is_empty() {
-                        on_delta(&reply.text);
-                    }
-                    return Ok(reply);
-                }
-                Err(err) if streamed => return Err(err),
-                Err(err) => err,
+            // Only build and trace a request once there is a socket to send it on.
+            let socket = match conn.take() {
+                Some(c) => Ok(c),
+                None => Connection::open(&request).await,
             };
-            if matches!(err, Error::MissingResponse) && body.get("previous_response_id").is_some() {
-                // The server evicted its prefix. Resend the whole transcript once.
-                if let Some(c) = &mut conn {
-                    c.baseline = None;
+            let err = match socket {
+                Err(err) => err.redact(request.access.bearer()),
+                Ok(mut c) => {
+                    let body = request.body(&settings, c.baseline.as_ref());
+                    record(Attempt::Sending(&body)).map_err(Error::Recording)?;
+                    let mut streamed = false;
+                    let result = c
+                        .exchange(&body, idle, |s| {
+                            streamed = true;
+                            progress(Progress::Text(s));
+                        })
+                        .await
+                        .map(|(id, reply)| {
+                            c.baseline =
+                                Baseline::completed(id, settings.clone(), &request, &reply);
+                            reply
+                        })
+                        .map_err(|e| e.redact(request.access.bearer()));
+                    record(Attempt::Received(&result)).map_err(Error::Recording)?;
+                    match result {
+                        Ok(reply) => {
+                            self.connection = Some(c);
+                            if !streamed && !reply.text.is_empty() {
+                                progress(Progress::Text(&reply.text));
+                            }
+                            return Ok(reply);
+                        }
+                        Err(Error::MissingResponse)
+                            if !streamed && body.get("previous_response_id").is_some() =>
+                        {
+                            // The server evicted its prefix. Resend the whole transcript once.
+                            c.baseline = None;
+                            conn = Some(c);
+                            continue;
+                        }
+                        Err(err) => err,
+                    }
                 }
-                continue;
-            }
-            conn = None;
-            let delay = match &err {
-                Error::Interrupted(_) if interruptions > 0 => {
+            };
+            let (wait, reason) = match &err {
+                Error::Interrupted(reason) if interruptions > 0 => {
                     interruptions -= 1;
-                    backoff
+                    (backoff, *reason)
+                }
+                Error::Connection(reason) if requests > 0 => {
+                    requests -= 1;
+                    (backoff, *reason)
+                }
+                // Only failure to establish a connection can keep a turn alive
+                // indefinitely. Never loop forever on rejected or broken replies.
+                Error::Connection(reason) if api.enabled("unbounded_connection_retries") => {
+                    backoff = backoff.max(Duration::from_secs(5));
+                    (backoff, *reason)
                 }
                 Error::Http {
                     status: 429 | 500..=599,
                     retry_after,
                     ..
-                } if attempts > 0 => {
-                    attempts -= 1;
-                    retry_after.unwrap_or(backoff)
+                } if requests > 0 => {
+                    requests -= 1;
+                    (
+                        retry_after.unwrap_or(backoff),
+                        "OpenAI temporarily unavailable",
+                    )
                 }
                 _ => return Err(err),
             };
-            if delay > budget {
-                return Err(err);
+            if let Some(remaining) = &mut budget {
+                let Some(left) = remaining.checked_sub(wait) else {
+                    return Err(err);
+                };
+                *remaining = left;
             }
-            budget -= delay;
-            tokio::time::sleep(delay).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            attempt += 1;
+            progress(Progress::Reconnect {
+                attempt,
+                wait,
+                reason,
+            });
+            tokio::time::sleep(wait).await;
+            backoff = (backoff * 2).min(Duration::from_secs(60));
         }
     }
 }

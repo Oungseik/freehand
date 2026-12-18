@@ -3,7 +3,7 @@ use crate::{
     Attachment, Record, Session, auth, compaction, context, hooks, images, trace::Trace, write,
 };
 use anyhow::{Result, ensure};
-use freehand_openai::{Attempt, Call, Client, Request};
+use freehand_openai::{Attempt, Call, Client, Progress, Request};
 use freehand_shell::{BashArgs, Shell};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -55,6 +55,11 @@ pub enum Event {
     },
     Retry {
         reason: String,
+    },
+    Reconnect {
+        attempt: u64,
+        wait_ms: u64,
+        reason: &'static str,
     },
     Meter {
         display: String,
@@ -384,10 +389,8 @@ impl Session {
             let mut partial = String::new();
             let response = tokio::select! {
                 _=run.cancel.cancelled()=>None,
-                reply=run.client.observe(request,|delta|{
-                    partial.push_str(delta);
-                    (run.emit)(Event::Text{delta:delta.to_owned()});
-                },recorder(trace,self.meter.turn))=>Some(reply),
+                reply=run.client.observe(request, |p| progress(run.emit, Some(&mut partial), p),
+                    recorder(trace,self.meter.turn))=>Some(reply),
             };
             let reply = match response {
                 None => {
@@ -562,7 +565,8 @@ impl Session {
             };
             let response = tokio::select! {
                 _=run.cancel.cancelled()=>return Ok(false),
-                reply=run.client.observe(req,|_|{},recorder(trace,self.meter.turn))=>reply,
+                reply=run.client.observe(req, |p| progress(run.emit, None, p),
+                    recorder(trace,self.meter.turn))=>reply,
             };
             run.client.invalidate_context();
             let reply = match response {
@@ -727,6 +731,34 @@ fn rejected_edit(e: &freehand_openai::Error) -> bool {
                 .any(|s| message.contains(s))
         }
         _ => false,
+    }
+}
+
+fn progress(emit: &dyn Fn(Event), partial: Option<&mut String>, update: Progress<'_>) {
+    match update {
+        Progress::Text(delta) => {
+            if let Some(text) = partial {
+                text.push_str(delta);
+                emit(Event::Text {
+                    delta: delta.to_owned(),
+                });
+            }
+        }
+        Progress::Reconnect {
+            attempt,
+            wait,
+            reason,
+        } => {
+            // Esc during backoff must not save text from the failed attempt.
+            if let Some(text) = partial {
+                text.clear();
+            }
+            emit(Event::Reconnect {
+                attempt,
+                wait_ms: wait.as_millis().try_into().unwrap_or(u64::MAX),
+                reason,
+            });
+        }
     }
 }
 

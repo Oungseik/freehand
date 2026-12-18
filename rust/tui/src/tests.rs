@@ -271,8 +271,19 @@ fn tool_state_stream_interrupt_and_finish() {
     let mut app = demo();
     app.update(Update::Append(Entry::User("Check the build".into(), 0)));
     app.update(Update::Busy(true));
+    app.update(Update::Delta("Unfinished".into()));
+    app.update(Update::Reconnect {
+        attempt: 3,
+        wait: Duration::from_secs(10),
+    });
+    let retry = screen(&mut app, 72, 16);
+    assert!(retry.contains("Reconnecting in 10s · attempt 3"));
+    assert!(!retry.contains("Unfinished"));
+    assert!(screen(&mut app, 36, 11).contains("Esc stop"));
+    assert_eq!(press(&mut app, Esc), Effect::Send(Action::Cancel));
     app.update(Update::Delta("Checking **Rust**".into()));
-    assert!(screen(&mut app, 72, 16).contains("Checking Rust"));
+    let writing = screen(&mut app, 72, 16);
+    assert!(writing.contains("Checking Rust") && !writing.contains("Reconnecting"));
     app.update(Update::Append(Entry::Assistant("Checking **Rust**".into())));
     let mut file = tempfile::NamedTempFile::new().unwrap();
     writeln!(file, "$ cargo check\nCompiling freehand").unwrap();

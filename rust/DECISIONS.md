@@ -19,6 +19,8 @@ upstream parity or constitute an app lift.
 Use ChatGPT OAuth for all model requests. Keep HTTPS only for authorization and model
 discovery in the OpenAI integration. Compare the saved local transcript prefix and
 request settings before continuing over the same socket. Send full input over WebSocket
-whenever that comparison fails. Stop after a partial text stream instead of automatically
-replaying visible output. The current [protocol notes](research/openai.md) describe
-the recovery behavior and offline checks.
+whenever that comparison fails or the server loses its prefix. After a disconnect,
+restart just the interrupted model request from committed context. Replace provisional
+text rather than appending a second answer, and never run tools from a failed attempt.
+This can spend additional plan allowance, but a network interruption need not end a
+long task. See the [protocol notes](research/openai.md) for recovery and offline checks.

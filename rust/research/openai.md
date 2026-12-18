@@ -12,6 +12,13 @@ result be the first item in the next incremental request. An edit or summary
 invalidates the local baseline. An authorization change or cancellation discards
 the connection. An evicted response ID triggers one full submission without that ID.
 
+A lost socket discards its prefix and any in-progress reply, including proposed tool
+calls. A new socket gets the current input once. Its first completed response gives
+the next request a new continuation ID. Failed connection attempts do not serialize
+or trace the transcript. Only network failures opening the connection can retry
+indefinitely; repeated interruptions after opening it are bounded. Cancellation drops
+the pending operation, including any retry wait.
+
 The [CLI tests](../../tests/cli.rs) compare the WebSocket frames with recorded trace
 requests and ensure recovery does not rerun a completed command. The [OAuth smoke
 tests](../../tests/smoke.rs) check browser sign-in, model discovery and a WebSocket

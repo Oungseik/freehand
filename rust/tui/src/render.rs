@@ -624,10 +624,26 @@ impl State {
             } else {
                 "Writing"
             };
-            let line = Line::from(vec![
-                format!("{glyph}  {label}").fg(p.accent),
-                format!("   {}s", elapsed.as_secs()).fg(p.dim),
-            ]);
+            let line = if let Some((since, wait, attempt)) = self.reconnect {
+                let secs = wait
+                    .saturating_sub(since.elapsed())
+                    .as_millis()
+                    .div_ceil(1000);
+                let mut status = format!("{glyph}  Reconnecting");
+                if secs > 0 {
+                    status.push_str(&format!(" in {secs}s"));
+                }
+                let mut line = Line::from(status).fg(p.accent);
+                if activity.width >= 48 {
+                    line.push_span(format!(" · attempt {attempt}").fg(p.dim));
+                }
+                line
+            } else {
+                Line::from(vec![
+                    format!("{glyph}  {label}").fg(p.accent),
+                    format!("   {}s", elapsed.as_secs()).fg(p.dim),
+                ])
+            };
             pair(frame, activity, line, Line::from("Esc stop").fg(p.dim));
         } else if self.scroll.top.is_some() {
             frame.render_widget(

@@ -99,6 +99,13 @@ fn server(replies: Vec<(u16, Value)>) -> (String, JoinHandle<Vec<Value>>) {
             }
             requests.push(frame);
             if status == 0 {
+                for event in body.as_array().unwrap() {
+                    socket
+                        .as_mut()
+                        .unwrap()
+                        .send(Message::text(event.to_string()))
+                        .unwrap();
+                }
                 socket = None;
                 continue;
             }
@@ -632,25 +639,138 @@ fn tool_results_only_cross_the_wire_once_and_trace_matches() {
 #[test]
 fn lost_socket_or_evicted_id_resends_context_without_reexecuting_bash() {
     for failure in [
-        (0, Value::Null),
+        (0, json!([])),
+        (
+            0,
+            json!([
+                {"type":"response.output_text.delta", "delta":"discard this"},
+                {"type":"response.output_item.done", "output_index":0,
+                 "item":bash("echo unfinished >> counter").1["output"][0]}
+            ]),
+        ),
         (400, json!({"error":{"code":"previous_response_not_found"}})),
     ] {
         let s = Sandbox::new();
+        let partial = failure
+            .1
+            .as_array()
+            .is_some_and(|events| !events.is_empty());
         let (url, worker) = server(vec![
             bash("echo run >> counter; printf tool-result"),
             failure,
+            bash("printf after-recovery"),
             reply("done"),
         ]);
         s.configure(&url, json!({"stream_max_retries":1}));
-        assert_eq!(s.run(&["-p", "first task"]).stdout, b"done\n");
+        let output = s
+            .cmd()
+            .args(["-p", "first task", "--json"])
+            .output()
+            .unwrap();
+        let events = json_lines(&output);
+        assert_eq!(events.last().unwrap()["summary"], "done");
+        assert!(output.status.success());
+        assert_eq!(events.last().unwrap()["usage"]["tool_calls"], 2);
+        if partial {
+            let i = events
+                .iter()
+                .position(|e| e["delta"] == "discard this")
+                .unwrap();
+            assert_eq!(events[i + 1]["type"], "reconnect");
+            assert_eq!(events[i + 1]["attempt"], 1);
+        }
         let requests = worker.join().unwrap();
         assert_eq!(requests[1]["previous_response_id"], "resp_1");
         assert!(requests[2].get("previous_response_id").is_none());
         assert!(requests[2]["input"].to_string().contains("first task"));
         assert!(requests[2]["input"].to_string().contains("tool-result"));
+        assert!(!requests[2]["input"].to_string().contains("discard this"));
+        assert_eq!(requests[3]["previous_response_id"], "resp_3");
+        let tail = requests[3]["input"].to_string();
+        assert!(tail.contains("after-recovery") && !tail.contains("first task"));
         assert_eq!(
             fs::read_to_string(s.project.join("counter")).unwrap(),
             "run\n"
         );
+    }
+}
+
+#[tokio::test]
+async fn interrupt_while_offline_does_not_commit_the_failed_stream() {
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        time::timeout,
+    };
+    let s = Sandbox::new();
+    // The fixture goes offline after sending a partial answer.
+    let (url, worker) = server(vec![(
+        0,
+        json!([{"type":"response.output_text.delta", "delta":"abandoned"}]),
+    )]);
+    s.configure(&url, json!({"stream_max_retries":1}));
+    let mut child = tokio::process::Command::from(s.cmd())
+        .args(["-p", "work", "--json"])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut session = PathBuf::new();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("stopped before offline wait");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["type"] == "session" {
+                session = event["path"].as_str().unwrap().into();
+            }
+            if event["type"] == "reconnect" && event["attempt"] == 2 {
+                assert_eq!(event["wait_ms"], 5000);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    worker.join().unwrap();
+    assert!(
+        Command::new("kill")
+            .arg("-INT")
+            .arg(child.id().unwrap().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = timeout(Duration::from_secs(2), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(130));
+    let transcript = fs::read_to_string(session.join("transcript.json")).unwrap();
+    assert!(transcript.contains("work") && !transcript.contains("abandoned"));
+}
+
+#[tokio::test]
+async fn offline_wait_respects_opt_out_and_budget() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap(); // Reserved, not listening.
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    for options in [
+        json!({"unbounded_connection_retries":false}),
+        json!({"retry_budget_s":1}),
+    ] {
+        let s = Sandbox::new();
+        s.configure(&url, options);
+        let mut command = tokio::process::Command::from(s.cmd());
+        command.args(["-p", "work"]).kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(2), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("WebSocket unavailable"));
     }
 }

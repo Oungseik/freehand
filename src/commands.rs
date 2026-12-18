@@ -199,7 +199,11 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
         Command::Mcp(opts) => mcp::run(home, opts).await?,
         Command::Models { sync } => models(home, sync).await?,
         Command::Check => {
-            let cfg = Config::new(&cwd, &home.settings()?, &args, false)?;
+            let mut cfg = Config::new(&cwd, &home.settings()?, &args, false)?;
+            // A diagnostic should report an outage, not wait for it to end.
+            cfg.api
+                .extra
+                .insert("unbounded_connection_retries".into(), json!(false));
             let mut client = Client::default();
             let mut refresh = false;
             let reply = loop {

@@ -64,6 +64,10 @@ pub enum Update {
     Busy(bool),
     Meter(String),
     Delta(String),
+    Reconnect {
+        attempt: u64,
+        wait: Duration,
+    },
     ToolStart {
         command: String,
         description: String,

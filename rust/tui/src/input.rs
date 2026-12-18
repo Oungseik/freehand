@@ -172,6 +172,7 @@ pub(crate) struct State {
     pub editor: TextArea<'static>,
     pub menu: Option<Menu>,
     pub busy: Option<Instant>,
+    pub reconnect: Option<(Instant, Duration, u64)>,
     pub stream: String,
     pub running: Option<Running>,
     pub tools: ToolFolds,
@@ -204,6 +205,7 @@ impl State {
             clipboard: None,
             menu: None,
             busy: None,
+            reconnect: None,
             running: None,
             flash: None,
             recall: None,
@@ -244,7 +246,19 @@ impl State {
                 }
                 self.view.history.push(item);
             }
-            Update::Delta(text) => self.stream.push_str(&text),
+            Update::Reconnect { attempt, wait } => {
+                if !self.stream.is_empty() {
+                    self.stream.clear();
+                    self.view.history.push(Entry::Notice(
+                        "Connection lost. Restarting the reply.".into(),
+                    ));
+                }
+                self.reconnect = Some((Instant::now(), wait, attempt));
+            }
+            Update::Delta(text) => {
+                self.reconnect = None;
+                self.stream.push_str(&text);
+            }
             Update::ToolStart {
                 command,
                 description,
@@ -292,14 +306,14 @@ impl State {
                 if !active {
                     self.running = None;
                     self.tools.overrides.remove(&ToolId::Running);
-                    if !self.stream.is_empty() {
-                        self.view
-                            .history
-                            .push(Entry::Assistant(std::mem::take(&mut self.stream)));
-                    }
+                    self.reconnect = None;
+                    self.stream.clear();
                 }
             }
-            Update::Meter(value) => self.view.meter = value,
+            Update::Meter(value) => {
+                self.reconnect = None;
+                self.view.meter = value;
+            }
             Update::Notice(text) => self.view.history.push(Entry::Notice(text)),
             Update::Theme(theme) => self.view.theme = theme,
             Update::Prefill(prompt) => self.prefill(prompt),

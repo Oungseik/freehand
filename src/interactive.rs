@@ -10,6 +10,7 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Stdio},
+    time::Duration,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
@@ -172,6 +173,12 @@ fn event(tx: &UnboundedSender<Update>, e: Event) {
         Event::Delivered { text, images } => Update::Append(Entry::User(text, images)),
         Event::Notice { text } => Update::Notice(text),
         Event::Retry { reason } => Update::Notice(format!("Retrying · {reason}")),
+        Event::Reconnect {
+            attempt, wait_ms, ..
+        } => Update::Reconnect {
+            attempt,
+            wait: Duration::from_millis(wait_ms),
+        },
         Event::ContextEdit { before, after, .. } => {
             Update::Notice(format!("Context edited · {before} → {after} items"))
         }

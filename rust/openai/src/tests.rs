@@ -214,37 +214,25 @@ async fn cancellation_discards_late_frames_and_the_socket() {
 }
 
 #[tokio::test]
-async fn interrupted_text_does_not_replay_or_execute_unfinished_calls() {
+async fn repeated_stream_interruptions_are_bounded_even_when_connection_retries_are_not() {
     let (listener, access) = fixture().await;
-    let server = tokio::spawn(async move {
-        let mut socket = accept_async(listener.accept().await.unwrap().0)
-            .await
-            .unwrap();
-        socket.next().await.unwrap().unwrap();
-        for event in [
-            json!({"type":"response.output_text.delta","delta":"partial"}),
-            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"bash","call_id":"bad","arguments":"{}"}}),
-        ] {
-            socket.send(Message::text(event.to_string())).await.unwrap();
+    let server = async {
+        for _ in 0..2 {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            socket.next().await.unwrap().unwrap();
+            let delta = json!({"type":"response.output_text.delta","delta":"partial"});
+            socket.send(Message::text(delta.to_string())).await.unwrap();
+            socket.close(None).await.unwrap();
         }
-        socket.close(None).await.unwrap();
-    });
+    };
     let mut api = api();
-    api.extra.insert("stream_max_retries".into(), json!(2));
-    let mut attempts = 0;
-    let result = Client::default()
-        .observe(
-            request(&api, &access, &[]),
-            |_| {},
-            |a| {
-                if matches!(a, Attempt::Sending(_)) {
-                    attempts += 1;
-                }
-                Ok(())
-            },
-        )
-        .await;
-    server.await.unwrap();
+    api.extra.insert("stream_max_retries".into(), json!(1));
+    let mut client = Client::default();
+    let call = client.complete(request(&api, &access, &[]));
+    let (_, result) = timeout(Duration::from_secs(3), async { tokio::join!(server, call) })
+        .await
+        .unwrap();
     assert!(matches!(result, Err(Error::Interrupted(_))));
-    assert_eq!(attempts, 1);
 }
