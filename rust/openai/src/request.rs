@@ -72,8 +72,10 @@ impl Request<'_> {
             json!([{"type":"namespace", "name":"freehand",
                 "description":"Local tools for the current Linux project.", "tools":self.tools}])
         };
+        // One response at a time per socket. Use the default stream because
+        // ChatGPT plan connections can reject an explicit stream_id.
         let mut settings = json!({
-            "type":"response.create", "stream_id":"main", "model": self.api.model,
+            "type":"response.create", "model": self.api.model,
             "store":false, "instructions": self.prompt, "tools":tools,
             "parallel_tool_calls": self.api.enabled("parallel_tool_calls"),
             "reasoning":{"effort":self.api.reasoning_effort.as_deref().unwrap_or("medium")},

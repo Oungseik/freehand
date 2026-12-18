@@ -28,7 +28,9 @@ impl Responses {
         let body: Value = serde_json::from_str(frame.to_text()?)?;
         assert_eq!(body["type"], "response.create");
         assert_eq!(body["store"], false);
-        assert!(body.get("max_output_tokens").is_none() && body.get("stream").is_none());
+        for key in ["max_output_tokens", "stream", "stream_id"] {
+            assert!(body.get(key).is_none(), "unexpected request field: {key}");
+        }
         assert_eq!(body["model"], "plan-model");
         let previous = (self.completed > 0).then(|| self.response_id());
         assert_eq!(body.get("previous_response_id"), previous.as_ref());

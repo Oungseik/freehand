@@ -90,11 +90,12 @@ fn full_input_replays_only_portable_reasoning_and_call_fields() {
     let body = req.body(&req.settings(), None);
     for key in [
         "stream",
+        "stream_id",
         "background",
         "previous_response_id",
         "max_output_tokens",
     ] {
-        assert!(body.get(key).is_none());
+        assert!(body.get(key).is_none(), "unexpected request field: {key}");
     }
     assert_eq!(body["input"].as_array().unwrap().len(), 4);
     assert_eq!(
