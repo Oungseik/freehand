@@ -402,8 +402,10 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
 }
 
-const SHORTCUTS: [&str; 7] = [
+const SHORTCUTS: [&str; 9] = [
     "Enter    Send          Alt-Enter    New line",
+    "Ctrl-U   Delete back to start of line",
+    "Ctrl-J/N Next in menu  Ctrl-K/P     Previous in menu",
     "↑ ↓      History       Ctrl-R       Search input",
     "PgUp/Dn  Scroll        Wheel        Scroll three lines",
     "Ctrl-F   Find in chat  End          Jump to latest",

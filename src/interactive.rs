@@ -366,7 +366,8 @@ impl Controller {
         let cfg = &s.config;
         match cmd {
             "help" => self.notice(concat!(
-                "Freehand  ·  Enter to send, Ctrl-J for a newline, Esc to interrupt\n",
+                "Freehand  ·  Enter to send, Alt-Enter for a newline, Esc to interrupt\n",
+                "Ctrl-U deletes back to line start  ·  In menus: Ctrl-J/N next, Ctrl-K/P previous\n",
                 "Wheel or PgUp/PgDn to scroll  ·  End to jump to latest  ·  Ctrl-F find\n",
                 "Ctrl-O command output  ·  Ctrl-R history\n",
                 "!command shares output  ·  !!command keeps it private  ·  @ completes paths\n",

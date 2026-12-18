@@ -445,7 +445,12 @@ impl State {
                 Esc => return Effect::None,
                 Char('c') if ctrl && !menu.completing() => return Effect::None,
                 Up | Down => menu.cycle(key.code == Up),
-                Char('n' | 'p') if ctrl => menu.cycle(key.code == Char('p')),
+                Char('j' | 'n') if ctrl => menu.cycle(false),
+                Char('k' | 'p') if ctrl => menu.cycle(true),
+                Char('u') if ctrl && !menu.completing() => {
+                    menu.query.clear();
+                    menu.selected = 0;
+                }
                 Tab | Enter if !alt => return self.choose(menu, key.code == Tab),
                 Char(c) if !menu.completing() && !ctrl => {
                     menu.query.push(c);
@@ -494,6 +499,12 @@ impl State {
                 self.flash = Some((until, STOP));
             }
             Char('?') if empty => self.shortcuts = !self.shortcuts,
+            Char('u') if ctrl => {
+                // At column zero, delete_line_by_head would join the previous line.
+                if self.editor.cursor().1 > 0 {
+                    self.editor.delete_line_by_head();
+                }
+            }
             Char('l') if ctrl => return Effect::Clear,
             Char('o') if ctrl => {
                 self.expanded = !self.expanded;

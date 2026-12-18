@@ -104,7 +104,10 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 
 | Input | Action |
 | --- | --- |
-| Enter, Ctrl-J | Send a message, insert a newline |
+| Enter, Alt-Enter | Send a message, insert a newline (Ctrl-J also works outside menus) |
+| Ctrl-U | Delete back to the start of the current line or clear the menu filter |
+| Ctrl-J or Ctrl-N | Select the next menu item |
+| Ctrl-K or Ctrl-P | Select the previous menu item |
 | Esc or Ctrl-C | Interrupt model or Bash work |
 | Ctrl-D | Leave the terminal |
 | ↑ / ↓, Ctrl-R | Recall or search input history |

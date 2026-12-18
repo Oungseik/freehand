@@ -127,6 +127,33 @@ fn keyboard_paste_history_and_drafts() {
 }
 
 #[test]
+fn ctrl_u_clears_only_the_current_line_before_the_cursor() {
+    let mut app = demo();
+    app.paste("keep\nremove 界!");
+    press(&mut app, Left);
+    ctrl(&mut app, 'u');
+    assert_eq!(app.draft(), "keep\n!");
+    ctrl(&mut app, 'u');
+    assert_eq!(app.draft(), "keep\n!");
+}
+
+#[test]
+fn menu_shortcuts_choose_the_next_or_previous_command() {
+    for (key, expected) in [
+        ('j', "/resume"),
+        ('n', "/resume"),
+        ('k', "/review"),
+        ('p', "/review"),
+    ] {
+        let mut app = demo();
+        press(&mut app, Char('/'));
+        ctrl(&mut app, key);
+        press(&mut app, Tab);
+        assert_eq!(app.draft(), expected, "Ctrl-{key}");
+    }
+}
+
+#[test]
 fn completion_keeps_typed_names_and_distinguishes_choose_from_insert() {
     let mut app = demo();
     for c in "/re".chars() {
@@ -269,6 +296,8 @@ fn model_picker_retains_draft_and_applies_theme() {
         command: "model".into(),
         options: vec![("old".into(), "".into()), ("new".into(), "".into())],
     });
+    app.paste("old");
+    ctrl(&mut app, 'u');
     press(&mut app, Down);
     assert_eq!(
         press(&mut app, Enter),
