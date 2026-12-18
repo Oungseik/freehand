@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -57,6 +57,29 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+// A repeated save may skip a write only if the private file is still intact.
+// Hooks and tools can remove or replace either copy between saves.
+fn matches_file(path: &Path, data: &[u8]) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.len() != data.len() as u64
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+    {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = [0; 16 * 1024];
+    data.chunks(buf.len()).all(|chunk| {
+        let part = &mut buf[..chunk.len()];
+        file.read_exact(part).is_ok() && part == chunk
+    })
+}
+
 fn parse_items(bytes: &[u8]) -> Result<Vec<Value>> {
     let mut json: Value = serde_json::from_slice(bytes)?;
     let items = if json.is_array() {
@@ -66,8 +89,10 @@ fn parse_items(bytes: &[u8]) -> Result<Vec<Value>> {
             .context("Expected transcript items")?
             .take()
     };
-    let items: Vec<Value> =
-        serde_json::from_value(items).context("Expected a list of transcript items")?;
+    let items = match items {
+        Value::Array(items) => items,
+        other => serde_json::from_value(other).context("Expected a list of transcript items")?,
+    };
     ensure!(
         items.iter().all(Value::is_object),
         "Each transcript item must be an object"
@@ -85,16 +110,23 @@ fn get_meter(path: &Path) -> Result<Meter> {
 
 impl Home {
     pub fn list(&self, cwd: Option<&Path>) -> Result<Vec<Summary>> {
+        let mut rows = self.summaries(cwd, "")?;
+        rows.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+        Ok(rows)
+    }
+
+    fn summaries(&self, cwd: Option<&Path>, prefix: &str) -> Result<Vec<Summary>> {
         let mut rows = vec![];
         for dir in fs::read_dir(self.0.join("sessions"))? {
             let entry = dir?;
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let Some(id) = entry.file_name().to_str().map(String::from) else {
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else {
                 continue;
             };
-            if !valid_id(&id) {
+            if !id.starts_with(prefix) || !valid_id(id) {
                 continue;
             }
             let path = entry.path();
@@ -124,14 +156,17 @@ impl Home {
                 continue;
             }
             rows.push(Summary {
-                id,
+                id: id.to_owned(),
                 cwd: folder,
                 title,
                 updated,
                 meter,
             });
+            // A nonempty prefix is only used for unique lookups.
+            if !prefix.is_empty() && rows.len() == 2 {
+                break;
+            }
         }
-        rows.sort_by(|a, b| b.updated.total_cmp(&a.updated));
         Ok(rows)
     }
 
@@ -139,17 +174,14 @@ impl Home {
         if !valid_id(prefix) {
             return Ok(None);
         }
-        let mut choices = self
-            .list(None)?
-            .into_iter()
-            .filter(|s| s.id.starts_with(prefix));
-        let first = choices.next();
-        Ok(if choices.next().is_none() {
-            first
+        let mut choices = self.summaries(None, prefix)?;
+        Ok(if choices.len() == 1 {
+            choices.pop()
         } else {
             None
         })
     }
+
     pub fn trash(&self, id: &str) -> Result<PathBuf> {
         let path = self.session_path(id)?;
         let _guard = session_lock(&path)?;
@@ -258,10 +290,14 @@ impl Session {
         }
         let history = self.path.join("messages.jsonl");
         self.history = if history.try_exists()? {
-            fs::read_to_string(history)?
-                .lines()
-                .map(serde_json::from_str)
-                .collect::<Result<_, _>>()?
+            let mut reader = BufReader::new(File::open(history)?);
+            let mut line = String::new();
+            let mut records = Vec::new();
+            while reader.read_line(&mut line)? != 0 {
+                records.push(serde_json::from_str(&line)?);
+                line.clear();
+            }
+            records
         } else {
             history_from_items(&self.items)
         };
@@ -360,11 +396,19 @@ impl Session {
             items: &'a [Value],
         }
         let data = encode(&Transcript { items: &self.items })?;
-        write(&self.path.join("transcript.json"), &data)?;
+        let sha = digest(&data);
+        let persist = |name: &str| {
+            let path = self.path.join(name);
+            if sha == self.meter.transcript_sha && matches_file(&path, &data) {
+                return Ok(());
+            }
+            write(&path, &data)
+        };
+        persist("transcript.json")?;
         if !self.meter.transcript_edit_pending {
-            write(&self.path.join(".state/transcript.last_good.json"), &data)?;
+            persist(".state/transcript.last_good.json")?;
         }
-        self.meter.transcript_sha = digest(&data);
+        self.meter.transcript_sha = sha;
         self.save_meta()
     }
 

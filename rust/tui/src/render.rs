@@ -276,52 +276,53 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
     }
     let scroll = &mut state.scroll;
     if area.width != scroll.width {
-        scroll.heights.clear();
+        scroll.ends.clear();
         scroll.width = area.width;
     }
     // Only remeasure committed messages when the width or expansion changes.
     let history = &state.view.history;
-    for entry in history.iter().skip(scroll.heights.len()) {
-        let height = message(entry, p, area.width, state.expanded).line_count(area.width);
-        scroll.heights.push(height + 1);
+    let mut total = scroll.ends.last().copied().unwrap_or(0);
+    for entry in history.iter().skip(scroll.ends.len()) {
+        total += message(entry, p, area.width, state.expanded).line_count(area.width) + 1;
+        scroll.ends.push(total);
     }
-    let mut live = vec![];
-    if !state.stream.is_empty() {
-        live.push(Paragraph::new(reply(&state.stream, p, area.width)).wrap(Wrap { trim: false }));
-    }
-    if let Some(job) = &state.running {
-        live.push(
-            Paragraph::new(tool(
-                &job.command,
-                &job.description,
-                &job.tail,
-                state.expanded,
-                p,
-            ))
-            .wrap(Wrap { trim: false }),
+    if let Some(index) = scroll.jump.take() {
+        scroll.top = Some(
+            scroll.ends[..index.min(history.len())]
+                .last()
+                .copied()
+                .unwrap_or(0),
         );
     }
-    let tail: Vec<_> = live
-        .iter()
-        .map(|item| item.line_count(area.width) + 1)
-        .collect();
-    let total: usize = scroll.heights.iter().chain(&tail).sum();
+    let live = [
+        (!state.stream.is_empty()).then(|| reply(&state.stream, p, area.width)),
+        state
+            .running
+            .as_ref()
+            .map(|job| tool(&job.command, &job.description, &job.tail, state.expanded, p)),
+    ];
+    let mut live = live
+        .into_iter()
+        .flatten()
+        .map(|text| {
+            let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+            total += paragraph.line_count(area.width) + 1;
+            scroll.ends.push(total);
+            paragraph
+        })
+        .collect::<Vec<_>>();
     scroll.bottom = total.saturating_sub(usize::from(area.height));
     scroll.page = area.height.saturating_sub(2).max(1) as isize;
-    if let Some(index) = scroll.jump.take() {
-        scroll.top = Some(scroll.heights.iter().take(index).sum());
-    }
     let top = scroll.top.unwrap_or(scroll.bottom).min(scroll.bottom);
     if top == scroll.bottom {
         scroll.top = None;
     }
-    let mut position = 0;
-    for (i, &height) in scroll.heights.iter().chain(&tail).enumerate() {
+    let first = scroll.ends.partition_point(|&end| end <= top);
+    let mut position = scroll.ends[..first].last().copied().unwrap_or(0);
+    for (i, &end) in scroll.ends.iter().enumerate().skip(first) {
         let start = position;
-        position += height;
-        if position <= top {
-            continue;
-        }
+        let height = end - start;
+        position = end;
         let offset = start.saturating_sub(top);
         if offset >= usize::from(area.height) {
             break;
@@ -333,13 +334,15 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
         let paragraph = if let Some(entry) = history.get(i) {
             message(entry, p, area.width, state.expanded)
         } else {
-            live[i - history.len()].clone()
+            std::mem::take(&mut live[i - history.len()])
         };
         frame.render_widget(
             paragraph.scroll((top.saturating_sub(start) as u16, 0)),
             bounds,
         );
     }
+    // Live text can grow before the next draw; only committed offsets are stable.
+    scroll.ends.truncate(history.len());
 }
 
 fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {

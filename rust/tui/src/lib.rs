@@ -18,6 +18,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, enable_raw_mode},
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::time::{Instant, sleep_until};
 
 use input::{Effect, State};
 
@@ -221,8 +222,12 @@ pub async fn run(
     let mut ticks = tokio::time::interval(Duration::from_millis(60));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut redraw = true;
+    let mut pending = false;
+    let mut next_frame = Instant::now();
     loop {
         if redraw {
+            next_frame = Instant::now() + Duration::from_millis(33);
+            pending = false;
             terminal.draw(|f| state.render(f))?;
         }
         redraw = true;
@@ -239,15 +244,24 @@ pub async fn run(
             },
             update = updates.recv() => {
                 let Some(update) = update else { break };
+                // Only defer paints for consecutive deltas. Apply every update
+                // immediately, including the first token, input and completion.
+                let mut streaming = matches!(update, Update::Delta(_)) && !state.stream.is_empty();
                 let mut effect = state.update(update);
                 // Coalesce bursts of model tokens without starving the keyboard.
                 for _ in 0..128 {
                     if !matches!(effect, Effect::None) { break; }
                     let Ok(next) = updates.try_recv() else { break };
+                    streaming &= matches!(next, Update::Delta(_));
                     effect = state.update(next);
+                }
+                if streaming && Instant::now() < next_frame {
+                    pending = true;
+                    redraw = false;
                 }
                 effect
             },
+            _ = sleep_until(next_frame), if pending => Effect::None,
             _ = ticks.tick(), if state.ticking() => {
                 redraw = state.tick();
                 Effect::None

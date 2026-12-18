@@ -52,7 +52,8 @@ pub(crate) struct Scroll {
     pub page: isize,
     pub bottom: usize,
     pub width: u16,
-    pub heights: Vec<usize>,
+    /// Exclusive end row of each committed message, including its spacer.
+    pub ends: Vec<usize>,
 }
 
 impl Scroll {
@@ -496,7 +497,7 @@ impl State {
             Char('l') if ctrl => return Effect::Clear,
             Char('o') if ctrl => {
                 self.expanded = !self.expanded;
-                scroll.heights.clear();
+                scroll.ends.clear();
             }
             Char('g') if ctrl => return Effect::External(External::Edit(None)),
             Char('p' | 'P') if alt => return Effect::Send(Action::Submit("/model".into())),

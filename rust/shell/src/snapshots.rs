@@ -41,7 +41,7 @@ struct Tree {
     excluded: HashSet<PathBuf>,
 }
 
-#[derive(PartialEq)]
+#[derive(Default, PartialEq)]
 struct Contents {
     data: Vec<u8>,
     mode: u32,
@@ -73,17 +73,17 @@ impl Contents {
         }
     }
 
-    fn read(file: File) -> Result<Option<Self>> {
+    // Reuse the buffer when a scan does not need to keep this file.
+    fn read_from(&mut self, file: File) -> Result<bool> {
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > MAX_FILE || meta.nlink() != 1 {
-            return Ok(None);
+            return Ok(false);
         }
-        let mut data = Vec::with_capacity(meta.len() as usize);
-        file.take(MAX_FILE + 1).read_to_end(&mut data)?;
-        Ok((data.len() as u64 <= MAX_FILE).then(|| Self {
-            data,
-            mode: meta.mode() & 0o777,
-        }))
+        self.data.clear();
+        self.data.reserve(meta.len() as usize);
+        file.take(MAX_FILE + 1).read_to_end(&mut self.data)?;
+        self.mode = meta.mode() & 0o777;
+        Ok(self.data.len() as u64 <= MAX_FILE)
     }
 
     fn save(&self, store: &Path) -> Result<Version> {
@@ -123,7 +123,11 @@ impl Tree {
         path.ancestors().any(|p| self.excluded.contains(p))
     }
 
-    fn scan(root: &Path, session: &Path) -> Result<Self> {
+    fn scan(
+        root: &Path,
+        session: &Path,
+        mut keep: impl FnMut(&Path, &Contents) -> bool,
+    ) -> Result<Self> {
         let mut tree = Self::default();
         let mut size = 0;
         let session = session.canonicalize()?;
@@ -169,6 +173,7 @@ impl Tree {
                 e.path().extension().is_none_or(|ext| ext != "pyc")
             })
             .build();
+        let mut contents = Contents::default();
         for entry in walk {
             let entry = entry?;
             let rel = entry.path().strip_prefix(root)?;
@@ -186,14 +191,18 @@ impl Tree {
                     OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
                     Mode::empty(),
                 )?;
-                if let Some(contents) = Contents::read(fd.into())? {
+                if contents.read_from(fd.into())? {
                     size += contents.data.len();
                     ensure!(
                         size <= MAX_TREE,
                         "Undo disabled for a working tree over 64 MiB"
                     );
                     tree.excluded.remove(rel);
-                    tree.files.insert(rel.to_owned(), contents);
+                    if keep(rel, &contents) {
+                        contents.data.shrink_to_fit();
+                        tree.files
+                            .insert(rel.to_owned(), std::mem::take(&mut contents));
+                    }
                 }
             }
         }
@@ -243,17 +252,25 @@ impl Snapshots {
 
     pub fn checkpoint(&self) -> Result<Checkpoint> {
         let root = self.root()?;
-        let before = Tree::scan(&root, &self.session)?;
+        let before = Tree::scan(&root, &self.session, |_, _| true)?;
         Ok(Checkpoint { root, before })
     }
 
     pub fn finish(&self, checkpoint: Checkpoint) -> Result<()> {
-        let Checkpoint { root, before } = checkpoint;
+        let Checkpoint { root, mut before } = checkpoint;
         ensure!(
             self.root()? == root,
             "Working directory changed during the turn"
         );
-        let after = Tree::scan(&root, &self.session)?;
+        // Drop matching pairs as we walk. Still finish the scan (including the
+        // size and exclusion checks) before writing any changed file to disk.
+        let after = Tree::scan(&root, &self.session, |path, new| {
+            if before.files.get(path) == Some(new) {
+                before.files.remove(path);
+                return false;
+            }
+            true
+        })?;
         let store = self.store()?;
         let mut turns = history(&store)?;
         let mut changes = BTreeMap::new();
@@ -261,17 +278,14 @@ impl Snapshots {
             if changes.contains_key(path) || before.omitted(path) || after.omitted(path) {
                 continue;
             }
-            let old = before.files.get(path);
-            let new = after.files.get(path);
-            if old != new {
-                changes.insert(
-                    path.clone(),
-                    Change {
-                        before: old.map(|file| file.save(&store)).transpose()?,
-                        after: new.map(|file| file.save(&store)).transpose()?,
-                    },
-                );
-            }
+            let save = |file: &Contents| file.save(&store);
+            changes.insert(
+                path.clone(),
+                Change {
+                    before: before.files.get(path).map(save).transpose()?,
+                    after: after.files.get(path).map(save).transpose()?,
+                },
+            );
         }
         turns.push(Turn { root, changes });
         save_history(&store, &turns)
@@ -354,7 +368,9 @@ impl Snapshots {
             turn.root == root,
             "Undo belongs to another working directory"
         );
-        let current = Tree::scan(&root, &self.session)?;
+        let current = Tree::scan(&root, &self.session, |path, _| {
+            turn.changes.contains_key(path)
+        })?;
         let mut plan = Vec::new();
         for (path, change) in &turn.changes {
             ensure!(
@@ -437,8 +453,9 @@ fn restore(
             OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
+        let mut current = Contents::default();
         ensure!(
-            Contents::read(fd.into())?.is_some_and(|c| c.version() == *version),
+            current.read_from(fd.into())? && current.version() == *version,
             "File changed during undo"
         );
     }
