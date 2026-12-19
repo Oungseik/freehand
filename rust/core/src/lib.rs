@@ -63,11 +63,20 @@ fn settings(path: &Path) -> Result<Value> {
 }
 
 fn lock(path: &Path) -> Result<File> {
+    use rustix::fs::OFlags;
+    // Check the opened descriptor, not a path that can change before open.
+    // A substituted FIFO must not hang the CLI before the type check.
     let file = File::options()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
         .open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Expected a regular lock file at {}",
+        path.display()
+    );
     file.try_lock()
         .with_context(|| format!("Another process holds {}", path.display()))?;
     Ok(file)

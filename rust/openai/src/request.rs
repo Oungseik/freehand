@@ -149,6 +149,7 @@ impl Request<'_> {
 #[derive(Debug)]
 pub enum RejectedInput {
     Images(Vec<(usize, usize)>),
+    Reasoning(Vec<usize>),
 }
 
 impl RejectedInput {
@@ -159,6 +160,9 @@ impl RejectedInput {
             && !p.starts_with("input.")
         {
             return None;
+        }
+        if code == "invalid_encrypted_content" {
+            return Some(Self::Reasoning(Vec::new()));
         }
         let text = detail.to_ascii_lowercase();
         let text = text.trim().trim_end_matches(['.', '!']);
@@ -196,6 +200,7 @@ impl RejectedInput {
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Images(parts) => parts.is_empty(),
+            Self::Reasoning(items) => items.is_empty(),
         }
     }
 
@@ -239,6 +244,7 @@ impl RejectedInput {
                 continue;
             }
             match self {
+                Self::Reasoning(indices) if item["type"] == "reasoning" => indices.push(n),
                 Self::Images(parts) if item["role"] == "user" => {
                     if let Some(content) = item["content"].as_array() {
                         for (k, p) in content.iter().enumerate() {

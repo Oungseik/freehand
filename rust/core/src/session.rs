@@ -125,9 +125,41 @@ fn parse_items(bytes: &[u8]) -> Result<Vec<Value>> {
     Ok(items)
 }
 
-fn get_meter(home: &Home, id: &str, path: &Path) -> Result<Meter> {
-    let mut data = crate::settings(&path.join(".state/meta.json"))?;
-    if data["turn"].as_u64().is_none() {
+// Read-only lookups must neither discard sessions with broken metadata nor
+// modify their files. Preserve the original bytes before a locked writer
+// replaces them. An I/O failure is not evidence of malformed counters.
+fn read_meta(state: &Path, preserve: bool) -> Result<(Meter, bool)> {
+    let bytes = match fs::read(state.join("meta.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Meter::default(), true)),
+        Err(e) => return Err(e.into()),
+    };
+    let data = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object);
+    if let Some(data) = &data
+        && let Ok(meter) = Meter::deserialize(data)
+    {
+        return Ok((meter, data.get("turn").is_none()));
+    }
+    if preserve {
+        write(
+            &state.join(format!("meta.damaged-{}.json", digest(&bytes))),
+            &bytes,
+        )?;
+    }
+    // A malformed counter need not erase a valid pending rewrite or usage
+    // checkpoint. Keep independently readable fields in an otherwise valid object.
+    let mut data = data.unwrap_or_else(|| json!({}));
+    data.as_object_mut()
+        .unwrap()
+        .retain(|key, value| Meter::deserialize(json!({(key):value})).is_ok());
+    Ok((serde_json::from_value(data)?, true))
+}
+
+fn get_meter(home: &Home, id: &str, path: &Path, preserve: bool) -> Result<(Meter, bool)> {
+    let (mut meter, recover) = read_meta(&path.join(".state"), preserve)?;
+    if recover {
         // A shell can create its output before the next metadata write. The
         // request trace also covers turns without a command or a final reply.
         let mut turn = crate::trace::last_turn(home, id)?;
@@ -147,9 +179,9 @@ fn get_meter(home: &Home, id: &str, path: &Path) -> Result<Meter> {
                 }
             }
         }
-        data["turn"] = json!(turn);
+        meter.turn = meter.turn.max(turn);
     }
-    Ok(serde_json::from_value(data)?)
+    Ok((meter, recover))
 }
 
 impl Home {
@@ -192,7 +224,7 @@ impl Home {
                 .unwrap_or_default()
                 .as_secs_f64();
             let title = data["title"].as_str().unwrap_or("(untitled)").to_string();
-            let Ok(meter) = get_meter(self, id, &path) else {
+            let Ok((meter, _)) = get_meter(self, id, &path, false) else {
                 continue;
             };
             if meter.turn == 0 && !path.join("transcript.json").exists() && data["title"].is_null()
@@ -319,17 +351,18 @@ impl Session {
             let _guard = s.lock()?;
             s.recover_tools()?;
         }
-        s.load_snapshot()?;
+        s.load_snapshot(false)?;
         Ok(s)
     }
 
-    pub(crate) fn reload(&mut self) -> Result<()> {
+    pub(crate) fn reload(&mut self) -> Result<bool> {
         self.recover_tools()?;
-        self.load_snapshot()
+        self.load_snapshot(true)
     }
 
-    fn load_snapshot(&mut self) -> Result<()> {
-        self.meter = get_meter(&self.home, &self.id, &self.path)?;
+    fn load_snapshot(&mut self, preserve: bool) -> Result<bool> {
+        let recovered;
+        (self.meter, recovered) = get_meter(&self.home, &self.id, &self.path, preserve)?;
         let transcript = self.path.join("transcript.json");
         let history = self.path.join("messages.jsonl");
         let good = self.path.join(".state/transcript.last_good.json");
@@ -379,7 +412,7 @@ impl Session {
             self.items.iter().filter_map(item_record).collect()
         };
         self.recover_points();
-        Ok(())
+        Ok(recovered && (!self.items.is_empty() || !self.history.is_empty()))
     }
 
     pub fn lock(&self) -> Result<File> {

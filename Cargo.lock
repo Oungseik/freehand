@@ -725,6 +725,7 @@ dependencies = [
  "freehand-shell",
  "jsonwebtoken",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

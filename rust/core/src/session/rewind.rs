@@ -138,7 +138,8 @@ impl Session {
         files: bool,
     ) -> Result<(String, usize)> {
         let _guard = self.lock()?;
-        let mut next = Self::open(&self.home, &self.id)?;
+        let mut next = self.clone();
+        next.reload()?;
         ensure!(
             next.meter.transcript_sha == self.meter.transcript_sha && next.history == self.history,
             "This session changed. Use /resume before rewinding."

@@ -308,7 +308,11 @@ impl Session {
             anyhow::bail!(error);
         }
         ensure!(!prompt.is_empty(), "Empty message");
-        self.reload()?;
+        if self.reload()? {
+            (run.emit)(Event::Notice {
+                text: "Recovered session counters from local records. Historical usage totals may be incomplete.".into(),
+            });
+        }
         let mut trace = Trace::open(&self.home, &self.id)?;
         self.merge_edit(vec![], Some(&mut run), &mut trace)?;
         let snapshot = run
@@ -584,6 +588,21 @@ impl Session {
         self.items = items;
         archived?;
         let reason = match rejection {
+            RejectedInput::Reasoning(indices) => {
+                // The wire mapping yields sorted local indices, even if some
+                // transcript items were filtered out of this request.
+                let mut rejected = indices.iter().copied().peekable();
+                let mut index = 0;
+                self.items.retain(|_| {
+                    let keep = rejected.next_if_eq(&index).is_none();
+                    index += 1;
+                    keep
+                });
+                format!(
+                    "Removed {} encrypted reasoning item(s) rejected by the API.",
+                    indices.len()
+                )
+            }
             RejectedInput::Images(parts) => {
                 for &(n, k) in parts {
                     self.items[n]["content"][k] = json!({"type":"input_text", "text":

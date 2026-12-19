@@ -677,25 +677,188 @@ fn overflow_after_resuming_an_unvalidated_summary_restores_later_input() {
 }
 
 #[test]
-fn missing_metadata_recovers_turns_and_preserves_command_logs() {
+fn missing_or_damaged_metadata_recovers_turns_and_preserves_command_logs() {
+    for (damaged, prior_output) in [
+        (None, 0),
+        (Some("[]"), 0),
+        (Some(r#"{"turn":12,"#), 0),
+        (Some(r#"{"input_tokens":"?","output_tokens":27}"#), 27),
+    ] {
+        let s = Sandbox::new();
+        let (url, worker) = server(vec![
+            bash("printf before"),
+            reply("finished"),
+            bash("printf after"),
+            reply("done"),
+        ]);
+        s.configure(&url, json!({}));
+        let first = json_lines(&s.run(&["-p", "original task", "--json"]));
+        let dir = PathBuf::from(first[0]["path"].as_str().unwrap());
+        let log = dir.join("log/outputs/t001_c1.txt");
+        let original = fs::read(&log).unwrap();
+        let state = dir.join(".state");
+        let meta = state.join("meta.json");
+        let backups = || {
+            state
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("meta.damaged-"))
+                .map(|e| fs::read_to_string(e.path()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        if let Some(data) = damaged {
+            fs::write(&meta, data).unwrap();
+            let listed = s.run(&["sessions"]);
+            assert!(
+                String::from_utf8_lossy(&listed.stdout).contains("original task"),
+                "lost session with {data}"
+            );
+            assert_eq!(fs::read_to_string(&meta).unwrap(), data);
+            assert!(backups().is_empty());
+        } else {
+            fs::remove_file(&meta).unwrap();
+        }
+        let events = json_lines(&s.run(&["-c", "-p", "continue work", "--json"]));
+        let requests = worker.join().unwrap();
+        assert!(requests[2]["input"].to_string().contains("finished"));
+        assert_eq!(fs::read(log).unwrap(), original);
+        assert!(dir.join("log/outputs/t003_c1.txt").is_file());
+        if let Some(data) = damaged {
+            assert_eq!(backups(), [data]);
+            assert!(
+                events.iter().any(|e| e["type"] == "notice"
+                    && e["text"].as_str().unwrap().contains("usage totals"))
+            );
+        }
+        let usage = &events.last().unwrap()["usage"];
+        assert_eq!(usage["input_tokens"], 123);
+        assert_eq!(usage["output_tokens"], prior_output + 11);
+    }
+}
+
+#[test]
+fn deletion_requires_an_exclusive_regular_session_lock() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
     let s = Sandbox::new();
+    let (url, worker) = server(vec![reply("done")]);
+    s.configure(&url, json!({}));
+    let events = json_lines(&s.run(&["-p", "work", "--json"]));
+    worker.join().unwrap();
+    let id = events[0]["id"].as_str().unwrap();
+    let path = s.home.join("sessions").join(id);
+    let lock = path.join(".state/session.lock");
+    let refuse = || {
+        let out = s.cmd().args(["sessions", "rm", id, "-y"]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(path.join("transcript.json").is_file());
+        assert!(
+            s.home
+                .join("trace")
+                .join(id)
+                .join("requests.jsonl")
+                .is_file()
+        );
+    };
+    let busy = fs::File::open(&lock).unwrap();
+    busy.lock().unwrap();
+    refuse();
+    drop(busy);
+    fs::remove_file(&lock).unwrap();
+    let target = s.project.join("must-not-exist");
+    std::os::unix::fs::symlink(&target, &lock).unwrap();
+    refuse();
+    assert!(!target.exists());
+    fs::remove_file(&lock).unwrap();
+    mkfifoat(CWD, &lock, Mode::RUSR | Mode::WUSR).unwrap();
+    let _reader = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .unwrap();
+    refuse();
+}
+
+#[test]
+fn rejected_encrypted_item_does_not_discard_the_other_reasoning_or_completed_work() {
+    let s = Sandbox::new();
+    let with_reasoning = |(status, mut response): (u16, Value), payload: &str| {
+        response["output"].as_array_mut().unwrap().insert(
+            0,
+            json!({"type":"reasoning","encrypted_content":payload,"summary":[]}),
+        );
+        (status, response)
+    };
+    let reject = (
+        400,
+        json!({"error":{"code":"invalid_encrypted_content","param":"input[1].encrypted_content"}}),
+    );
     let (url, worker) = server(vec![
-        bash("printf before"),
-        reply("finished"),
-        bash("printf after"),
-        reply("done"),
+        with_reasoning(bash("echo ran >> count; printf result"), "rejected"),
+        with_reasoning(reply("previous answer"), "valid"),
+        reject,
+        reply("repaired"),
+        reply("next"),
     ]);
     s.configure(&url, json!({}));
-    let first = json_lines(&s.run(&["-p", "original task", "--json"]));
-    let dir = PathBuf::from(first[0]["path"].as_str().unwrap());
-    let log = dir.join("log/outputs/t001_c1.txt");
-    let original = fs::read(&log).unwrap();
-    fs::remove_file(dir.join(".state/meta.json")).unwrap();
-    s.run(&["-c", "-p", "continue work"]);
+    let first = json_lines(&s.run(&["-p", "goal", "--json"]));
+    s.run(&["-c", "-p", "follow up"]);
+    s.run(&["-c", "-p", "check the result"]);
     let requests = worker.join().unwrap();
-    assert!(requests[2]["input"].to_string().contains("finished"));
-    assert_eq!(fs::read(log).unwrap(), original);
-    assert!(dir.join("log/outputs/t003_c1.txt").is_file());
+    let mut expected = requests[2]["input"].as_array().unwrap().clone();
+    assert_eq!(expected.remove(1)["encrypted_content"], "rejected");
+    assert!(expected.iter().any(|i| i["encrypted_content"] == "valid"));
+    assert!(expected.iter().any(|i| i["type"] == "function_call_output"));
+    assert_eq!(requests[3]["input"], json!(expected));
+    assert!(requests[3].get("previous_response_id").is_none());
+    assert!(!requests[4]["input"].to_string().contains("rejected"));
+    assert_eq!(
+        fs::read_to_string(s.project.join("count")).unwrap(),
+        "ran\n"
+    );
+    let dir = PathBuf::from(first[0]["path"].as_str().unwrap());
+    assert!(
+        dir.join("log/outputs")
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .filter_map(|e| freehand_core::read_json(&e.path()).ok())
+            .any(|archive| archive["items"][1]["encrypted_content"] == "rejected")
+    );
+}
+
+#[test]
+fn repeated_input_rejection_stops_after_one_repair() {
+    let s = Sandbox::new();
+    let mut response = reply("first");
+    response.1["output"].as_array_mut().unwrap().extend(
+        ["first", "second"]
+            .map(|payload| json!({"type":"reasoning", "encrypted_content":payload, "summary":[]})),
+    );
+    let reject = (
+        400,
+        json!({"error":{"code":"invalid_encrypted_content","param":"input[2].encrypted_content"}}),
+    );
+    let (url, worker) = server(vec![
+        response,
+        reject.clone(),
+        reject,
+        reply("next submission"),
+    ]);
+    s.configure(&url, json!({}));
+    s.run(&["-p", "initial"]);
+    let failed = s.cmd().args(["-c", "-p", "validate"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("invalid_encrypted_content"));
+    assert!(!failed.status.success());
+    s.run(&["-c", "-p", "manual follow-up"]);
+    let requests = worker.join().unwrap();
+    assert_eq!(requests[2]["input"][2]["encrypted_content"], "second");
+    assert_eq!(requests[3]["input"][2]["encrypted_content"], "second");
+    assert!(
+        requests[3]["input"]
+            .to_string()
+            .contains("manual follow-up")
+    );
 }
 
 fn kill_at_marker(s: &Sandbox) -> Output {

@@ -119,14 +119,15 @@ impl Session {
     // Caller holds the session lock, including on fork and interactive resume.
     pub(super) fn recover_tools(&mut self) -> Result<()> {
         let state = self.path.join(".state");
+        if !self.tools_pending()? {
+            return Ok(());
+        }
+        // The journal replaces the counters before load_snapshot runs.
+        read_meta(&state, true)?;
         if state.join("next-meta").try_exists()? {
             return self.install_tools();
         }
-        let path = state.join("tools.jsonl");
-        if !path.try_exists()? {
-            return Ok(());
-        }
-        let bytes = fs::read(path)?;
+        let bytes = fs::read(state.join("tools.jsonl"))?;
         // The header is installed atomically. A process may die during the
         // last append; a partial receipt is not evidence of completion.
         let mut lines = bytes

@@ -17,6 +17,7 @@ freehand-openai.workspace = true
 freehand-shell.workspace = true
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 reqwest.workspace = true
+rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
