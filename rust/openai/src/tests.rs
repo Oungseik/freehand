@@ -1,5 +1,5 @@
 use super::*;
-use crate::{request::Baseline, stream::Stream};
+use crate::stream::Stream;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     net::TcpListener,
@@ -44,7 +44,10 @@ fn extension_requires_matching_input_output_and_settings() {
         items: vec![items[1].clone()],
         ..Reply::default()
     };
-    let base = Baseline::completed(Some("resp".into()), first.settings(), &first, &reply);
+    let (_, input) = first.body(&first.settings(), None);
+    let base = input
+        .unwrap()
+        .completed(Some("resp".into()), first.settings(), &reply);
     let body = |req: &Request<'_>| req.body(&req.settings(), base.as_ref()).0;
     let wire = body(&request(&api, &access, &items));
     assert_eq!(wire["previous_response_id"], "resp");
@@ -141,15 +144,8 @@ fn incomplete_call_is_never_executable_or_a_continuation() {
         .unwrap()
         .unwrap();
     assert!(reply.incomplete && reply.calls[0].invalid.is_some());
-    assert!(
-        Baseline::completed(
-            id,
-            json!({}),
-            &request(&api(), &Access::chatgpt("secret".into()), &[]),
-            &reply
-        )
-        .is_none()
-    );
+    let (_, input) = request(&api(), &Access::chatgpt("secret".into()), &[]).body(&json!({}), None);
+    assert!(input.unwrap().completed(id, json!({}), &reply).is_none());
 }
 
 #[test]

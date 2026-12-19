@@ -349,7 +349,7 @@ impl Client {
             let err = match socket {
                 Err(err) => err.redact(request.access.bearer()),
                 Ok(mut c) => {
-                    let (body, reusable) = request.body(&settings, c.baseline.as_ref());
+                    let (body, fingerprint) = request.body(&settings, c.baseline.as_ref());
                     record(Attempt::Sending(&body)).map_err(Error::Recording)?;
                     let mut streamed = false;
                     let result = c
@@ -359,11 +359,8 @@ impl Client {
                         })
                         .await
                         .map(|(id, reply)| {
-                            c.baseline = if reusable {
-                                Baseline::completed(id, settings.clone(), &request, &reply)
-                            } else {
-                                None
-                            };
+                            c.baseline = fingerprint
+                                .and_then(|input| input.completed(id, settings.clone(), &reply));
                             reply
                         })
                         .map_err(|e| e.redact(request.access.bearer()));

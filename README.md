@@ -217,6 +217,20 @@ final result includes status, summary and usage. Check `status` for `stopped_max
 Ctrl-C returns 130. Sessions resume in their original working directory with a new
 WebSocket connection. A unique session ID prefix works wherever an ID is accepted.
 
+### If Freehand stops during Bash
+
+Resume with `freehand -c` or `freehand --resume SESSION_ID`. Freehand writes a private
+journal for each batch of model tool calls. On recovery, it pairs every call with
+its saved result, an **unknown** outcome if execution was interrupted, or **not run**
+if it never started. It keeps edits to `transcript.json` separate from these results.
+Recovery never executes a command or hook. Before retrying an unknown command, check
+the actual files or external service: a change can take effect before its result is saved.
+
+A lost WebSocket does not cancel Bash. If the Freehand process dies, a guard stops
+the active shell's process group, including ordinary child processes. This does not
+undo side effects or stop jobs that moved to a separate process group. Commands that
+finish normally can still leave background work running.
+
 Each session includes the prompt, configuration, editable `transcript.json`, human-facing
 message history and full command logs. Trace files under `$FREEHAND_HOME/trace` let
 you reconstruct individual WebSocket requests. A continuation records its delta and

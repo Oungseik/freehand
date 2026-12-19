@@ -1,4 +1,6 @@
 pub(crate) mod rewind;
+mod tools;
+pub(crate) use tools::Journal;
 
 use crate::{
     Config, Home, Meter, context::Project, directory, encode, lock, read_json, save, write,
@@ -313,10 +315,20 @@ impl Session {
             history: vec![],
             interactive,
         };
-        s.reload()?;
+        if s.tools_pending()? {
+            let _guard = s.lock()?;
+            s.recover_tools()?;
+        }
+        s.load_snapshot()?;
         Ok(s)
     }
+
     pub(crate) fn reload(&mut self) -> Result<()> {
+        self.recover_tools()?;
+        self.load_snapshot()
+    }
+
+    fn load_snapshot(&mut self) -> Result<()> {
         self.meter = get_meter(&self.home, &self.id, &self.path)?;
         let transcript = self.path.join("transcript.json");
         let history = self.path.join("messages.jsonl");

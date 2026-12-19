@@ -698,6 +698,133 @@ fn missing_metadata_recovers_turns_and_preserves_command_logs() {
     assert!(dir.join("log/outputs/t003_c1.txt").is_file());
 }
 
+fn kill_at_marker(s: &Sandbox) -> Output {
+    let mut child = s
+        .cmd()
+        .args(["-p", "original task", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !s.project.join("ready").exists() {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!("did not reach crash point: {:?}", child.wait_with_output());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn hard_kill_mid_batch_preserves_results_and_bounds_uncertainty() {
+    let s = Sandbox::new();
+    let mut batch = bash(
+        r#"echo first >> counter; printf 'receipt'; printf '%s' '{"items":[{"role":"user","content":"shortened"}]}' > "$FREEHAND_SESSION/transcript.json""#,
+    );
+    let output = batch.1["output"].as_array_mut().unwrap();
+    for (id, command) in [
+        ("busy", "echo busy >> counter; touch ready; sleep 4"),
+        ("later", "echo later >> counter"),
+    ] {
+        let mut call = bash(command).1["output"][0].take();
+        call["call_id"] = json!(id);
+        output.push(call);
+    }
+    let (url, worker) = server(vec![
+        batch,
+        (
+            400,
+            json!({"error":{"code":"invalid_request_error","param":"input[0]","message":"Invalid input item"}}),
+        ),
+        reply("resumed"),
+        reply("again"),
+    ]);
+    s.configure(&url, json!({}));
+    let killed = kill_at_marker(&s);
+    let events = json_lines(&killed);
+    let id = events[0]["id"].as_str().unwrap();
+    let done = json_lines(&s.run(&["-c", "-p", "verify first", "--json"]));
+    s.run(&["-c", "-p", "continue"]);
+    let requests = worker.join().unwrap();
+    assert_eq!(requests[1]["input"][0]["content"], "shortened");
+    for req in &requests[1..] {
+        let items = req["input"].as_array().unwrap();
+        let ids = |kind: &str| {
+            items
+                .iter()
+                .filter(|i| i["type"] == kind)
+                .map(|i| i["call_id"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("function_call"), ["call-1", "busy", "later"]);
+        assert_eq!(ids("function_call_output"), ["call-1", "busy", "later"]);
+        let outputs: Vec<_> = items.iter().filter_map(|i| i["output"].as_str()).collect();
+        assert!(outputs[0].starts_with("receipt\n[exit 0,"));
+        assert!(outputs[1].contains("unknown") && outputs[1].contains("verify"));
+        assert!(outputs[2].contains("not run"));
+        assert!(req["input"].to_string().contains("verify first"));
+    }
+    assert!(requests[2]["input"].to_string().contains("original task"));
+    assert_eq!(done.last().unwrap()["usage"]["tool_calls"], 2);
+    let export = s.run(&["sessions", "export", id]);
+    let history = String::from_utf8(export.stdout).unwrap();
+    assert_eq!(history.matches("receipt\n[exit").count(), 1);
+    assert!(history.contains("unknown"));
+    assert_eq!(
+        fs::read_to_string(s.project.join("counter")).unwrap(),
+        "first\nbusy\n"
+    );
+}
+
+#[test]
+fn hard_kill_in_post_hook_keeps_the_completed_result() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![bash("echo ok; exec sh -c 'exit 7'"), reply("resumed")]);
+    s.configure(&url, json!({"hooks":{"post_bash":"touch ready; sleep 4"}}));
+    kill_at_marker(&s);
+    s.run(&["-c", "-p", "go on"]);
+    let req = worker.join().unwrap();
+    assert!(req[1]["input"].as_array().unwrap().iter().any(|i| {
+        i["call_id"] == "call-1"
+            && i["output"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("ok\n[exit 7,"))
+    }));
+}
+
+#[test]
+fn hard_kill_stops_the_active_shell_group() {
+    use rustix::{
+        event::{PollFd, PollFlags, poll},
+        process::{Pid, PidfdFlags, pidfd_open},
+    };
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![bash(
+        "trap '' TERM; sleep 5 & echo $! > pid; touch ready; wait",
+    )]);
+    s.configure(&url, json!({}));
+    kill_at_marker(&s);
+    worker.join().unwrap();
+    let pid = fs::read_to_string(s.project.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    match pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()) {
+        Ok(fd) => {
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            assert_eq!(
+                poll(&mut fds, Some(&Duration::from_secs(2).try_into().unwrap())).unwrap(),
+                1,
+                "nested sleep outlived Freehand"
+            );
+        }
+        Err(e) => assert_eq!(e, rustix::io::Errno::SRCH),
+    }
+}
+
 #[test]
 fn interrupt_long_running_bash_then_resume() {
     let sandbox = Sandbox::new();

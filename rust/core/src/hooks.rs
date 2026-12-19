@@ -3,9 +3,9 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Seek, Write},
+    path::Path,
     time::Duration,
 };
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 /// Commands come exclusively from the user's settings. Fail closed for a broken pre-hook.
@@ -33,19 +33,17 @@ pub async fn invoke(
             continue;
         };
         let secs = spec["timeout_s"].as_f64().unwrap_or(15.).clamp(1., 120.);
-        let mut stdin = tempfile::tempfile()?;
+        let mut stdin = tempfile::NamedTempFile::new_in(session.path.join(".state"))?;
         writeln!(stdin, "{body}")?;
-        stdin.rewind()?;
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
-        let mut hook = Command::new("sh");
-        hook.args(["-c", cmd])
+        let mut hook = freehand_shell::ShellJob::new(Path::new("sh"), stdin.path())?;
+        hook.command
+            .args(["-c", cmd])
             .current_dir(&session.config.workdir)
-            .stdin(stdin)
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?);
-        let (status, timed_out) =
-            freehand_shell::run_job(&mut hook, Duration::from_secs_f64(secs), cancel).await?;
+        let (status, timed_out) = hook.run(Duration::from_secs_f64(secs), cancel).await?;
         if timed_out {
             bail!("hook timed out");
         }

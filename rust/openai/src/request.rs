@@ -13,54 +13,58 @@ pub(crate) struct Baseline {
     digest: [u8; 32],
 }
 
-enum RequestMode<'a> {
-    FullContext(&'a [Value]),
-    Incremental {
-        previous_response_id: &'a str,
-        items: &'a [Value],
-    },
+// Hash the local items once per attempt. After checking the old prefix, we can
+// extend that same hash with the delta and reply rather than re-reading history.
+#[derive(Default)]
+pub(crate) struct Fingerprint {
+    hash: Sha256,
+    count: usize,
 }
 
-fn fingerprint<'a>(items: impl Iterator<Item = &'a Value>) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    for item in items {
-        item.serialize(&mut serde_json::Serializer::new(&mut hash))
-            .expect("JSON value");
-        hash.update(b"\n");
+impl Fingerprint {
+    fn extend(mut self, items: &[Value]) -> Self {
+        for item in items {
+            item.serialize(&mut serde_json::Serializer::new(&mut self.hash))
+                .expect("JSON value");
+            self.hash.update(b"\n");
+        }
+        self.count += items.len();
+        self
     }
-    hash.finalize().into()
-}
 
-impl Baseline {
     pub(crate) fn completed(
+        self,
         id: Option<String>,
         settings: Value,
-        request: &Request<'_>,
         reply: &Reply,
-    ) -> Option<Self> {
+    ) -> Option<Baseline> {
         if reply.incomplete {
             return None;
         }
-        Some(Self {
-            id: id.filter(|s| !s.is_empty())?,
+        let id = id.filter(|s| !s.is_empty())?;
+        let full = self.extend(&reply.items);
+        Some(Baseline {
+            id,
             settings,
-            count: request.items.len() + reply.items.len(),
-            digest: fingerprint(request.items.iter().chain(&reply.items)),
+            count: full.count,
+            digest: full.hash.finalize().into(),
         })
     }
+}
 
-    fn continuation<'a>(&'a self, settings: &Value, items: &'a [Value]) -> Option<RequestMode<'a>> {
+impl Baseline {
+    fn continuation<'a>(
+        &self,
+        settings: &Value,
+        items: &'a [Value],
+    ) -> Option<(Fingerprint, &'a [Value])> {
         let (prefix, tail) = items.split_at_checked(self.count)?;
-        if tail.is_empty()
-            || settings != &self.settings
-            || fingerprint(prefix.iter()) != self.digest
-        {
+        if tail.is_empty() || settings != &self.settings {
             return None;
         }
-        Some(RequestMode::Incremental {
-            previous_response_id: &self.id,
-            items: tail,
-        })
+        let checked = Fingerprint::default().extend(prefix);
+        let digest: [u8; 32] = checked.hash.clone().finalize().into();
+        (digest == self.digest).then_some((checked, tail))
     }
 }
 
@@ -98,20 +102,19 @@ impl Request<'_> {
         settings
     }
 
-    pub(crate) fn body(&self, settings: &Value, baseline: Option<&Baseline>) -> (Value, bool) {
+    pub(crate) fn body(
+        &self,
+        settings: &Value,
+        baseline: Option<&Baseline>,
+    ) -> (Value, Option<Fingerprint>) {
         let mut body = settings.clone();
-        let mode = baseline
-            .and_then(|b| b.continuation(settings, self.items))
-            .unwrap_or(RequestMode::FullContext(self.items));
-        let items = match mode {
-            RequestMode::FullContext(items) => items,
-            RequestMode::Incremental {
-                previous_response_id,
-                items,
-            } => {
-                body["previous_response_id"] = json!(previous_response_id);
-                items
-            }
+        let (prefix, items) = if let Some(base) = baseline
+            && let Some(delta) = base.continuation(settings, self.items)
+        {
+            body["previous_response_id"] = json!(base.id);
+            delta
+        } else {
+            (Fingerprint::default(), self.items)
         };
         let mut input = items.to_vec();
         input.retain_mut(|item| {
@@ -133,6 +136,6 @@ impl Request<'_> {
         });
         let reusable = self.expand_images.is_none_or(|expand| expand(&mut input));
         body["input"] = Value::Array(input);
-        (body, reusable)
+        (body, reusable.then(|| prefix.extend(items)))
     }
 }

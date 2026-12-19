@@ -1,10 +1,11 @@
 //! A single model-driven loop. A completed reply without tool calls ends a submission.
 use crate::{
-    Attachment, Record, Session, auth, compaction, context, hooks, images, trace::Trace, write,
+    Attachment, Record, Session, auth, compaction, context, hooks, images, session::Journal,
+    trace::Trace, write,
 };
 use anyhow::{Result, ensure};
 use freehand_openai::{Attempt, Call, Client, Progress, Request};
-use freehand_shell::{BashArgs, Shell};
+use freehand_shell::{BashArgs, Outcome, Shell};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -145,12 +146,16 @@ impl Session {
         self.items.push(freehand_openai::note(text));
     }
 
-    fn merge_edit(&mut self, tail: Vec<Value>, run: &mut Run<'_>, trace: &mut Trace) -> Result<()> {
+    pub(crate) fn merge_edit(
+        &mut self,
+        tail: Vec<Value>,
+        run: Option<&mut Run<'_>>,
+        trace: &mut Trace,
+    ) -> Result<()> {
         let mut notice = None;
         let mut edited = None;
         match self.read_edit() {
             Ok(Some(old)) => {
-                run.client.invalidate_context();
                 let (before, after) = (old.len(), self.items.len());
                 trace.edit(
                     self.meter.turn,
@@ -193,6 +198,8 @@ impl Session {
                 .ok()
                 .map(|p| compaction::context_tokens(self, &p));
             self.meter.estimated_context_tokens = estimate;
+            let Some(run) = run else { return Ok(()) };
+            run.client.invalidate_context();
             (run.emit)(Event::ContextEdit {
                 before,
                 after,
@@ -263,7 +270,7 @@ impl Session {
         let queued = run.incoming.as_ref().is_some_and(|r| !r.is_empty());
         let changed = !just_saved || queued || remind;
         if changed {
-            self.merge_edit(vec![], run, trace)?;
+            self.merge_edit(vec![], Some(run), trace)?;
             if let Some(incoming) = &mut run.incoming {
                 while let Ok(prompt) = incoming.try_recv() {
                     let delivered = Event::Delivered {
@@ -303,7 +310,7 @@ impl Session {
         ensure!(!prompt.is_empty(), "Empty message");
         self.reload()?;
         let mut trace = Trace::open(&self.home, &self.id)?;
-        self.merge_edit(vec![], &mut run, &mut trace)?;
+        self.merge_edit(vec![], Some(&mut run), &mut trace)?;
         let snapshot = run
             .incoming
             .as_ref()
@@ -475,6 +482,8 @@ impl Session {
                 Some(reply) => reply?,
             };
             refresh = false;
+            let accepted_rewrite =
+                self.meter.transcript_edit_pending || self.meter.pending_compaction.is_some();
             self.accept_context();
             self.meter.account(reply.usage);
             compaction::checkpoint(self, &prompt);
@@ -509,22 +518,29 @@ impl Session {
                 silence += 1;
             }
             let mut tail = reply.items;
-            for (i, call) in reply.calls.iter().enumerate() {
-                let result = if run.cancel.is_cancelled() {
-                    "[harness] cancelled by the user".into()
-                } else {
-                    self.tool(call, i + 1, run).await?
-                };
-                tail.push(freehand_openai::tool_result(&call.id, &result));
+            if !reply.calls.is_empty() {
+                let mut journal = self.begin_tools(&tail, accepted_rewrite)?;
+                for (i, call) in reply.calls.iter().enumerate() {
+                    let result = if run.cancel.is_cancelled() {
+                        "[harness] cancelled by the user".into()
+                    } else {
+                        self.tool(call, i + 1, run, &mut journal).await?
+                    };
+                    tail.push(freehand_openai::tool_result(&call.id, &result));
+                }
             }
-            self.merge_edit(tail, run, trace)?;
+            self.merge_edit(tail, Some(run), trace)?;
             if reply.incomplete {
                 self.note("[harness] the model response was cut off");
             }
             if self.config.option("status_line") != false {
                 self.note(&self.meter.line(&self.config));
             }
-            self.save()?;
+            if reply.calls.is_empty() {
+                self.save()?;
+            } else {
+                self.commit_tools()?;
+            }
             just_saved = true;
             if run.cancel.is_cancelled() {
                 return Ok(stopped());
@@ -637,7 +653,7 @@ impl Session {
             summary.push_str(reply.text.trim());
         }
         let before = self.meter.transcript_edits;
-        self.merge_edit(vec![], run, trace)?;
+        self.merge_edit(vec![], Some(run), trace)?;
         if before != self.meter.transcript_edits {
             self.save()?;
             (run.emit)(Event::CompactionFailed {
@@ -678,7 +694,13 @@ impl Session {
         }
     }
 
-    async fn tool(&mut self, call: &Call, index: usize, run: &Run<'_>) -> Result<String> {
+    async fn tool(
+        &mut self,
+        call: &Call,
+        index: usize,
+        run: &Run<'_>,
+        journal: &mut Journal,
+    ) -> Result<String> {
         let name = call.name.clone();
         let parsed = serde_json::from_str::<Value>(&call.arguments);
         let error = parsed
@@ -689,24 +711,41 @@ impl Session {
         let output = self.shell().out_path(self.meter.turn, index);
         let command = args["command"].as_str().unwrap_or("").to_string();
         let description = args["description"].as_str().unwrap_or("").to_owned();
+        journal.start(&command, &description)?;
         self.meter.tool_calls += 1;
         (run.emit)(Event::ToolStart {
             name: name.clone(),
             args: args.clone(),
             output: Some(output.clone()),
         });
-        let result = if let Some(reason) = call.invalid.clone().or(error) {
-            reason
+        let outcome = if let Some(reason) = call.invalid.clone().or(error) {
+            Err(reason)
         } else if name != "bash" {
-            format!("unknown tool {name}")
+            Err(format!("unknown tool {name}"))
         } else {
             self.run_bash(&args, &output, run.cancel).await
         };
+        let (result, post) = match outcome {
+            Ok(outcome) => {
+                self.meter.bash_calls += 1;
+                let event = json!({
+                    "command": command,
+                    "exit_code": outcome.exit_code,
+                    "duration_s": outcome.duration.as_secs_f64()
+                });
+                (outcome.result, Some(event))
+            }
+            Err(message) => (message, None),
+        };
+        journal.complete(&result, self.meter.bash_calls)?;
         self.record(Record::Tool {
             command,
             description,
             result: result.clone(),
         })?;
+        if let Some(event) = post {
+            let _ = hooks::invoke(self, "post_bash", event, run.cancel).await;
+        }
         (run.emit)(Event::ToolEnd {
             name,
             result: result.clone(),
@@ -716,31 +755,20 @@ impl Session {
 
     // Command failures are tool results, not errors that end the model turn.
     async fn run_bash(
-        &mut self,
+        &self,
         args: &Value,
         output: &Path,
         cancel: &CancellationToken,
-    ) -> String {
-        let bash = match BashArgs::parse(args) {
-            Ok(bash) => bash,
-            Err(reason) => return reason,
-        };
+    ) -> Result<Outcome, String> {
+        let bash = BashArgs::parse(args)?;
         let event = json!({"command": bash.command});
-        if let Err(e) = hooks::invoke(self, "pre_bash", event, cancel).await {
-            return format!("bash: blocked by hook: {e}");
-        }
-        let outcome = match self.shell().run(&bash, output, cancel).await {
-            Ok(outcome) => outcome,
-            Err(e) => return e.to_string(),
-        };
-        self.meter.bash_calls += 1;
-        let event = json!({
-            "command": bash.command,
-            "exit_code": outcome.exit_code,
-            "duration_s": outcome.duration.as_secs_f64()
-        });
-        let _ = hooks::invoke(self, "post_bash", event, cancel).await;
-        outcome.result
+        hooks::invoke(self, "pre_bash", event, cancel)
+            .await
+            .map_err(|e| format!("bash: blocked by hook: {e}"))?;
+        self.shell()
+            .run(&bash, output, cancel)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn local_shell(

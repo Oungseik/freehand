@@ -16,7 +16,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::ExitStatus,
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
@@ -120,28 +120,64 @@ impl Drop for Job {
     }
 }
 
-/// Run a command in a private Linux session. Timeout and cancellation kill
-/// the group, not just the shell. A completed job may leave background work.
-pub async fn run_job(
-    cmd: &mut Command,
-    limit: Duration,
-    cancel: &CancellationToken,
-) -> Result<(ExitStatus, bool), ShellError> {
-    if cancel.is_cancelled() {
-        return Err(ShellError::Cancelled);
+// The reader belongs to the new process group. Even SIGKILL closes the only
+// writer in Freehand; `kill 0` cannot race with reuse of a saved numeric PID.
+// Start the reader from a short-lived subshell so the program we exec does
+// not inherit it as a child and deadlock on wait(2).
+const GUARD: &str = r#"
+exec 3<&0
+(
+    ( read -r finished <&3 || kill -KILL 0 ) >/dev/null 2>&1 &
+)
+exec 3<&-
+exec "$@" <"$0"
+"#;
+
+pub struct ShellJob {
+    pub command: Command,
+    finished: io::PipeWriter,
+}
+
+impl ShellJob {
+    pub fn new(shell: &Path, input: &Path) -> io::Result<Self> {
+        let (reader, finished) = io::pipe()?;
+        let mut command = Command::new(shell);
+        command.as_std_mut().arg0("sh");
+        command
+            .args(["-c", GUARD])
+            .arg(input)
+            .arg(shell)
+            .stdin(reader);
+        Ok(Self { command, finished })
     }
-    let mut job = Job::spawn(cmd)?;
-    tokio::select! {
-        status = job.0.wait() => return Ok((status?, false)),
-        _ = cancel.cancelled() => (),
-        _ = tokio::time::sleep(limit) => (),
+
+    /// Timeout and cancellation kill the group. A completed job can leave
+    /// background work running, so release its guard before closing the pipe.
+    pub async fn run(
+        mut self,
+        limit: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(ExitStatus, bool), ShellError> {
+        if cancel.is_cancelled() {
+            return Err(ShellError::Cancelled);
+        }
+        let mut job = Job::spawn(&mut self.command)?;
+        tokio::select! {
+            status = job.0.wait() => {
+                let status = status?;
+                let _ = self.finished.write_all(b"done\n");
+                return Ok((status, false));
+            },
+            _ = cancel.cancelled() => (),
+            _ = tokio::time::sleep(limit) => (),
+        }
+        job.stop();
+        let status = job.0.wait().await?;
+        if cancel.is_cancelled() {
+            return Err(ShellError::Cancelled);
+        }
+        Ok((status, true))
     }
-    job.stop();
-    let status = job.0.wait().await?;
-    if cancel.is_cancelled() {
-        return Err(ShellError::Cancelled);
-    }
-    Ok((status, true))
 }
 
 impl Shell<'_> {
@@ -180,18 +216,18 @@ impl Shell<'_> {
 
         // A shared file preserves stdout/stderr ordering and lets a detached
         // job inherit the descriptors without holding a captured pipe open.
-        let mut cmd = Command::new(shell);
+        let mut job = ShellJob::new(&shell, Path::new("/dev/null"))?;
         let start = Instant::now();
-        cmd.arg("-lc")
+        job.command
+            .arg("-lc")
             .arg(&args.command)
             .current_dir(self.workdir)
             .env_clear()
             .envs(env)
             .env("FREEHAND_SESSION", self.session)
-            .stdin(Stdio::null())
             .stdout(file.try_clone()?)
             .stderr(file.try_clone()?);
-        let (status, killed) = run_job(&mut cmd, Duration::from_secs(timeout), cancel).await?;
+        let (status, killed) = job.run(Duration::from_secs(timeout), cancel).await?;
         if cancel.is_cancelled() {
             return Err(ShellError::Cancelled);
         }

@@ -100,6 +100,20 @@ async fn preserves_raw_bytes_and_truncates_by_unicode_scalar() {
 }
 
 #[tokio::test]
+async fn launched_program_does_not_inherit_unrelated_children() {
+    let work = tempdir().unwrap();
+    let shell = shell(work.path(), work.path());
+    // Programs that call wait(2) until ECHILD must not wait for Freehand.
+    // Use shell builtins so the probe itself creates no child process.
+    let cmd = args(r#"read -r children </proc/self/task/$$/children || :; [[ -z "$children" ]]"#);
+    let out = shell
+        .run(&cmd, &shell.out_path(1, 1), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 0, "{}", out.result);
+}
+
+#[tokio::test]
 async fn timeout_kills_the_process_group() {
     let work = tempdir().unwrap();
     let shell = shell(work.path(), work.path());
