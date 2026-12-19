@@ -148,7 +148,7 @@ impl Issuer {
             json!({"models":[
                 {"slug":"other-model","visibility":"list"},
                 {"slug":"gpt-6.3-astra","visibility":"list","display_name":"ChatGPT fixture",
-                 "service_tiers":tiers}
+                 "service_tiers":tiers,"context_window":128000}
             ]}),
         )
         .await

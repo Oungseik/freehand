@@ -67,6 +67,15 @@ impl Session {
         Ok(path)
     }
 
+    pub(super) fn archived_items(&self, name: &str) -> Result<Vec<Value>> {
+        let bytes = fs::read(self.archive_path(name)?)?;
+        ensure!(
+            name.ends_with(&digest(&bytes)),
+            "Damaged transcript archive"
+        );
+        parse_items(&bytes)
+    }
+
     fn archive_path(&self, name: &str) -> Result<PathBuf> {
         ensure!(valid_id(name), "Invalid transcript archive");
         let dir = self.path.join("log/outputs");
@@ -144,12 +153,7 @@ impl Session {
                 "The transcript has unsent edits. Resolve them before rewinding."
             );
             if let Some(name) = &point.archive {
-                let bytes = fs::read(self.archive_path(name)?)?;
-                ensure!(
-                    name.ends_with(&digest(&bytes)),
-                    "Damaged transcript archive"
-                );
-                next.items = parse_items(&bytes)?;
+                next.items = self.archived_items(name)?;
             }
             ensure!(
                 point.items <= next.items.len(),

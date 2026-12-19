@@ -171,6 +171,7 @@ async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
     let next = socket.request().await?;
     let input = next["input"].to_string();
     assert!(input.contains("Next user turn") && !input.contains("First user turn"));
+    assert!(input.contains("context 500 / 128,000 tokens"), "{input}");
     socket.answer("Continued").await?;
     tty.expect(&["Continued", "Ask anything"])?;
     tty.quit().await
@@ -519,6 +520,11 @@ async fn refresh_and_resume(sandbox: &Sandbox, issuer: &mut Issuer) -> Result<()
             .contains("fixture-result")
     );
     assert!(!next["input"].to_string().contains("opaque"));
+    assert!(
+        next["input"]
+            .to_string()
+            .contains("context 500 / 80,000 tokens")
+    );
     assert!(items.iter().all(|i| i.get("id").is_none()));
     socket.answer("Completed").await?;
     let (out, err) = finish(child, true).await?;
@@ -569,6 +575,16 @@ async fn chatgpt_plan_login_websocket_and_logout() -> Result<()> {
     Responses::connect(&issuer).await?.check().await?;
     assert!(finish(check, true).await?.0.trim().ends_with("OK"));
     timeout(WAIT, interactive(&sandbox, &issuer)).await??;
+    // Sync with an explicit limit and no saved model. Selecting the default
+    // must not replace the user's limit with the advertised one.
+    freehand_core::Home(sandbox.home.clone()).update(|settings| {
+        settings["model"] = serde_json::Value::Null;
+        settings["context_window"] = serde_json::json!(80000);
+        Ok(())
+    })?;
+    let sync = issuer.cli(&sandbox).args(["models", "--sync"]).spawn()?;
+    issuer.catalog().await?;
+    finish(sync, true).await?;
     timeout(WAIT, refresh_and_resume(&sandbox, &mut issuer)).await??;
 
     let logout = issuer.cli(&sandbox).arg("logout").spawn()?;

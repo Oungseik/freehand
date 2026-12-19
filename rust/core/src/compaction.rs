@@ -152,7 +152,7 @@ pub fn checkpoint(s: &mut Session, prompt: &str) {
     }
 }
 
-fn context_tokens(s: &Session, prompt: &str) -> u64 {
+pub(crate) fn context_tokens(s: &Session, prompt: &str) -> u64 {
     let tools = context::tools();
     if let Some(base) = s.meter.extra.get("compaction_usage")
         && let Some(n) = base["tokens"].as_u64().filter(|n| *n > 0)
@@ -354,7 +354,6 @@ pub fn apply(s: &mut Session, plan: Plan, summary: &str) -> bool {
         return false;
     }
     s.items.splice(..plan.keep_from, [replacement]);
-    s.meter.transcript_edit_pending = true;
     s.meter.extra.remove("compaction_usage");
     true
 }
@@ -549,6 +548,7 @@ mod tests {
         let http = |status, message: &str| Error::Http {
             status,
             message: message.into(),
+            param: None,
             retry_after: None,
         };
         assert!(overflow(&http(413, "")));

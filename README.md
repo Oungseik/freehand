@@ -84,6 +84,13 @@ that produced it. If the socket drops during Bash, the command keeps running. On
 reconnection, Freehand sends the current context once, then returns to sending only
 new items with `previous_response_id`.
 
+The model can shorten or reorganize `transcript.json` with Bash during a task.
+The next request sends the edited history plus the current calls and results. If the
+service rejects the edit as invalid input, Freehand retries with the previous history,
+keeping completed tool results and new user messages. An unrelated settings error
+leaves the edit pending. A rejected automatic summary instead restores the history
+from before the summary and stops, so the same turn won't pay for another summary.
+
 When a reply breaks mid-stream, Freehand replaces the unfinished text and retries
 that model request. It never runs tools from the failed attempt or reruns completed
 commands to recover their results. A restarted reply can differ and use more plan
@@ -235,8 +242,11 @@ reduce the environment inherited by Bash.
 }
 ```
 
-Other settings include `model`, `service_tier` and `max_turns`. Astra 6.3 has no bundled
-context limit. Set `context_window` to show context usage as a percentage.
+Other settings include `model`, `service_tier` and `max_turns`. `freehand login` and
+`freehand models --sync` save a model's context limit if the account catalog provides
+one. Set `context_window` to override it. Without a known limit the footer shows
+tokens instead of a percentage. After a transcript edit, `~` marks an estimate until
+the next successful model response. Usage totals only count provider-reported tokens.
 
 Interrupted replies get up to five retries (`stream_max_retries`); the default idle
 timeout is 300000 ms (`stream_idle_timeout_ms`). WebSocket pings do not reset

@@ -52,6 +52,8 @@ pub enum Event {
         before: usize,
         after: usize,
         tail: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens_after_estimate: Option<u64>,
     },
     Retry {
         reason: String,
@@ -145,6 +147,7 @@ impl Session {
 
     fn merge_edit(&mut self, tail: Vec<Value>, run: &mut Run<'_>, trace: &mut Trace) -> Result<()> {
         let mut notice = None;
+        let mut edited = None;
         match self.read_edit() {
             Ok(Some(old)) => {
                 run.client.invalidate_context();
@@ -160,11 +163,7 @@ impl Session {
                     &self.items,
                 )?;
                 let n = tail.len();
-                (run.emit)(Event::ContextEdit {
-                    before,
-                    after,
-                    tail: n,
-                });
+                edited = Some((before, after, n));
                 let kept = if n == 0 {
                     String::new()
                 } else {
@@ -181,13 +180,29 @@ impl Session {
             }
             Ok(None) => {}
         }
-        self.items.extend(tail);
+        self.append_work(tail);
         if let Some(text) = notice {
             self.note(&text);
         }
         let mut items = std::mem::take(&mut self.items);
         images::convert(self, &mut items, false);
         self.items = items;
+        if let Some((before, after, tail)) = edited {
+            let estimate = self
+                .prompt()
+                .ok()
+                .map(|p| compaction::context_tokens(self, &p));
+            self.meter.estimated_context_tokens = estimate;
+            (run.emit)(Event::ContextEdit {
+                before,
+                after,
+                tail,
+                tokens_after_estimate: estimate,
+            });
+            (run.emit)(Event::Meter {
+                display: self.meter.display(&self.config),
+            });
+        }
         Ok(())
     }
 
@@ -229,8 +244,7 @@ impl Session {
             expanded
         };
         self.mark_prompt(snapshot);
-        self.items
-            .push(freehand_openai::user_with_images(&message, images));
+        self.append_work(vec![freehand_openai::user_with_images(&message, images)]);
         self.record(Record::User {
             text: prompt.text,
             images: prompt.images.len(),
@@ -264,7 +278,11 @@ impl Session {
                 self.note(include_str!("../data/reminder.md"));
             }
         }
-        self.meter.turn += 1;
+        self.meter.turn = self
+            .meter
+            .turn
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Turn counter overflow"))?;
         if changed {
             self.save()?;
         } else {
@@ -345,7 +363,6 @@ impl Session {
         let mut reminders = 0;
         let mut last_update = Instant::now();
         let mut refresh = false;
-        let mut compacted = false;
         let mut just_saved = false;
         loop {
             if run.cancel.is_cancelled() {
@@ -375,8 +392,8 @@ impl Session {
                 auth = auth::access_with_retry(&self.home, refresh, Some(&mut retries),
                     |p| progress(run.emit, None, p)) => auth?,
             };
-            if !compacted && !refresh {
-                compacted = self.compact(false, &access, run, trace).await?;
+            if self.meter.pending_compaction.is_none() && !refresh {
+                self.compact(false, &access, run, trace).await?;
             }
             if run.cancel.is_cancelled() {
                 return Ok(stopped());
@@ -420,8 +437,10 @@ impl Session {
                     continue;
                 }
                 Some(Err(e)) if compaction::overflow(&e) => {
-                    if !compacted && self.compact(true, &access, run, trace).await? {
-                        compacted = true;
+                    if self.meter.pending_compaction.is_some() {
+                        self.restore_compaction()?;
+                        self.save()?;
+                    } else if self.compact(true, &access, run, trace).await? {
                         continue;
                     }
                     if run.cancel.is_cancelled() {
@@ -432,8 +451,19 @@ impl Session {
                         format!("the context no longer fits the model’s window ({e})"),
                     ));
                 }
-                Some(Err(e)) if self.meter.transcript_edit_pending && rejected_edit(&e) => {
-                    self.restore()?;
+                Some(Err(e)) if self.meter.pending_compaction.is_some() && e.rejects_input() => {
+                    self.restore_compaction()?;
+                    self.save()?;
+                    // Retrying here would immediately summarize the same history again.
+                    return Ok((
+                        Status::Error,
+                        format!(
+                            "The service rejected the compacted conversation. Restored the original and stopped to avoid repeating the summary ({e})."
+                        ),
+                    ));
+                }
+                Some(Err(e)) if self.meter.transcript_edit_pending && e.rejects_input() => {
+                    self.restore_edit()?;
                     let reason = format!(
                         "[harness] the API rejected your edited transcript ({e}); the last accepted transcript was restored."
                     );
@@ -445,8 +475,7 @@ impl Session {
                 Some(reply) => reply?,
             };
             refresh = false;
-            compacted = false;
-            self.meter.transcript_edit_pending = false;
+            self.accept_context();
             self.meter.account(reply.usage);
             compaction::checkpoint(self, &prompt);
             (run.emit)(Event::Meter {
@@ -624,6 +653,7 @@ impl Session {
             return Ok(false);
         }
         let archive = self.archive("compaction", &old)?;
+        self.track_compaction(&archive)?;
         trace.edit(self.meter.turn, "compaction", &old, &self.items)?;
         self.save()?;
         (run.emit)(Event::Compaction {
@@ -732,25 +762,6 @@ impl Session {
             self.save()?;
         }
         Ok(result)
-    }
-}
-
-fn rejected_edit(e: &freehand_openai::Error) -> bool {
-    let message = e.to_string().to_lowercase();
-    match e.status() {
-        Some(400) => !message.contains("effort"),
-        Some(422) => {
-            ["input[", "input."].iter().any(|s| message.contains(s))
-                && [
-                    "missing field",
-                    "invalid type",
-                    "unknown variant",
-                    "unknown field",
-                ]
-                .iter()
-                .any(|s| message.contains(s))
-        }
-        _ => false,
     }
 }
 

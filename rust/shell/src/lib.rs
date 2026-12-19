@@ -174,7 +174,7 @@ impl Shell<'_> {
             .ok_or_else(|| io::Error::other("invalid output path"))?;
         fs::create_dir_all(parent)?;
         let mut file = NamedTempFile::new_in(parent)?
-            .persist(output)
+            .persist_noclobber(output)
             .map_err(|e| e.error)?;
         writeln!(file, "$ {}", args.command)?;
 

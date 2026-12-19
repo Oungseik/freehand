@@ -49,6 +49,14 @@ pub enum Record {
     },
 }
 
+// The original may itself contain an unvalidated edit. Keep the two rollback
+// points independent, and remember where later queued prompts begin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingCompaction {
+    archive: String,
+    compacted_len: usize,
+}
+
 #[derive(Clone)]
 pub struct Session {
     pub home: Home,
@@ -57,6 +65,8 @@ pub struct Session {
     pub config: Config,
     pub meter: Meter,
     pub items: Vec<Value>,
+    // Only populated while validating an edit; persisted in transcript.last_good.json.
+    edit_backup: Option<Vec<Value>>,
     pub history: Vec<Record>,
     pub interactive: bool,
 }
@@ -113,12 +123,31 @@ fn parse_items(bytes: &[u8]) -> Result<Vec<Value>> {
     Ok(items)
 }
 
-fn get_meter(path: &Path) -> Result<Meter> {
-    let meta = path.join(".state/meta.json");
-    if !meta.try_exists()? {
-        return Ok(Meter::default());
+fn get_meter(home: &Home, id: &str, path: &Path) -> Result<Meter> {
+    let mut data = crate::settings(&path.join(".state/meta.json"))?;
+    if data["turn"].as_u64().is_none() {
+        // A shell can create its output before the next metadata write. The
+        // request trace also covers turns without a command or a final reply.
+        let mut turn = crate::trace::last_turn(home, id)?;
+        let outputs = path.join("log/outputs");
+        if outputs.try_exists()? {
+            for entry in fs::read_dir(outputs)? {
+                let name = entry?.file_name();
+                if let Some((n, call)) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix('t'))
+                    .and_then(|s| s.strip_suffix(".txt"))
+                    .and_then(|s| s.split_once("_c"))
+                    && call.parse::<usize>().is_ok()
+                    && let Ok(n) = n.parse::<u64>()
+                {
+                    turn = turn.max(n);
+                }
+            }
+        }
+        data["turn"] = json!(turn);
     }
-    Ok(serde_json::from_value(read_json(&meta)?)?)
+    Ok(serde_json::from_value(data)?)
 }
 
 impl Home {
@@ -161,7 +190,7 @@ impl Home {
                 .unwrap_or_default()
                 .as_secs_f64();
             let title = data["title"].as_str().unwrap_or("(untitled)").to_string();
-            let Ok(meter) = get_meter(&path) else {
+            let Ok(meter) = get_meter(self, id, &path) else {
                 continue;
             };
             if meter.turn == 0 && !path.join("transcript.json").exists() && data["title"].is_null()
@@ -259,6 +288,7 @@ impl Session {
             id,
             config,
             items: vec![],
+            edit_backup: None,
             history: vec![],
             meter: Meter::default(),
             interactive,
@@ -279,6 +309,7 @@ impl Session {
             config,
             meter: Meter::default(),
             items: vec![],
+            edit_backup: None,
             history: vec![],
             interactive,
         };
@@ -286,23 +317,43 @@ impl Session {
         Ok(s)
     }
     pub(crate) fn reload(&mut self) -> Result<()> {
-        self.meter = get_meter(&self.path)?;
+        self.meter = get_meter(&self.home, &self.id, &self.path)?;
         let transcript = self.path.join("transcript.json");
-        if transcript.try_exists()? {
-            let bytes = fs::read(&transcript)?;
-            if self.meter.transcript_sha.is_empty() || digest(&bytes) == self.meter.transcript_sha {
-                self.items = parse_items(&bytes)?;
-            } else {
-                // The engine compares the externally edited file to this saved prefix.
-                let good = self.path.join(".state/transcript.last_good.json");
-                self.items = if good.try_exists()? {
-                    parse_items(&fs::read(good)?)?
-                } else {
-                    parse_items(&bytes)?
-                };
-            }
-        }
         let history = self.path.join("messages.jsonl");
+        let good = self.path.join(".state/transcript.last_good.json");
+        let active = transcript
+            .try_exists()?
+            .then(|| fs::read(&transcript))
+            .transpose()?;
+        self.items = match active {
+            Some(bytes) if digest(&bytes) == self.meter.transcript_sha => parse_items(&bytes)?,
+            _ if good.try_exists()? => {
+                // Use the saved prefix for comparison, even if metadata was lost.
+                // read_edit will validate any difference in the editable file.
+                let bytes = fs::read(&good)?;
+                // The restored prefix is not a pending edit or a summary. In
+                // particular, a summary's tail offset doesn't apply to it.
+                self.accept_context();
+                self.meter.transcript_sha = digest(&bytes);
+                parse_items(&bytes)?
+            }
+            Some(bytes) => {
+                self.meter.transcript_sha = digest(&bytes);
+                parse_items(&bytes)?
+            }
+            None => {
+                ensure!(
+                    !history.try_exists()? && self.meter.transcript_sha.is_empty(),
+                    "Missing session transcript and recovery copy"
+                );
+                Vec::new()
+            }
+        };
+        self.edit_backup = if self.meter.transcript_edit_pending {
+            Some(parse_items(&fs::read(&good)?)?)
+        } else {
+            None
+        };
         self.history = if history.try_exists()? {
             let mut reader = BufReader::new(File::open(history)?);
             let mut line = String::new();
@@ -434,7 +485,7 @@ impl Session {
             writeln!(messages, "{}", serde_json::to_string(record)?)?;
         }
         self.meter.status = "idle".into();
-        self.meter.transcript_edit_pending = false;
+        self.accept_context();
         self.meter.finish_summary = None;
         self.save()?;
         write(&self.path.join("messages.jsonl"), &messages)
@@ -467,7 +518,12 @@ impl Session {
             write(&path, &data)
         };
         persist("transcript.json")?;
-        if !self.meter.transcript_edit_pending {
+        if let Some(items) = &self.edit_backup {
+            save(
+                &self.path.join(".state/transcript.last_good.json"),
+                &Transcript { items },
+            )?;
+        } else if self.meter.pending_compaction.is_none() {
             persist(".state/transcript.last_good.json")?;
         }
         self.meter.transcript_sha = sha;
@@ -478,12 +534,58 @@ impl Session {
         save(&self.path.join(".state/meta.json"), &self.meter)
     }
 
-    pub(crate) fn restore(&mut self) -> Result<()> {
-        let replacement = parse_items(&fs::read(
-            self.path.join(".state/transcript.last_good.json"),
-        )?)?;
-        self.replace_items(replacement)?;
+    // New user input and completed responses are not part of the rewrite.
+    // Keep the native items (including images and call IDs), not display records.
+    pub(crate) fn append_work(&mut self, items: Vec<Value>) {
+        if let Some(backup) = &mut self.edit_backup {
+            backup.extend_from_slice(&items);
+        }
+        self.items.extend(items);
+    }
+
+    pub(crate) fn accept_context(&mut self) {
+        self.edit_backup = None;
+        self.meter.estimated_context_tokens = None;
         self.meter.transcript_edit_pending = false;
+        self.meter.pending_compaction = None;
+    }
+
+    pub(crate) fn restore_edit(&mut self) -> Result<()> {
+        let items = self
+            .edit_backup
+            .take()
+            .context("Missing transcript backup")?;
+        self.replace_items(items)?;
+        self.accept_context();
+        Ok(())
+    }
+
+    pub(crate) fn track_compaction(&mut self, archive: &Path) -> Result<()> {
+        self.meter.pending_compaction = Some(PendingCompaction {
+            archive: archive
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .context("Invalid archive name")?
+                .into(),
+            compacted_len: self.items.len(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn restore_compaction(&mut self) -> Result<()> {
+        let pending = self
+            .meter
+            .pending_compaction
+            .as_ref()
+            .context("Missing compaction backup")?;
+        let mut items = self.archived_items(&pending.archive)?;
+        items.extend_from_slice(
+            self.items
+                .get(pending.compacted_len..)
+                .context("Missing compacted prefix")?,
+        );
+        self.replace_items(items)?;
+        self.meter.pending_compaction = None;
         Ok(())
     }
 
@@ -498,6 +600,10 @@ impl Session {
         }
         let replacement = parse_items(&bytes)?;
         let before = self.replace_items(replacement)?;
+        if self.edit_backup.is_none() {
+            self.edit_backup = Some(before.clone());
+        }
+        self.meter.pending_compaction = None;
         self.meter.transcript_edits += 1;
         self.meter.transcript_edit_pending = true;
         Ok(Some(before))

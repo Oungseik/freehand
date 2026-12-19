@@ -80,6 +80,10 @@ fn model_option<'a>(settings: &'a Value, model: &str, key: &str) -> Option<&'a V
     settings["model_options"][model]
         .get(key)
         .or_else(|| settings.get(key))
+        .or_else(|| match key {
+            "context_window" => settings["catalog_context_windows"].get(model),
+            _ => None,
+        })
 }
 
 impl Config {
@@ -149,12 +153,12 @@ impl Config {
                 self.api.extra.remove(key);
             }
         };
-        // Use the latest speed preference even on resume.
+        // Use the latest speed preference and account limit even on resume.
         load("service_tier");
+        self.context_window =
+            model_option(settings, model, "context_window").and_then(Value::as_u64);
         if self.api.model != model {
             load("image_max_bytes");
-            self.context_window =
-                model_option(settings, model, "context_window").and_then(Value::as_u64);
             self.api.model = model.into();
         }
         Ok(())

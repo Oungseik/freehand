@@ -72,6 +72,23 @@ fn rows<T: DeserializeOwned>(path: &Path, mut handle: impl FnMut(T) -> Result<()
     Ok(())
 }
 
+pub(crate) fn last_turn(home: &Home, id: &str) -> Result<u64> {
+    if !home.0.join("trace").join(id).try_exists()? {
+        return Ok(0);
+    }
+    let mut turn = 0;
+    rows(
+        &trace_dir(home, id, false)?.join("requests.jsonl"),
+        |row: Value| {
+            if let Some(n) = row["turn"].as_u64() {
+                turn = turn.max(n);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(turn)
+}
+
 fn appender(path: &Path) -> Result<File> {
     let mut file = File::options()
         .append(true)

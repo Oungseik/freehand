@@ -14,6 +14,9 @@ pub struct Meter {
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub last_context_tokens: u64,
+    // Display only. Never charge an estimate or use it as a usage checkpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) estimated_context_tokens: Option<u64>,
     pub t0: f64,
     pub status: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -21,6 +24,8 @@ pub struct Meter {
     pub transcript_sha: String,
     pub transcript_edits: u64,
     pub transcript_edit_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_compaction: Option<crate::session::PendingCompaction>,
     pub finish_summary: Option<String>,
     #[serde(flatten)]
     pub(crate) extra: serde_json::Map<String, Value>,
@@ -39,12 +44,14 @@ impl Default for Meter {
             cached_tokens: 0,
             output_tokens: 0,
             last_context_tokens: 0,
+            estimated_context_tokens: None,
             t0: now(),
             status: "idle".into(),
             rewind: Vec::new(),
             transcript_sha: String::new(),
             transcript_edits: 0,
             transcript_edit_pending: false,
+            pending_compaction: None,
             finish_summary: None,
             extra: serde_json::Map::new(),
         }
@@ -78,16 +85,21 @@ impl Meter {
         })
     }
 
-    pub fn display(&self, cfg: &Config) -> String {
-        let context = match cfg.context_window.filter(|n| *n > 0) {
-            Some(n) => format!(
-                "{:.0}% context",
-                self.last_context_tokens as f64 * 100. / n as f64
-            ),
-            None => format!("{} context", grouped(self.last_context_tokens)),
+    fn context(&self, window: Option<u64>) -> String {
+        let (prefix, tokens) = match self.estimated_context_tokens {
+            Some(n) => ("~", n),
+            None => ("", self.last_context_tokens),
         };
+        match window.filter(|n| *n > 0) {
+            Some(n) => format!("{prefix}{:.0}%", tokens as f64 * 100. / n as f64),
+            None => format!("{prefix}{}", grouped(tokens)),
+        }
+    }
+
+    pub fn display(&self, cfg: &Config) -> String {
+        let context = self.context(cfg.context_window);
         format!(
-            "{context}  ·  {} in  {} out  ·  ChatGPT plan",
+            "{context} context  ·  {} in  {} out  ·  ChatGPT plan",
             grouped(self.input_tokens),
             grouped(self.output_tokens)
         )
@@ -100,7 +112,7 @@ impl Meter {
         format!(
             "[harness] turn {} | context {}{window} tokens | total in {} (cached {}) out {} | ChatGPT plan | {:.1} min elapsed",
             self.turn,
-            grouped(self.last_context_tokens),
+            self.context(None),
             grouped(self.input_tokens),
             grouped(self.cached_tokens),
             grouped(self.output_tokens),

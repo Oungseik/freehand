@@ -24,6 +24,7 @@ pub enum Error {
     Http {
         status: u16,
         message: String,
+        param: Option<String>,
         retry_after: Option<Duration>,
     },
     #[error("{0}")]
@@ -49,6 +50,39 @@ impl Error {
             Self::PlanLimit => Some(429),
             _ => None,
         }
+    }
+
+    /// A bad request can also be a bad model, tool schema or plan setting.
+    /// Only a diagnostic about the input history justifies changing that history.
+    pub fn rejects_input(&self) -> bool {
+        let Self::Http {
+            status: 400 | 422,
+            param,
+            message,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if let Some(field) = param {
+            return field == "input" || field.starts_with("input[") || field.starts_with("input.");
+        }
+        let text = message.to_ascii_lowercase();
+        text.contains("no tool call found for function call output")
+            || text.contains("no tool output found for function call")
+            || text.contains("invalid_encrypted_content")
+            || (text.contains("input[") || text.contains("input."))
+                && [
+                    "missing field",
+                    "invalid type",
+                    "unknown variant",
+                    "unknown field",
+                    "invalid value",
+                    "missing required parameter",
+                    "unsupported value",
+                ]
+                .iter()
+                .any(|reason| text.contains(reason))
     }
 
     pub(crate) fn reported(body: &Value, status: Option<u16>) -> Self {
@@ -88,15 +122,25 @@ impl Error {
             | "token_expired"
             | "invalid_token"
             | "subscription_sharing_invalid_user" => Some(401),
-            "invalid_request_error" | "context_length_exceeded" => Some(400),
+            "invalid_request_error"
+            | "validation_error"
+            | "invalid_encrypted_content"
+            | "context_length_exceeded" => Some(400),
             "rate_limit_exceeded" => Some(429),
             "server_error" | "subscription_sharing_usage_unavailable" => Some(503),
+            // response.failed can carry only a typed error, with neither an
+            // HTTP status nor a specific error code.
+            _ if err["type"] == "invalid_request_error" => Some(400),
             _ => None,
         });
         match status {
             Some(status) => Self::Http {
                 status,
                 message,
+                param: err["param"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned),
                 retry_after: None,
             },
             None => Self::Model(message),
@@ -129,6 +173,7 @@ impl Error {
                     Self::Http {
                         status,
                         message: "Responses WebSocket upgrade failed".into(),
+                        param: None,
                         retry_after: None,
                     }
                 };

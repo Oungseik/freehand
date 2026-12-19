@@ -334,7 +334,18 @@ fn shell_edits_context_and_resume_keeps_the_unedited_history() {
             .unwrap()
             .starts_with("alpha\n[exit 0,")
     );
-    assert!(req[1]["input"].to_string().contains("[harness] turn 1"));
+    // Only the edited turn should show an estimate. Usage above is still the
+    // provider's actual token count, and the following turn has exact usage.
+    assert!(
+        req[1]["input"]
+            .to_string()
+            .contains("[harness] turn 1 | context ~")
+    );
+    assert!(
+        req[2]["input"]
+            .to_string()
+            .contains("[harness] turn 2 | context 123 tokens")
+    );
     assert!(req[2]["input"].to_string().contains("next request"));
     assert!(!req[3]["input"].to_string().contains("local-canary"));
 
@@ -456,7 +467,7 @@ fn rejected_edit_restores_a_known_good_transcript() {
     let sandbox = Sandbox::new();
     let (url, worker) = server(vec![
         bash(
-            r#"echo '[{"role":"user","content":"edited bad message"}]' > "$FREEHAND_SESSION/transcript.json""#,
+            r#"echo run >> counter; echo '[{"role":"user","content":"edited bad message"}]' > "$FREEHAND_SESSION/transcript.json"; cat counter"#,
         ),
         (
             422,
@@ -470,7 +481,26 @@ fn rejected_edit_restores_a_known_good_transcript() {
     assert_eq!(events.last().unwrap()["summary"], "recovered");
     let req = worker.join().unwrap();
     assert!(req[1]["input"].to_string().contains("edited bad message"));
-    assert!(!req[2]["input"].to_string().contains("edited bad message"));
+    let restored = req[2]["input"].as_array().unwrap();
+    assert!(
+        !restored
+            .iter()
+            .any(|item| item["content"] == "edited bad message")
+    );
+    assert_eq!(restored[1]["type"], "function_call");
+    assert_eq!(restored[1]["call_id"], "call-1");
+    assert_eq!(restored[2]["type"], "function_call_output");
+    assert_eq!(restored[2]["call_id"], "call-1");
+    assert!(
+        restored[2]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("run\n[exit 0,")
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join("counter")).unwrap(),
+        "run\n"
+    );
     assert!(req[2]["input"].to_string().contains("original message"));
     let id = events[0]["id"].as_str().unwrap();
     sandbox.run(&["trace", id, "--verify"]);
@@ -490,6 +520,182 @@ fn rejected_edit_restores_a_known_good_transcript() {
     );
     sandbox.run(&["gc", "--days", "0"]);
     assert_eq!(sandbox.home.join("trash").read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn rejected_edit_keeps_the_follow_up_that_triggered_validation() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![
+        reply("first answer"),
+        (
+            0,
+            json!([{"type":"response.failed","response":{"error":{
+                "type":"invalid_request_error","param":"input[0].content","message":"Invalid value"
+            }}}]),
+        ),
+        reply("recovered"),
+    ]);
+    s.configure(&url, json!({"unbounded_connection_retries":false}));
+    let first = json_lines(&s.run(&["-p", "original task", "--json"]));
+    let dir = PathBuf::from(first[0]["path"].as_str().unwrap());
+    fs::write(
+        dir.join("transcript.json"),
+        r#"[{"role":"user","content":42}]"#,
+    )
+    .unwrap();
+    s.run(&["-c", "-p", "new instruction"]);
+    let requests = worker.join().unwrap();
+    assert_eq!(requests[1]["input"][0]["content"], 42);
+    let restored = requests[2]["input"].to_string();
+    assert!(restored.contains("first answer"));
+    assert_eq!(restored.matches("new instruction").count(), 1);
+}
+
+#[test]
+fn configuration_failure_leaves_an_edit_pending_across_resume() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![
+        bash(
+            r#"echo '[{"role":"user","content":"new context"}]' > "$FREEHAND_SESSION/transcript.json"; printf recorded"#,
+        ),
+        (
+            400,
+            json!({"error":{"code":"invalid_request_error","param":"service_tier","message":"Unsupported setting"}}),
+        ),
+    ]);
+    s.configure(&url, json!({"unbounded_connection_retries":false}));
+    let out = s
+        .cmd()
+        .args(["-p", "original task", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    worker.join().unwrap();
+    let events = json_lines(&out);
+    assert!(
+        events.last().unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported setting")
+    );
+    let (url, worker) = server(vec![
+        (
+            400,
+            json!({"error":{"message":"No tool call found for function call output with call_id call_x"}}),
+        ),
+        reply("recovered"),
+    ]);
+    s.configure(&url, json!({}));
+    s.run(&["-c", "-p", "try again"]);
+    let requests = worker.join().unwrap();
+    assert_eq!(requests[0]["input"][0]["content"], "new context");
+    let restored = requests[1]["input"].to_string();
+    assert!(restored.contains("original task") && restored.contains("try again"));
+    assert!(
+        requests[1]["input"][2]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("recorded")
+    );
+}
+
+#[test]
+fn rejected_compaction_restores_the_pending_edit_and_stops() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![
+        reply("first answer"),
+        reply("concise checkpoint"),
+        (
+            400,
+            json!({"error":{"param":"input[0]","message":"Invalid message"}}),
+        ),
+    ]);
+    s.configure(&url, json!({"unbounded_connection_retries":false,"compaction":{"enabled":true,"threshold_tokens":1,"keep_recent_tokens":0}}));
+    let first = json_lines(&s.run(&["-p", "original task", "--json"]));
+    let dir = PathBuf::from(first[0]["path"].as_str().unwrap());
+    let edit = "pending edit ".repeat(100);
+    fs::write(
+        dir.join("transcript.json"),
+        json!([{"role":"user","content":edit}]).to_string(),
+    )
+    .unwrap();
+    let out = s
+        .cmd()
+        .args(["-c", "-p", "continue work", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let requests = worker.join().unwrap();
+    assert!(requests[2]["input"].to_string().contains("<summary>"));
+    let restored = freehand_core::read_json(&dir.join("transcript.json")).unwrap();
+    assert_eq!(restored["items"][0]["content"], edit);
+    assert!(restored.to_string().contains("continue work"));
+    let events = json_lines(&out);
+    assert!(
+        events.last().unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .contains("compacted")
+    );
+    assert_eq!(events.last().unwrap()["usage"]["model_calls"], 2);
+    assert!(!events.iter().any(|event| event["type"] == "retry"));
+}
+
+#[test]
+fn overflow_after_resuming_an_unvalidated_summary_restores_later_input() {
+    let s = Sandbox::new();
+    let overflow = (400, json!({"error":{"code":"context_length_exceeded"}}));
+    let (url, worker) = server(vec![
+        reply("first answer"),
+        overflow.clone(),
+        reply("checkpoint"),
+        overflow,
+    ]);
+    // End the submission after generating the summary but before using it.
+    s.configure(&url, json!({"max_turns":1,"unbounded_connection_retries":false,"compaction":{"keep_recent_tokens":0}}));
+    s.run(&["-p", "original task"]);
+    let paused = json_lines(&s.run(&["-c", "-p", "continue work", "--json"]));
+    assert_eq!(paused.last().unwrap()["status"], "stopped_max_turns");
+    let out = s
+        .cmd()
+        .args(["-c", "-p", "new instruction", "--json"])
+        .output()
+        .unwrap();
+    let requests = worker.join().unwrap();
+    assert!(requests[3]["input"].to_string().contains("<summary>"));
+    assert_eq!(json_lines(&out).last().unwrap()["status"], "context_full");
+    let dir = PathBuf::from(paused[0]["path"].as_str().unwrap());
+    let restored = freehand_core::read_json(&dir.join("transcript.json")).unwrap();
+    let items = restored["items"].as_array().unwrap();
+    let original = requests[1]["input"].as_array().unwrap();
+    assert_eq!(items.len(), original.len() + 1);
+    assert_eq!(&items[..original.len()], original);
+    assert_eq!(
+        items.last().unwrap()["content"][0]["text"],
+        "new instruction"
+    );
+}
+
+#[test]
+fn missing_metadata_recovers_turns_and_preserves_command_logs() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![
+        bash("printf before"),
+        reply("finished"),
+        bash("printf after"),
+        reply("done"),
+    ]);
+    s.configure(&url, json!({}));
+    let first = json_lines(&s.run(&["-p", "original task", "--json"]));
+    let dir = PathBuf::from(first[0]["path"].as_str().unwrap());
+    let log = dir.join("log/outputs/t001_c1.txt");
+    let original = fs::read(&log).unwrap();
+    fs::remove_file(dir.join(".state/meta.json")).unwrap();
+    s.run(&["-c", "-p", "continue work"]);
+    let requests = worker.join().unwrap();
+    assert!(requests[2]["input"].to_string().contains("finished"));
+    assert_eq!(fs::read(log).unwrap(), original);
+    assert!(dir.join("log/outputs/t003_c1.txt").is_file());
 }
 
 #[test]
@@ -596,6 +802,7 @@ fn compaction_uses_a_tool_free_request_and_archives_history() {
 fn model_can_attach_a_local_image_then_remove_the_original() {
     let sandbox = Sandbox::new();
     let (url, worker) = server(vec![
+        bash("printf discarded-output"),
         bash(
             r#"printf '\211PNG\r\n\032\n' > local.png; echo '[{"role":"user","content":[{"type":"input_image","image_url":"local.png"}]}]' > "$FREEHAND_SESSION/transcript.json""#,
         ),
@@ -606,14 +813,26 @@ fn model_can_attach_a_local_image_then_remove_the_original() {
     sandbox.configure(&url, json!({"stream_max_retries": 1}));
     let events = json_lines(&sandbox.run(&["-p", "inspect local.png", "--json"]));
     let requests = worker.join().unwrap();
-    let url = &requests[1]["input"][0]["content"][0]["image_url"];
-    assert!(url.as_str().unwrap().starts_with("data:image/png;base64,"));
-    assert_eq!(requests[2]["previous_response_id"], "resp_2");
-    // An existing prefix needs no local file. A new socket must check the blob again.
-    assert!(!requests[2]["input"].to_string().contains("data:image/png"));
-    assert!(requests[3].get("previous_response_id").is_none());
+    // Prune after a successful delta. Start a new chain, then resume deltas
+    // from that response. Reconnecting must not bring back pruned results.
+    assert_eq!(requests[1]["previous_response_id"], "resp_1");
     assert!(
-        requests[3]["input"][0]["content"][0]["text"]
+        requests[1]["input"]
+            .to_string()
+            .contains("discarded-output")
+    );
+    assert!(requests[2].get("previous_response_id").is_none());
+    for frame in &requests[2..] {
+        assert!(!frame["input"].to_string().contains("discarded-output"));
+    }
+    let url = &requests[2]["input"][0]["content"][0]["image_url"];
+    assert!(url.as_str().unwrap().starts_with("data:image/png;base64,"));
+    assert_eq!(requests[3]["previous_response_id"], "resp_3");
+    // An existing prefix needs no local file. A new socket must check the blob again.
+    assert!(!requests[3]["input"].to_string().contains("data:image/png"));
+    assert!(requests[4].get("previous_response_id").is_none());
+    assert!(
+        requests[4]["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("image not sent")

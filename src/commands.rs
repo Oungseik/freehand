@@ -30,22 +30,14 @@ async fn login(home: &Home, options: Login) -> Result<()> {
     let choices = match model_catalog::fetch(home).await {
         Ok(models) => models,
         Err(e) => {
-            eprintln!("Could not load ChatGPT models. Retry with `freehand models`. {e}");
-            return Ok(());
+            eprintln!("Could not load ChatGPT models. Retry with `freehand models --sync`. {e}");
+            Vec::new()
         }
     };
     home.update(|v| {
-        let selected = choices
-            .iter()
-            .find(|m| v["model"] == m.id)
-            .unwrap_or(&choices[0]);
-        println!("ChatGPT model · {} ({})", selected.label, selected.id);
         v["auth"] = json!("chatgpt");
-        if v["model"] != selected.id {
-            v["model"] = json!(selected.id);
-            v.as_object_mut()
-                .context("Expected a settings object")?
-                .remove("context_window");
+        if let Some(selected) = model_catalog::sync(v, &choices) {
+            println!("ChatGPT model · {} ({})", selected.label, selected.id);
         }
         Ok(())
     })
@@ -81,12 +73,7 @@ async fn models(home: &Home, sync: bool) -> Result<()> {
     }
     if sync {
         home.update(|v| {
-            if !models.iter().any(|m| v["model"] == m.id) {
-                v["model"] = json!(models[0].id);
-                v.as_object_mut()
-                    .context("Expected settings object")?
-                    .remove("context_window");
-            }
+            model_catalog::sync(v, &models);
             Ok(())
         })?;
     }

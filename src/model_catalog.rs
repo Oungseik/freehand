@@ -8,6 +8,7 @@ pub struct Model {
     pub id: String,
     pub label: String,
     pub supports_fast: bool,
+    context_window: Option<u64>,
 }
 
 fn parse(data: &Value) -> Result<Vec<Model>> {
@@ -25,6 +26,7 @@ fn parse(data: &Value) -> Result<Vec<Model>> {
         {
             choices.push(Model {
                 id: id.into(),
+                context_window: row["context_window"].as_u64().filter(|n| *n > 0),
                 supports_fast: row["service_tiers"].as_array().is_some_and(|tiers| {
                     tiers
                         .iter()
@@ -45,6 +47,22 @@ fn parse(data: &Value) -> Result<Vec<Model>> {
         SUPPORTED_MODELS.join(", ")
     );
     Ok(choices)
+}
+
+// Only sync and login update the cache. Keep it separate from user overrides
+// and replace it rather than carrying a limit over to another account.
+pub fn sync<'a>(settings: &mut Value, models: &'a [Model]) -> Option<&'a Model> {
+    settings["catalog_context_windows"] = models
+        .iter()
+        .filter_map(|m| m.context_window.map(|n| (m.id.clone(), Value::from(n))))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let selected = models
+        .iter()
+        .find(|m| settings["model"] == m.id)
+        .or_else(|| models.first())?;
+    settings["model"] = Value::String(selected.id.clone());
+    Some(selected)
 }
 
 pub async fn fetch(home: &Home) -> Result<Vec<Model>> {
