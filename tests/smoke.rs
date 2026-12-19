@@ -174,7 +174,25 @@ async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
     assert!(input.contains("context 500 / 128,000 tokens"), "{input}");
     socket.answer("Continued").await?;
     tty.expect(&["Continued", "Ask anything"])?;
-    tty.quit().await
+    tty.quit().await?;
+
+    // A script continuing a terminal session needs only executable arguments.
+    let child = issuer
+        .cli(sandbox)
+        .args(["-c", "-p", "Script follow-up"])
+        .spawn()?;
+    let mut resumed = Responses::connect(issuer).await?;
+    let request = resumed.request().await?;
+    assert!(request["input"].to_string().contains("First user turn"));
+    let bash = &request["tools"][0]["tools"][0];
+    assert!(bash["description"].as_str().unwrap().contains("bash -lc"));
+    let params = &bash["parameters"];
+    assert_eq!(params["required"], serde_json::json!(["command"]));
+    assert!(params["properties"].get("description").is_none());
+    assert_eq!(params["properties"]["timeout_s"]["type"], "integer");
+    resumed.answer("Script reply").await?;
+    assert_eq!(finish(child, true).await?.0.trim(), "Script reply");
+    Ok(())
 }
 
 fn clipboard_terminal(
@@ -576,6 +594,27 @@ async fn refresh_and_resume(sandbox: &Sandbox, issuer: &mut Issuer) -> Result<()
     assert!(items.iter().all(|i| i.get("id").is_none()));
     resumed.answer("Resumed").await?;
     assert_eq!(finish(child, true).await?.0.trim(), "Resumed");
+
+    // Conversely, a person continuing a script should see Bash descriptions.
+    let mut cmd = issuer.cli(sandbox);
+    cmd.arg("-c");
+    let mut tty = terminal::Terminal::start(cmd, 100, 30)?;
+    tty.expect(&["Resumed", "Ask anything"])?;
+    tty.send("Terminal follow-up\r")?;
+    let mut terminal = Responses::connect(issuer).await?;
+    let request = terminal.request().await?;
+    let params = &request["tools"][0]["tools"][0]["parameters"];
+    assert_eq!(params["properties"]["description"]["type"], "string");
+    assert!(
+        params["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "description")
+    );
+    terminal.answer("Terminal reply").await?;
+    tty.expect(&["Terminal reply", "Ask anything"])?;
+    tty.quit().await?;
     check_files(&sandbox.home.join("trace"))?;
     check_files(&sandbox.home.join("sessions"))
 }

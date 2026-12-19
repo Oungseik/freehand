@@ -1,7 +1,7 @@
 # Linux CLI migration
 
 The executable and four library crates run independently of Microsoft FreeHand. The
-workspace uses the original prompt and Bash schema. See [decisions](DECISIONS.md), the
+workspace uses the original prompt and mode-specific Bash arguments. See [decisions](DECISIONS.md), the
 [glossary](GLOSSARY.md) and the [test commands](../README.md#development-and-compatibility).
 
 | Rust code | Responsibility | Offline checks |
@@ -14,16 +14,21 @@ workspace uses the original prompt and Bash schema. See [decisions](DECISIONS.md
 
 ## Upstream reference
 
-The reference for the Rust port is [Microsoft FreeHand commit `f0e2395`](https://github.com/microsoft/FreeHand/tree/f0e2395f46d07c3b55b51c285fd200db9df9979c)
-dated 2026-12-16. The Python package still reported `0.1.5` even though the checkout
-was 22 commits past the `v0.1.5` tag. Comparing from this commit skips changes
-already present in the reference.
+The Linux CLI has been reviewed against [Microsoft FreeHand v0.1.6 (`e4bfb39`)](https://github.com/microsoft/FreeHand/tree/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c)
+from 2026-12-19. This is an upstream comparison point, not the Rust package
+version or a claim of full feature parity. Historical research notes retain the
+revision they examined.
+
+This review covered local image completeness and replay, rejected images and
+encrypted reasoning, session locks and counter recovery, and Bash descriptions.
+The current interface determines the Bash schema and context estimate on every
+submission, including after a resume.
 
 To review new features, run these commands in the Microsoft FreeHand checkout.
 Fetching updates `origin/main` without changing the working tree.
 
 ```sh
-base=f0e2395f46d07c3b55b51c285fd200db9df9979c
+base=e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c
 git fetch origin
 git log --oneline "$base"..origin/main
 git diff --stat "$base" origin/main -- src/freehand tests
@@ -36,7 +41,7 @@ which changes to bring to the Linux CLI.
 ## Verification on Linux
 
 - The Rust suite passed, including [binary integration tests](../tests/cli.rs).
-- With rust-anything 6.1.0, [compare.sh](compare.sh) recorded the Python CLI in disposable
+- At the original `f0e2395` baseline, with rust-anything 6.1.0, [compare.sh](compare.sh) recorded the Python CLI in disposable
   homes and replayed [seven shared cases](cli-inputs.jsonl) against both executables. All seven
   matched on stdout, stderr and exit status. The cases cover the version, empty session
   and MCP lists, empty stdin and unknown sessions. The old gateway and missing-key
@@ -61,6 +66,11 @@ remain open. No Python bindings, equivalence gate or automatic cutover were appl
   for updates. The upstream self-updater is absent.
 - Only ChatGPT OAuth and the OpenAI Responses WebSocket are supported. API keys,
   other model providers, custom endpoints and HTTP inference are outside this scope.
+- Model IDs are approved manually. Account discovery supplies availability and
+  metadata only for supported models.
+- A WebSocket continuation is valid only while the local prefix and settings match.
+  Repairs start a new chain. A local tool journal preserves completed results and
+  identifies uncertain commands after a crash, without rerunning them.
 - Follow-ups wait for the next model call. Each MCP command opens its own connection.
 - The terminal supports keyboard editing, file references, clipboard images and mouse
   wheel scrolling. Vim mode and drag-to-copy are unavailable.

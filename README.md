@@ -5,8 +5,8 @@ CLI rewrite of [Microsoft FreeHand](https://github.com/microsoft/FreeHand) runs 
 agent loop in a Ratatui terminal and in scripts. The model has one tool, `bash`, and can
 edit the conversation it receives on the next call.
 
-**Upstream reference** · [`v0.1.5-22-gf0e2395`](https://github.com/microsoft/FreeHand/tree/f0e2395f46d07c3b55b51c285fd200db9df9979c)
-(2026-12-16) · [Compare with Microsoft’s main branch](https://github.com/microsoft/FreeHand/compare/f0e2395f46d07c3b55b51c285fd200db9df9979c...main)
+**Reviewed upstream** · [`v0.1.6`](https://github.com/microsoft/FreeHand/tree/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c)
+(2026-12-19) · [Compare with Microsoft’s main branch](https://github.com/microsoft/FreeHand/compare/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c...main)
 · [Feature differences](rust/MAP.md#differences-to-account-for)
 
 **Bash runs with your user permissions, without a sandbox or approval prompts.** It inherits
@@ -56,7 +56,8 @@ The [ChatGPT plan integration](https://developers.openai.com/siwc/token-sharing-
 requires an eligible account and workspace. Login verifies the ID token against OpenAI's
 signing keys and checks the account catalog. **Astra 6.3 (`gpt-6.3-astra`) is the only
 supported model.** `freehand models` and `/model` list it only if your account has
-access. If the catalog is unavailable at sign-in, retry with `freehand models`.
+access. Catalog updates cannot add models to the allowlist. If the catalog is
+unavailable at sign-in, retry with `freehand models`.
 
 Freehand uses only ChatGPT OAuth. It ignores saved API keys and key environment
 variables for model calls. `status` checks local credentials. `check` opens a real
@@ -90,6 +91,12 @@ service rejects the edit as invalid input, Freehand retries with the previous hi
 keeping completed tool results and new user messages. An unrelated settings error
 leaves the edit pending. A rejected automatic summary instead restores the history
 from before the summary and stops, so the same turn won't pay for another summary.
+
+If the service explicitly rejects an image or encrypted reasoning, Freehand archives
+that conversation under `log/outputs`, replaces rejected images with text or removes
+rejected reasoning, and retries once with the full repaired context. When the service
+provides no item index, the repair covers all parts of that kind sent in that request,
+not earlier items omitted from an incremental request.
 
 When a reply breaks mid-stream, Freehand replaces the unfinished text and retries
 that model request. It never runs tools from the failed attempt or reruns completed
@@ -157,7 +164,10 @@ Image paste uses `wl-paste` (from `wl-clipboard`) on Wayland or `xclip` on X11
 on the machine running Freehand. PNG, JPEG, WebP and GIF are supported. The
 `image_max_bytes` setting defaults to 4,000,000 bytes per image (maximum
 20,000,000). Unsent images stay in memory. Submitted images are saved with the
-session and sent with the prompt, including queued follow-ups.
+session and sent with the prompt, including queued follow-ups. Freehand checks
+local image structure before saving and replaying it, without decoding pixels.
+An incomplete clipboard image leaves the draft intact. An unreadable local image
+in the transcript becomes a text notice to the model.
 
 Fast mode uses the same model and reasoning effort but can use more of your
 ChatGPT plan allowance. `/fast` checks availability for the current model before
@@ -211,6 +221,10 @@ freehand sessions rm ID
 freehand gc --dry-run --days 30
 ```
 
+In the terminal, Freehand asks the model to describe each Bash command. In `-p`
+mode, it requests only the command and an optional timeout. This follows the
+current interface, even when continuing a session started in the other mode.
+
 Plain `-p` writes activity to stderr and the final answer to stdout. `--json` writes
 newline-delimited events. The first session event gives its ID and directory. The
 final result includes status, summary and usage. Check `status` for `stopped_max_turns`.
@@ -236,8 +250,13 @@ message history and full command logs. Trace files under `$FREEHAND_HOME/trace` 
 you reconstruct individual WebSocket requests. A continuation records its delta and
 previous response ID. They, exports and snapshots can contain sensitive
 project data, including content removed from the model's context. Treat them as private.
-Removal moves a conversation and its trace into trash. Garbage collection removes
-expired entries marked by this build.
+Removal moves a conversation and its trace into trash. It refuses a busy session,
+a symlinked lock or a nonregular lock file. Garbage collection removes expired
+entries marked by this build.
+
+If `.state/meta.json` is missing or damaged, Freehand can recover turn numbers
+from traces and command logs. Before replacing damaged metadata, it saves a copy
+as `.state/meta.damaged-<digest>.json`. Historical usage totals may be incomplete.
 
 ## Settings, skills and MCP
 

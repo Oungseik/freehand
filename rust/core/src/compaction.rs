@@ -146,14 +146,14 @@ pub fn checkpoint(s: &mut Session, prompt: &str) {
                 "tokens": s.meter.last_context_tokens,
                 "count": s.items.len(),
                 "prefix": fingerprint(&s.items),
-                "request": request(&s.config, prompt, &context::tools()),
+                "request": request(&s.config, prompt, &context::tools(s.interactive)),
             }),
         );
     }
 }
 
 pub(crate) fn context_tokens(s: &Session, prompt: &str) -> u64 {
-    let tools = context::tools();
+    let tools = context::tools(s.interactive);
     if let Some(base) = s.meter.extra.get("compaction_usage")
         && let Some(n) = base["tokens"].as_u64().filter(|n| *n > 0)
         && let Some(count) = base["count"].as_u64().and_then(|n| usize::try_from(n).ok())
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_requires_unchanged_model_prompt_and_prefix() {
+    fn checkpoint_requires_unchanged_model_prompt_tools_and_prefix() {
         let (_dir, mut s) =
             session(json!({"enabled":true,"threshold_tokens":50,"keep_recent_tokens":1}));
         s.items = vec![user(&"a".repeat(400)), user("current")];
@@ -465,6 +465,9 @@ mod tests {
         assert!(plan(&s, false).is_some());
         s.items.pop();
         assert_ne!(context_tokens(&s, "changed"), 50);
+        s.interactive = true;
+        assert_ne!(context_tokens(&s, &system), 50);
+        s.interactive = false;
         let model = std::mem::replace(&mut s.config.api.model, "different".into());
         assert_ne!(context_tokens(&s, &system), 50);
         s.config.api.model = model;

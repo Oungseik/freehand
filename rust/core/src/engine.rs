@@ -308,6 +308,9 @@ impl Session {
             anyhow::bail!(error);
         }
         ensure!(!prompt.is_empty(), "Empty message");
+        // Only the terminal accepts queued input. A session can be resumed
+        // from either interface, regardless of its creation settings.
+        self.interactive = run.incoming.is_some();
         if self.reload()? {
             (run.emit)(Event::Notice {
                 text: "Recovered session counters from local records. Historical usage totals may be incomplete.".into(),
@@ -324,7 +327,7 @@ impl Session {
         self.save()?;
         let _ = hooks::invoke(self, "on_session_start", json!({}), run.cancel).await;
         let snapshots = self.snapshots();
-        let checkpoint = if run.incoming.is_some() {
+        let checkpoint = if self.interactive {
             let store = snapshots.clone();
             match tokio::task::spawn_blocking(move || store.checkpoint()).await? {
                 Ok(cp) => Some(cp),
@@ -367,7 +370,7 @@ impl Session {
     }
 
     async fn run_loop(&mut self, run: &mut Run<'_>, trace: &mut Trace) -> Result<(Status, String)> {
-        let tools = context::tools();
+        let tools = context::tools(self.interactive);
         let start = self.meter.turn;
         let mut empty = 0;
         let mut silence = 0;
@@ -569,7 +572,7 @@ impl Session {
                     continue;
                 }
                 return Ok((
-                    if run.resumed || run.incoming.is_some() {
+                    if run.resumed || self.interactive {
                         Status::Replied
                     } else {
                         Status::Done

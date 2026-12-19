@@ -322,7 +322,7 @@ impl Project {
     }
 }
 
-pub fn tools() -> Vec<Value> {
+pub fn tools(interactive: bool) -> Vec<Value> {
     let mut tools: Vec<Value> =
         serde_json::from_str(include_str!("../data/tools.json")).expect("embedded tool schema");
     let user = env::var("USER").unwrap_or_else(|_| "the current user".into());
@@ -332,6 +332,17 @@ pub fn tools() -> Vec<Value> {
             .expect("bash description")
             .replace("{user}", &user)
     );
+    if !interactive {
+        let parameters = &mut tools[0]["parameters"];
+        parameters["properties"]
+            .as_object_mut()
+            .expect("bash parameters")
+            .remove("description");
+        parameters["required"]
+            .as_array_mut()
+            .expect("required bash parameters")
+            .retain(|field| field != "description");
+    }
     tools
 }
 
