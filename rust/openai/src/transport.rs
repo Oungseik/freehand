@@ -12,7 +12,7 @@ use tokio_tungstenite::{
     tungstenite::{self, Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-use crate::{Reply, Request, request::Baseline, stream::Stream};
+use crate::{RejectedInput, Reply, Request, request::Baseline, stream::Stream};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -25,6 +25,7 @@ pub enum Error {
         status: u16,
         message: String,
         param: Option<String>,
+        rejected: Option<RejectedInput>,
         retry_after: Option<Duration>,
     },
     #[error("{0}")]
@@ -48,6 +49,16 @@ impl Error {
         match self {
             Self::Http { status, .. } => Some(*status),
             Self::PlanLimit => Some(429),
+            _ => None,
+        }
+    }
+
+    pub fn rejected_input(&self) -> Option<&RejectedInput> {
+        match self {
+            Self::Http {
+                rejected: Some(rejection),
+                ..
+            } if !rejection.is_empty() => Some(rejection),
             _ => None,
         }
     }
@@ -99,6 +110,7 @@ impl Error {
             .as_str()
             .or_else(|| err.as_str())
             .unwrap_or("request failed");
+        let rejected = RejectedInput::classify(code, detail, err["param"].as_str());
         let message = match code {
             "previous_response_not_found" | "previous_response_id_not_found" => {
                 return Self::MissingResponse;
@@ -130,13 +142,14 @@ impl Error {
             "server_error" | "subscription_sharing_usage_unavailable" => Some(503),
             // response.failed can carry only a typed error, with neither an
             // HTTP status nor a specific error code.
-            _ if err["type"] == "invalid_request_error" => Some(400),
+            _ if err["type"] == "invalid_request_error" || rejected.is_some() => Some(400),
             _ => None,
         });
         match status {
             Some(status) => Self::Http {
                 status,
                 message,
+                rejected: rejected.filter(|_| matches!(status, 200 | 400 | 422)),
                 param: err["param"]
                     .as_str()
                     .filter(|v| !v.is_empty())
@@ -174,6 +187,7 @@ impl Error {
                         status,
                         message: "Responses WebSocket upgrade failed".into(),
                         param: None,
+                        rejected: None,
                         retry_after: None,
                     }
                 };
@@ -363,7 +377,22 @@ impl Client {
                                 .and_then(|input| input.completed(id, settings.clone(), &reply));
                             reply
                         })
-                        .map_err(|e| e.redact(request.access.bearer()));
+                        .map_err(|mut e| {
+                            if let Error::Http {
+                                rejected: Some(target),
+                                param,
+                                ..
+                            } = &mut e
+                            {
+                                target.locate(
+                                    param.as_deref(),
+                                    request.items,
+                                    c.baseline.as_ref(),
+                                    &body,
+                                );
+                            }
+                            e.redact(request.access.bearer())
+                        });
                     record(Attempt::Received(&result)).map_err(Error::Recording)?;
                     match result {
                         Ok(reply) => {

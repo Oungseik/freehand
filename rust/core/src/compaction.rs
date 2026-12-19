@@ -549,6 +549,7 @@ mod tests {
             status,
             message: message.into(),
             param: None,
+            rejected: None,
             retry_after: None,
         };
         assert!(overflow(&http(413, "")));

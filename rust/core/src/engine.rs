@@ -4,7 +4,7 @@ use crate::{
     trace::Trace, write,
 };
 use anyhow::{Result, ensure};
-use freehand_openai::{Attempt, Call, Client, Progress, Request};
+use freehand_openai::{Attempt, Call, Client, Progress, RejectedInput, Request};
 use freehand_shell::{BashArgs, Outcome, Shell};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -370,6 +370,7 @@ impl Session {
         let mut reminders = 0;
         let mut last_update = Instant::now();
         let mut refresh = false;
+        let mut repaired = false;
         let mut just_saved = false;
         loop {
             if run.cancel.is_cancelled() {
@@ -458,7 +459,10 @@ impl Session {
                         format!("the context no longer fits the model’s window ({e})"),
                     ));
                 }
-                Some(Err(e)) if self.meter.pending_compaction.is_some() && e.rejects_input() => {
+                Some(Err(e))
+                    if self.meter.pending_compaction.is_some()
+                        && (e.rejects_input() || e.rejected_input().is_some()) =>
+                {
                     self.restore_compaction()?;
                     self.save()?;
                     // Retrying here would immediately summarize the same history again.
@@ -468,6 +472,16 @@ impl Session {
                             "The service rejected the compacted conversation. Restored the original and stopped to avoid repeating the summary ({e})."
                         ),
                     ));
+                }
+                Some(Err(ref e)) if let Some(rejection) = e.rejected_input() => {
+                    if repaired || !partial.is_empty() {
+                        anyhow::bail!("{e}");
+                    }
+                    let reason = self.repair_input(rejection)?;
+                    run.client.invalidate_context();
+                    (run.emit)(Event::Retry { reason });
+                    repaired = true;
+                    continue;
                 }
                 Some(Err(e)) if self.meter.transcript_edit_pending && e.rejects_input() => {
                     self.restore_edit()?;
@@ -482,6 +496,7 @@ impl Session {
                 Some(reply) => reply?,
             };
             refresh = false;
+            repaired = false;
             let accepted_rewrite =
                 self.meter.transcript_edit_pending || self.meter.pending_compaction.is_some();
             self.accept_context();
@@ -559,6 +574,30 @@ impl Session {
                 ));
             }
         }
+    }
+
+    fn repair_input(&mut self, rejection: &RejectedInput) -> Result<String> {
+        // Preserve the unmodified conversation and rewind offsets, including
+        // any unverified edit. A repair must not discard the rest of the edit.
+        let items = std::mem::take(&mut self.items);
+        let archived = self.archive("rejected", &items);
+        self.items = items;
+        archived?;
+        let reason = match rejection {
+            RejectedInput::Images(parts) => {
+                for &(n, k) in parts {
+                    self.items[n]["content"][k] = json!({"type":"input_text", "text":
+                        "[harness] The API rejected this image. Check the file before attaching it again."});
+                }
+                format!(
+                    "Removed {} image attachment(s) rejected by the API.",
+                    parts.len()
+                )
+            }
+        };
+        self.meter.estimated_context_tokens = None;
+        self.save()?;
+        Ok(reason)
     }
 
     async fn compact(

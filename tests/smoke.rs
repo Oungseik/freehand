@@ -215,7 +215,7 @@ async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> R
     issuer.login(&sandbox, true, None).await?;
     let cmd = issuer.cli(&sandbox);
     let mut tty = clipboard_terminal(&sandbox, cmd, "WAYLAND_DISPLAY", "wl-paste")?;
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let png = sandbox::PNG;
     let other = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
     let bin = sandbox.dir.path();
     fs::write(bin.join("types"), "image/png")?;
@@ -270,6 +270,31 @@ async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> R
         .unwrap();
     assert_eq!(prompt["content"][0]["text"], "review this");
     assert_eq!(prompt["content"][1], follow["content"][2]);
+    // An incremental rejection indexes the delta, not the full transcript.
+    // The same bytes from an earlier, accepted message must stay in context.
+    let index = retried["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|v| v["role"] == "user")
+        .unwrap();
+    socket
+        .send(serde_json::json!({"type":"error", "status":400, "error":{
+            "code":"invalid_image", "param":format!("input[{index}].content[1].image_url")
+        }}))
+        .await?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let repaired = socket.request().await?;
+    let users: Vec<_> = repaired["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["role"] == "user")
+        .collect();
+    assert_eq!(users[0]["content"], *parts);
+    assert_eq!(users[1], follow);
+    assert_eq!(users.last().unwrap()["content"][0], prompt["content"][0]);
+    assert_eq!(users.last().unwrap()["content"][1]["type"], "input_text");
     socket.answer("Reviewed").await?;
     tty.expect(&["Reviewed", "Ask anything"])?;
     tty.quit().await?;
@@ -288,7 +313,7 @@ async fn x11_clipboard_failures_preserve_the_draft_and_never_save_unsent_images(
     let sandbox = Sandbox::new();
     fs::write(
         sandbox.home.join("config.json"),
-        r#"{"image_max_bytes":16}"#,
+        r#"{"image_max_bytes":68}"#,
     )?;
     let bin = sandbox.dir.path();
     let mut tty = clipboard_terminal(&sandbox, command(&sandbox), "DISPLAY", "xclip")?;
@@ -296,10 +321,13 @@ async fn x11_clipboard_failures_preserve_the_draft_and_never_save_unsent_images(
     tty.send("keep draft\x16")?;
     tty.expect(&["No supported image", "keep draft"])?;
     fs::write(bin.join("types"), "text/plain\nimage/png\n")?;
-    fs::write(bin.join("clipboard"), b"\x89PNG\r\n\x1a\n much too large")?;
+    fs::write(bin.join("clipboard"), [0; 69])?;
     tty.send("\x16")?;
     tty.expect(&["Image is too large", "keep draft"])?;
     fs::write(bin.join("clipboard"), b"\x89PNG\r\n\x1a\n")?;
+    tty.send("\x16")?;
+    tty.expect(&["Incomplete or damaged image", "keep draft"])?;
+    fs::write(bin.join("clipboard"), sandbox::png())?;
     tty.send("\x16")?;
     tty.expect(&["keep draft", "[Image #1]"])?;
     tty.send("\x03")?;

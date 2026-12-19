@@ -68,6 +68,13 @@ impl Baseline {
     }
 }
 
+fn on_wire(item: &Value) -> bool {
+    item["type"] != "reasoning"
+        || item["encrypted_content"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+}
+
 impl Request<'_> {
     pub(crate) fn settings(&self) -> Value {
         let tools = if self.tools.is_empty() {
@@ -119,9 +126,7 @@ impl Request<'_> {
         let mut input = items.to_vec();
         input.retain_mut(|item| {
             let kind = item["type"].as_str();
-            if kind == Some("reasoning")
-                && item["encrypted_content"].as_str().is_none_or(str::is_empty)
-            {
+            if !on_wire(item) {
                 return false;
             }
             if matches!(kind, Some("message" | "function_call" | "reasoning"))
@@ -137,5 +142,114 @@ impl Request<'_> {
         let reusable = self.expand_images.is_none_or(|expand| expand(&mut input));
         body["input"] = Value::Array(input);
         (body, reusable.then(|| prefix.extend(items)))
+    }
+}
+
+/// Coordinates in the local transcript, not the possibly incremental wire input.
+#[derive(Debug)]
+pub enum RejectedInput {
+    Images(Vec<(usize, usize)>),
+}
+
+impl RejectedInput {
+    pub(crate) fn classify(code: &str, detail: &str, param: Option<&str>) -> Option<Self> {
+        if let Some(p) = param.filter(|p| !p.is_empty())
+            && p != "input"
+            && !p.starts_with("input[")
+            && !p.starts_with("input.")
+        {
+            return None;
+        }
+        let text = detail.to_ascii_lowercase();
+        let text = text.trim().trim_end_matches(['.', '!']);
+        if matches!(
+            code,
+            "invalid_image"
+                | "invalid_image_format"
+                | "invalid_image_url"
+                | "invalid_image_data"
+                | "invalid_base64_image"
+                | "image_parse_error"
+                | "image_file_invalid"
+                | "invalid_image_mode"
+                | "unsupported_image_media_type"
+        ) || text.contains("input_image image_url normalization error")
+            || matches!(
+                text,
+                "invalid image" | "invalid image url" | "invalid image format"
+            )
+            || (text.contains("image data")
+                && (text.contains("invalid")
+                    || text.contains("decode")
+                    || text.contains("valid image")))
+            || (code == "invalid_request_error"
+                && matches!(
+                    text,
+                    "could not process image" | "could not process the image"
+                ))
+        {
+            return Some(Self::Images(Vec::new()));
+        }
+        None
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Images(parts) => parts.is_empty(),
+        }
+    }
+
+    // Map input[n].content[m] (or input.n.content.m) through exactly the
+    // filtering and prefix selection used to send this attempt. Without an
+    // index, limit repair to parts that actually reached the wire.
+    pub(crate) fn locate(
+        &mut self,
+        param: Option<&str>,
+        items: &[Value],
+        baseline: Option<&Baseline>,
+        body: &Value,
+    ) {
+        let mut fields = param
+            .unwrap_or("input")
+            .split(['.', '[', ']'])
+            .filter(|v| !v.is_empty())
+            .skip(1);
+        let Ok(index) = fields.next().map(str::parse::<usize>).transpose() else {
+            return;
+        };
+        let part = if fields.next() == Some("content") {
+            let Ok(n) = fields.next().map(str::parse::<usize>).transpose() else {
+                return;
+            };
+            n
+        } else {
+            None
+        };
+        let start = baseline
+            .filter(|_| body.get("previous_response_id").is_some())
+            .map_or(0, |b| b.count);
+        let local = items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter(|(_, v)| on_wire(v));
+        let wire = body["input"].as_array().expect("request input");
+        for (i, ((n, _), item)) in local.zip(wire).enumerate() {
+            if index.is_some_and(|j| j != i) {
+                continue;
+            }
+            match self {
+                Self::Images(parts) if item["role"] == "user" => {
+                    if let Some(content) = item["content"].as_array() {
+                        for (k, p) in content.iter().enumerate() {
+                            if part.is_none_or(|j| j == k) && p["type"] == "input_image" {
+                                parts.push((n, k));
+                            }
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
     }
 }

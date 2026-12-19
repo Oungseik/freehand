@@ -31,3 +31,12 @@ impl Sandbox {
         cmd
     }
 }
+
+// One complete 1x1 PNG, shared by clipboard and local-file tests.
+pub(super) const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+pub(super) fn png() -> Vec<u8> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    STANDARD.decode(PNG).unwrap()
+}

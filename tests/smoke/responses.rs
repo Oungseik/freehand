@@ -60,7 +60,7 @@ impl Responses {
         json!(format!("resp_{}", self.completed))
     }
 
-    async fn send(&mut self, event: Value) -> Result<()> {
+    pub async fn send(&mut self, event: Value) -> Result<()> {
         self.socket.send(Message::text(event.to_string())).await?;
         Ok(())
     }

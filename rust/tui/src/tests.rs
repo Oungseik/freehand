@@ -120,6 +120,14 @@ fn terminal_cursor_follows_the_insertion_point_across_reflow_and_focus_changes()
     );
 }
 
+// A 1x1 GIF with two palette entries.
+fn gif(red: u8) -> Vec<u8> {
+    let mut bytes =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;".to_vec();
+    bytes[13] = red;
+    bytes
+}
+
 #[test]
 fn keyboard_paste_history_and_drafts() {
     let mut app = demo();
@@ -134,7 +142,7 @@ fn keyboard_paste_history_and_drafts() {
         Effect::Send(Action::Submit(expected.into()))
     );
     app.paste("draft");
-    app.attach(b"GIF89a".to_vec()).unwrap();
+    app.attach(gif(0)).unwrap();
     press(&mut app, Up);
     assert_eq!(app.draft(), expected);
     assert!(!screen(&mut app, 80, 24).contains("[Image"));
@@ -151,9 +159,9 @@ fn keyboard_paste_history_and_drafts() {
 #[test]
 fn screenshots_stay_out_of_text_and_backspace_only_removes_the_last_at_the_start() {
     let mut app = demo();
-    app.attach(b"GIF89aone".to_vec()).unwrap();
+    app.attach(gif(0)).unwrap();
     app.paste("[Image #1]x");
-    app.attach(b"GIF89atwo".to_vec()).unwrap();
+    app.attach(gif(255)).unwrap();
     press(&mut app, Backspace);
     let view = screen(&mut app, 40, 10);
     assert!(
@@ -167,7 +175,7 @@ fn screenshots_stay_out_of_text_and_backspace_only_removes_the_last_at_the_start
         panic!()
     };
     assert_eq!(prompt.text, "[Image #1]");
-    let first = freehand_core::Attachment::new(b"GIF89aone".to_vec()).unwrap();
+    let first = freehand_core::Attachment::new(gif(0)).unwrap();
     assert_eq!(prompt.images, [first]);
     // History recalls exactly the typed text, never the screenshot.
     press(&mut app, Up);

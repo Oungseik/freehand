@@ -928,10 +928,16 @@ fn compaction_uses_a_tool_free_request_and_archives_history() {
 #[test]
 fn model_can_attach_a_local_image_then_remove_the_original() {
     let sandbox = Sandbox::new();
+    let png = sandbox::png();
+    fs::write(sandbox.project.join("local.png"), &png).unwrap();
+    fs::write(sandbox.project.join("partial.png"), &png[..png.len() - 12]).unwrap();
+    let mut damaged = png;
+    damaged[48] ^= 1;
+    fs::write(sandbox.project.join("damaged.png"), damaged).unwrap();
     let (url, worker) = server(vec![
         bash("printf discarded-output"),
         bash(
-            r#"printf '\211PNG\r\n\032\n' > local.png; echo '[{"role":"user","content":[{"type":"input_image","image_url":"local.png"}]}]' > "$FREEHAND_SESSION/transcript.json""#,
+            r#"echo '[{"role":"user","content":[{"type":"input_image","image_url":"local.png"},{"type":"input_image","image_url":"partial.png"},{"type":"input_image","image_url":"damaged.png"}]}]' > "$FREEHAND_SESSION/transcript.json""#,
         ),
         bash(r#"rm local.png; echo replaced > "$FREEHAND_SESSION"/image-blobs/*"#),
         (0, json!([])),
@@ -954,6 +960,11 @@ fn model_can_attach_a_local_image_then_remove_the_original() {
     }
     let url = &requests[2]["input"][0]["content"][0]["image_url"];
     assert!(url.as_str().unwrap().starts_with("data:image/png;base64,"));
+    for i in [1, 2] {
+        let part = &requests[2]["input"][0]["content"][i];
+        assert_eq!(part["type"], "input_text");
+        assert!(part["text"].as_str().unwrap().contains("image not sent"));
+    }
     assert_eq!(requests[3]["previous_response_id"], "resp_3");
     // An existing prefix needs no local file. A new socket must check the blob again.
     assert!(!requests[3]["input"].to_string().contains("data:image/png"));
@@ -966,6 +977,7 @@ fn model_can_attach_a_local_image_then_remove_the_original() {
     );
     let session = PathBuf::from(events[0]["path"].as_str().unwrap());
     let transcript = fs::read_to_string(session.join("transcript.json")).unwrap();
+    assert_eq!(session.join("image-blobs").read_dir().unwrap().count(), 1);
     assert!(transcript.contains("freehand-image:"));
     assert!(!transcript.contains("data:image/png"));
 }
@@ -1188,4 +1200,48 @@ async fn offline_wait_respects_opt_out_and_budget() {
                 .contains(expected)
         );
     }
+}
+
+#[test]
+fn invalid_image_repair_is_selective_durable_and_restarts_the_chain() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![
+        bash(
+            r#"echo '[{"role":"user","content":[{"type":"input_text","text":"keep the caption"},{"type":"input_image","image_url":"https://example.org/a.png"},{"type":"input_image","image_url":"https://example.org/b.png"}]}]' > "$FREEHAND_SESSION/transcript.json"; printf preserved"#,
+        ),
+        (
+            0,
+            json!([{"type":"response.failed","response":{"error":{"code":"invalid_image_format","param":"input[0].content[2].image_url","message":"Invalid image"}}}]),
+        ),
+        bash("printf checked"),
+        reply("fixed"),
+        (
+            0,
+            json!([{"type":"response.failed","response":{"error":{"code":"server_error","message":"Could not process image"}}}]),
+        ),
+        (422, json!({"error":{"message":"Invalid image data"}})),
+        reply("resumed"),
+    ]);
+    s.configure(&url, json!({}));
+    let events = json_lines(&s.run(&["-p", "inspect", "--json"]));
+    let failed = s.cmd().args(["-c", "-p", "transient"]).output().unwrap();
+    assert!(!failed.status.success());
+    s.run(&["-c", "-p", "try again"]);
+    let req = worker.join().unwrap();
+    assert_eq!(req[1]["input"][0]["content"][2]["type"], "input_image");
+    assert!(req[2].get("previous_response_id").is_none());
+    let parts = &req[2]["input"][0]["content"];
+    assert_eq!(parts[0]["text"], "keep the caption");
+    assert_eq!(parts[1]["image_url"], "https://example.org/a.png");
+    assert_eq!(parts[2]["type"], "input_text");
+    assert!(parts[2]["text"].as_str().unwrap().contains("rejected"));
+    assert_eq!(req[2]["input"][1], req[1]["input"][1]);
+    assert_eq!(req[2]["input"][2], req[1]["input"][2]);
+    assert_eq!(req[3]["previous_response_id"], "resp_3");
+    for frame in &req[4..6] {
+        assert_eq!(frame["input"][0]["content"], *parts);
+    }
+    assert_eq!(req[6]["input"][0]["content"][1]["type"], "input_text");
+    assert!(req[6]["input"].to_string().contains("try again"));
+    s.run(&["trace", events[0]["id"].as_str().unwrap(), "--verify"]);
 }

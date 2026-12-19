@@ -40,14 +40,89 @@ impl Config {
     }
 }
 
+// Check framing before snapshotting or replaying bytes. Never decompress pixels.
 fn mime(bytes: &[u8]) -> Result<&'static str> {
-    match bytes {
-        [137, 80, 78, 71, 13, 10, 26, 10, ..] => Ok("image/png"),
-        [255, 216, 255, ..] => Ok("image/jpeg"),
-        data if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") => Ok("image/gif"),
-        data if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") => Ok("image/webp"),
+    let (kind, complete) = match bytes {
+        [137, 80, 78, 71, 13, 10, 26, 10, rest @ ..] => ("image/png", complete_png(rest)),
+        [255, 216, 255, ..] => {
+            let end = bytes
+                .windows(2)
+                .position(|m| m == [0xff, 0xda])
+                .and_then(|scan| bytes.get(scan + 8..));
+            (
+                "image/jpeg",
+                end.is_some_and(|b| b.windows(2).any(|m| m == [0xff, 0xd9])),
+            )
+        }
+        data if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") => {
+            let frame = data.get(13..).and_then(|d| {
+                d.iter()
+                    .position(|b| *b == 0x2c)
+                    .and_then(|i| d.get(i + 11..))
+            });
+            (
+                "image/gif",
+                frame.is_some_and(|d| d.windows(2).any(|m| m == b"\0;")),
+            )
+        }
+        data if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") => {
+            let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+            (
+                "image/webp",
+                size > 12
+                    && size <= data.len() - 8
+                    && matches!(&data[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+                    && u32::from_le_bytes(data[16..20].try_into().unwrap()) as usize <= size - 12,
+            )
+        }
         _ => bail!("Unsupported image format"),
+    };
+    ensure!(complete, "Incomplete or damaged image");
+    Ok(kind)
+}
+
+fn complete_png(mut data: &[u8]) -> bool {
+    if !data.starts_with(b"\0\0\0\rIHDR") {
+        return false;
     }
+    let mut pixels = false;
+    while data.len() >= 12 {
+        let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        if len > data.len() - 12
+            || crc32(&data[4..8 + len]).to_be_bytes() != data[8 + len..12 + len]
+        {
+            return false;
+        }
+        match &data[4..8] {
+            b"IDAT" if len > 0 => pixels = true,
+            b"IEND" => return pixels && len == 0,
+            _ => (),
+        }
+        data = &data[12 + len..];
+    }
+    false
+}
+
+// PNG's IEEE CRC-32 covers the chunk type and payload, not the length.
+fn crc32(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < table.len() {
+            let mut c = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                c = (c >> 1) ^ if c & 1 != 0 { 0xedb88320 } else { 0 };
+                bit += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    !bytes
+        .iter()
+        .fold(!0u32, |c, b| (c >> 8) ^ TABLE[(c as u8 ^ b) as usize])
 }
 
 fn snapshot(s: &Session, url: &str, expand: bool) -> Result<Option<String>> {
@@ -166,4 +241,24 @@ pub fn copy_blobs(src: &Session, dest: &Session) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn clipboard_requires_complete_jpeg_gif_and_webp_containers() {
+    // Small black pixels, encoded independently with ImageMagick.
+    for encoded in [
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==",
+        "R0lGODlhAQABAPAAAAAAAAAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==",
+        "UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAgA0JaQAA3AA/vv9UAA=",
+    ] {
+        let bytes = STANDARD.decode(encoded).unwrap();
+        for end in 0..bytes.len() {
+            assert!(
+                Attachment::new(bytes[..end].to_vec()).is_err(),
+                "accepted {end} of {} bytes",
+                bytes.len()
+            );
+        }
+        Attachment::new(bytes).unwrap();
+    }
 }
