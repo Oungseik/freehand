@@ -15,8 +15,8 @@ workspace uses the original prompt and mode-specific Bash arguments. See [decisi
 ## Upstream reference
 
 The Linux CLI has been reviewed against [Microsoft FreeHand v0.1.6 (`e4bfb39`)](https://github.com/microsoft/FreeHand/tree/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c)
-from 2026-12-19. This is an upstream comparison point, not the Rust package
-version or a claim of full feature parity. Historical research notes retain the
+from 2026-12-19. Rust Freehand 0.1.6 uses the same version number to identify
+this upstream baseline, not to claim full feature parity. Historical research notes retain the
 revision they examined.
 
 This review covered local image completeness and replay, rejected images and
