@@ -59,6 +59,7 @@ pub enum Event {
     Retry {
         reason: String,
     },
+    Reconnected,
     Reconnect {
         attempt: u64,
         wait_ms: u64,
@@ -864,6 +865,7 @@ fn progress(emit: &dyn Fn(Event), partial: Option<&mut String>, update: Progress
                 });
             }
         }
+        Progress::Reconnected => emit(Event::Reconnected),
         Progress::Reconnect {
             attempt,
             wait,
@@ -886,12 +888,21 @@ fn recorder(trace: &mut Trace, turn: u64) -> impl FnMut(Attempt<'_>) -> Result<(
     let mut number = 0;
     move |attempt| {
         match attempt {
-            Attempt::Sending(body) => number = trace.request(turn, body)?,
-            Attempt::Received(Ok(reply)) => {
-                trace.output(&reply.items)?;
-                trace.outcome(number, true, Some(200), Some(&reply.usage))?;
+            Attempt::ConnectFailed {
+                elapsed_ms,
+                reason,
+                status,
+            } => {
+                trace.connect_failed(turn, elapsed_ms, reason, status)?;
             }
-            Attempt::Received(Err(e)) => trace.outcome(number, false, e.status(), None)?,
+            Attempt::Sending(body) => number = trace.request(turn, body)?,
+            Attempt::Received(Ok(reply), stats) => {
+                trace.output(&reply.items)?;
+                trace.outcome(number, true, Some(200), Some(&reply.usage), &stats)?;
+            }
+            Attempt::Received(Err(e), stats) => {
+                trace.outcome(number, false, e.status(), None, &stats)?
+            }
         }
         Ok(())
     }

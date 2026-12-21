@@ -307,6 +307,7 @@ fn print_event(event: Event, json: bool) {
             } => eprintln!("Context summarized · {old_items} → {new_items} items"),
             Event::CompactionFailed { error } => eprintln!("Summary unavailable · {error}"),
             Event::Retry { reason } => eprintln!("Retrying · {reason}"),
+            Event::Reconnected => eprintln!("Reconnected"),
             Event::Reconnect {
                 attempt,
                 wait_ms,

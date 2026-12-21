@@ -101,9 +101,11 @@ not earlier items omitted from an incremental request.
 When a reply breaks mid-stream, Freehand replaces the unfinished text and retries
 that model request. It never runs tools from the failed attempt or reruns completed
 commands to recover their results. A restarted reply can differ and use more plan
-allowance. The terminal shows a reconnect countdown. Esc (Ctrl-C with `-p`) stops
-the wait or cancels an in-flight request. In `--json` output a `reconnect` event
-includes `attempt`, `wait_ms` and `reason`; discard provisional text for that request.
+allowance. The terminal shows a reconnect countdown, then returns to Working as
+soon as the socket is ready. Esc (Ctrl-C with `-p`) stops the wait or cancels an
+in-flight request. In `--json` output a `reconnect` event includes `attempt`,
+`wait_ms` and `reason`; discard provisional text for that request. `reconnected`
+means the socket is ready, not that a reply has arrived.
 
 ### Moving from the multi-provider build
 
@@ -248,7 +250,12 @@ finish normally can still leave background work running.
 Each session includes the prompt, configuration, editable `transcript.json`, human-facing
 message history and full command logs. Trace files under `$FREEHAND_HOME/trace` let
 you reconstruct individual WebSocket requests. A continuation records its delta and
-previous response ID. They, exports and snapshots can contain sensitive
+previous response ID. `freehand trace ID` shows connection failures and the time
+to connect and receive the first event. In `requests.jsonl`, `connect_ms` is null
+on reused sockets. `write_ms`, `first_event_ms`, `last_event_ms` and `last_pong_ms`
+are measured from the start of the write. `error_type` records a fixed failure
+label. Failed handshakes have `kind: "connect_failed"` and no request number.
+Traces, exports and snapshots can contain sensitive
 project data, including content removed from the model's context. Treat them as private.
 Removal moves a conversation and its trace into trash. It refuses a busy session,
 a symlinked lock or a nonregular lock file. Garbage collection removes expired
@@ -281,9 +288,20 @@ one. Set `context_window` to override it. Without a known limit the footer shows
 tokens instead of a percentage. After a transcript edit, `~` marks an estimate until
 the next successful model response. Usage totals only count provider-reported tokens.
 
-Interrupted replies get up to five retries (`stream_max_retries`); the default idle
-timeout is 300000 ms (`stream_idle_timeout_ms`). WebSocket pings do not reset
-this timer. Connection attempts and temporary
+Freehand replaces a socket left idle for 60 seconds before the next request,
+without spending a retry. During a request, after 20 seconds without a response
+event it sends a WebSocket ping. If neither a matching pong nor a response event
+arrives within 10 seconds, it retries on a new socket. A pong confirms connectivity
+but does not reset the response timeout.
+
+| Phase | Setting | Default |
+| --- | --- | --- |
+| Send the request | `stream_write_timeout_ms` | 30,000 ms |
+| Wait for the first response event (not necessarily text) | `stream_first_event_timeout_ms` | 45,000 ms |
+| Wait between response events | `stream_idle_timeout_ms` | 300,000 ms |
+
+The idle timeout also caps the write and first-event timeouts. Interrupted replies
+get up to five retries (`stream_max_retries`). Connection attempts and temporary
 HTTP errors get four retries (`request_max_retries`). If the network is still down,
 Freehand keeps trying to connect, backing off to one attempt per minute. Set
 `unbounded_connection_retries` to `false` for bounded runs, or set `retry_budget_s`

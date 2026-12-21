@@ -9,10 +9,10 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{self, Message, client::IntoClientRequest, http::HeaderValue},
+    tungstenite::{self, Bytes, Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-use crate::{RejectedInput, Reply, Request, request::Baseline, stream::Stream};
+use crate::{RejectedInput, Reply, Request, RetryPolicy, request::Baseline, stream::Stream};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -160,6 +160,21 @@ impl Error {
         }
     }
 
+    // Never persist provider text, handshake headers or credentials in diagnostics.
+    fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::Connection(reason) | Self::Interrupted(reason) | Self::Configuration(reason) => {
+                reason
+            }
+            Self::Http { .. } => "HTTP error",
+            Self::MissingResponse => "previous response unavailable",
+            Self::Model(_) => "model error",
+            Self::Refusal => "refusal",
+            Self::PlanLimit => "plan limit",
+            Self::Recording(_) => "recording error",
+        }
+    }
+
     fn redact(mut self, token: &str) -> Self {
         if let Self::Http { message, .. } | Self::Model(message) = &mut self {
             *message = message
@@ -223,6 +238,7 @@ impl Error {
 /// Text is provisional until the response completes. A reconnect replaces it.
 pub enum Progress<'a> {
     Text(&'a str),
+    Reconnected,
     Reconnect {
         attempt: u64,
         wait: Duration,
@@ -230,10 +246,31 @@ pub enum Progress<'a> {
     },
 }
 
-pub enum Attempt<'a> {
-    Sending(&'a Value),
-    Received(&'a Result<Reply, Error>),
+/// Event and pong offsets are relative to the start of the request write.
+/// A reused socket has no connect time. Control frames are not model events.
+#[derive(Default, serde::Serialize)]
+pub struct TransportStats {
+    connect_ms: Option<u128>,
+    write_ms: Option<u128>,
+    first_event_ms: Option<u128>,
+    last_event_ms: Option<u128>,
+    last_pong_ms: Option<u128>,
+    error_type: Option<&'static str>,
 }
+
+pub enum Attempt<'a> {
+    ConnectFailed {
+        elapsed_ms: u128,
+        reason: &'static str,
+        status: Option<u16>,
+    },
+    Sending(&'a Value),
+    Received(&'a Result<Reply, Error>, TransportStats),
+}
+
+const REUSE_LIMIT: Duration = Duration::from_secs(60);
+const PROBE_AFTER: Duration = Duration::from_secs(20);
+const PONG_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -241,6 +278,7 @@ struct Connection {
     socket: Socket,
     identity: [u8; 32],
     baseline: Option<Baseline>,
+    last_active: Instant,
 }
 
 impl Connection {
@@ -281,39 +319,94 @@ impl Connection {
             socket,
             identity: Self::identity(req),
             baseline: None,
+            last_active: Instant::now(),
         })
     }
-    async fn exchange(
+    // Check transport liveness independently of the model deadline. A matching
+    // pong buys another quiet interval, never more time for the model event.
+    async fn next_event(
         &mut self,
-        body: &Value,
-        idle: Duration,
-        mut delta: impl FnMut(&str),
-    ) -> Result<(Option<String>, Reply), Error> {
-        timeout(idle, self.socket.send(Message::text(body.to_string())))
-            .await
-            .map_err(|_| Error::Interrupted("write timeout"))?
-            .map_err(|_| Error::Interrupted("could not send request"))?;
-        let mut stream = Stream::default();
-        // A transport heartbeat does not mean the model is still responding.
-        let mut deadline = Instant::now() + idle;
+        started: Instant,
+        deadline: Instant,
+        timeout_reason: &'static str,
+        stats: &mut TransportStats,
+    ) -> Result<Bytes, Error> {
+        let mut probe = Instant::now() + PROBE_AFTER;
+        let mut pending = None;
         loop {
-            let message = timeout_at(deadline, self.socket.next())
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Interrupted(timeout_reason));
+            }
+            if now >= probe {
+                if pending.is_some() {
+                    return Err(Error::Interrupted("pong timeout"));
+                }
+                let nonce = Bytes::copy_from_slice(&started.elapsed().as_nanos().to_be_bytes());
+                probe = now + PONG_TIMEOUT;
+                timeout_at(
+                    probe.min(deadline),
+                    self.socket.send(Message::Ping(nonce.clone())),
+                )
                 .await
-                .map_err(|_| Error::Interrupted("idle timeout"))?;
-            let done = match message {
-                Some(Ok(Message::Text(text))) => stream.push(text.as_bytes(), &mut delta)?,
-                Some(Ok(Message::Binary(bytes))) => stream.push(&bytes, &mut delta)?,
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+                .map_err(|_| Error::Interrupted("ping write timeout"))?
+                .map_err(|_| Error::Interrupted("could not send ping"))?;
+                pending = Some(nonce);
+            }
+            let Ok(message) = timeout_at(probe.min(deadline), self.socket.next()).await else {
+                continue;
+            };
+            match message {
+                Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                    return Ok(msg.into_data());
+                }
+                Some(Ok(Message::Pong(payload))) if pending.as_ref() == Some(&payload) => {
+                    stats.last_pong_ms = Some(started.elapsed().as_millis());
+                    pending = None;
+                    probe = Instant::now() + PROBE_AFTER;
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                 _ => {
                     return Err(Error::Interrupted(
                         "socket closed before response.completed",
                     ));
                 }
-            };
-            deadline = Instant::now() + idle;
-            if let Some(reply) = done {
+            }
+        }
+    }
+
+    async fn exchange(
+        &mut self,
+        body: &Value,
+        policy: RetryPolicy,
+        stats: &mut TransportStats,
+        mut delta: impl FnMut(&str),
+    ) -> Result<(Option<String>, Reply), Error> {
+        let idle = Duration::from_millis(policy.stream_idle_timeout_ms);
+        let write = Duration::from_millis(policy.stream_write_timeout_ms).min(idle);
+        let first = Duration::from_millis(policy.stream_first_event_timeout_ms).min(idle);
+        let message = Message::text(body.to_string());
+        let started = Instant::now();
+        let sent = timeout(write, self.socket.send(message)).await;
+        stats.write_ms = Some(started.elapsed().as_millis());
+        sent.map_err(|_| Error::Interrupted("write timeout"))?
+            .map_err(|_| Error::Interrupted("could not send request"))?;
+        let mut stream = Stream::default();
+        let mut wait = first;
+        let mut reason = "first event timeout";
+        loop {
+            let data = self
+                .next_event(started, Instant::now() + wait, reason, stats)
+                .await?;
+            let elapsed = started.elapsed().as_millis();
+            stats.first_event_ms.get_or_insert(elapsed);
+            stats.last_event_ms = Some(elapsed);
+            if let Some(reply) = stream.push(&data, &mut delta)? {
+                self.last_active = Instant::now();
                 return Ok(reply);
             }
+            wait = idle;
+            reason = "idle timeout";
         }
     }
 }
@@ -348,26 +441,39 @@ impl Client {
         mut progress: impl FnMut(Progress<'_>) + Send,
         mut record: impl FnMut(Attempt<'_>) -> anyhow::Result<()> + Send,
     ) -> Result<Reply, Error> {
-        let idle = Duration::from_millis(request.api.retry.stream_idle_timeout_ms);
         let settings = request.settings();
-        let mut conn = self
-            .connection
-            .take()
-            .filter(|c| c.identity == Connection::identity(&request));
+        let mut conn = self.connection.take().filter(|c| {
+            c.last_active.elapsed() < REUSE_LIMIT && c.identity == Connection::identity(&request)
+        });
         loop {
             // Only build and trace a request once there is a socket to send it on.
+            let mut stats = TransportStats::default();
             let socket = match conn.take() {
                 Some(c) => Ok(c),
-                None => Connection::open(&request).await,
+                None => {
+                    let started = Instant::now();
+                    let opened = Connection::open(&request).await;
+                    stats.connect_ms = Some(started.elapsed().as_millis());
+                    opened
+                }
             };
             let err = match socket {
-                Err(err) => err.redact(request.access.bearer()),
+                Err(err) => {
+                    record(Attempt::ConnectFailed {
+                        elapsed_ms: stats.connect_ms.unwrap_or_default(),
+                        reason: err.diagnostic(),
+                        status: err.status(),
+                    })
+                    .map_err(Error::Recording)?;
+                    err.redact(request.access.bearer())
+                }
                 Ok(mut c) => {
+                    retries.connected(&mut progress);
                     let (body, fingerprint) = request.body(&settings, c.baseline.as_ref());
                     record(Attempt::Sending(&body)).map_err(Error::Recording)?;
                     let mut streamed = false;
                     let result = c
-                        .exchange(&body, idle, |s| {
+                        .exchange(&body, request.api.retry, &mut stats, |s| {
                             streamed = true;
                             progress(Progress::Text(s));
                         })
@@ -393,7 +499,8 @@ impl Client {
                             }
                             e.redact(request.access.bearer())
                         });
-                    record(Attempt::Received(&result)).map_err(Error::Recording)?;
+                    stats.error_type = result.as_ref().err().map(Error::diagnostic);
+                    record(Attempt::Received(&result, stats)).map_err(Error::Recording)?;
                     match result {
                         Ok(reply) => {
                             self.connection = Some(c);

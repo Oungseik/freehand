@@ -224,6 +224,7 @@ impl State {
                 }
                 self.view.history.push(item);
             }
+            Update::Reconnected => self.reconnect = None,
             Update::Reconnect { attempt, wait } => {
                 if !self.stream.is_empty() {
                     self.stream.clear();

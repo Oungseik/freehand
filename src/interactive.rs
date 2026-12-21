@@ -175,6 +175,7 @@ fn event(tx: &UnboundedSender<Update>, e: Event) {
         Event::Delivered { text, images } => Update::Append(Entry::User(text, images)),
         Event::Notice { text } => Update::Notice(text),
         Event::Retry { reason } => Update::Notice(format!("Retrying · {reason}")),
+        Event::Reconnected => Update::Reconnected,
         Event::Reconnect {
             attempt, wait_ms, ..
         } => Update::Reconnect {

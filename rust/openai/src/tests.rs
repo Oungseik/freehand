@@ -235,3 +235,124 @@ async fn repeated_stream_interruptions_are_bounded_even_when_connection_retries_
         .unwrap();
     assert!(matches!(result, Err(Error::Interrupted(_))));
 }
+
+// Advance the deadlines without letting virtual time race the TCP handshake.
+async fn elapse(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+fn completed() -> Message {
+    Message::text(
+        json!({"type":"response.completed","response":{"id":"resp","output":[output("hi")]}})
+            .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn idle_socket_is_replaced_before_sending_even_without_retries() {
+    let (listener, access) = fixture().await;
+    let items = [user("hello"), output("hi"), user("again")];
+    let server = async {
+        for input in [&items[..1], &items[..]] {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let message = socket.next().await.unwrap().unwrap();
+            let body: Value = serde_json::from_slice(&message.into_data()).unwrap();
+            assert!(body.get("previous_response_id").is_none());
+            assert_eq!(body["input"], json!(input));
+            socket.send(completed()).await.unwrap();
+        }
+    };
+    let calls = async {
+        let mut client = Client::default();
+        let api = api();
+        client
+            .complete(request(&api, &access, &items[..1]))
+            .await
+            .unwrap();
+        elapse(80).await;
+        client
+            .complete(request(&api, &access, &items))
+            .await
+            .unwrap();
+    };
+    tokio::join!(server, calls);
+}
+
+#[tokio::test]
+async fn silent_half_open_socket_fails_in_thirty_seconds_not_five_minutes() {
+    let (listener, access) = fixture().await;
+    let server = async {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        socket.next().await.unwrap().unwrap();
+        tokio::time::pause();
+        (socket, tokio::time::Instant::now()) // Keep TCP open, never process a ping.
+    };
+    let api = api();
+    let mut client = Client::default();
+    let ((_socket, start), result) =
+        tokio::join!(server, client.complete(request(&api, &access, &[])));
+    assert!(
+        start.elapsed() < Duration::from_secs(31),
+        "waited {:?}",
+        start.elapsed()
+    );
+    assert!(matches!(result, Err(Error::Interrupted("pong timeout"))));
+}
+
+#[tokio::test]
+async fn responsive_socket_gets_time_to_reason_but_pongs_cannot_replace_model_events() {
+    for started in [false, true] {
+        let (listener, access) = fixture().await;
+        let server = async {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            socket.next().await.unwrap().unwrap();
+            if started {
+                socket
+                    .send(Message::text(r#"{"type":"response.created"}"#))
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..if started { 5 } else { 2 } {
+                // The returned pong ensures the preceding frames have been read.
+                socket.send(Message::Ping(vec![7].into())).await.unwrap();
+                assert_eq!(
+                    socket.next().await.unwrap().unwrap(),
+                    Message::Pong(vec![7].into())
+                );
+                elapse(21).await;
+                let ping = timeout(Duration::from_secs(1), socket.next())
+                    .await
+                    .expect("no liveness probe")
+                    .unwrap()
+                    .unwrap();
+                assert!(ping.is_ping());
+                socket.flush().await.unwrap(); // Tungstenite replies to the ping.
+            }
+            if started {
+                socket.send(completed()).await.unwrap();
+            } else {
+                elapse(5).await;
+            }
+            socket
+        };
+        let api = api();
+        let mut client = Client::default();
+        let (_socket, result) = tokio::join!(server, client.complete(request(&api, &access, &[])));
+        if started {
+            assert_eq!(result.unwrap().text, "hi");
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Interrupted("first event timeout"))
+            ));
+        }
+    }
+}

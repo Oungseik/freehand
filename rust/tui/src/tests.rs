@@ -362,6 +362,11 @@ fn tool_state_stream_interrupt_and_finish() {
     assert!(!retry.contains("Unfinished"));
     assert!(screen(&mut app, 36, 11).contains("Esc stop"));
     assert_eq!(press(&mut app, Esc), Effect::Send(Action::Cancel));
+    app.update(Update::Reconnected);
+    for (width, height) in [(72, 16), (36, 11)] {
+        let waiting = screen(&mut app, width, height);
+        assert!(waiting.contains("Working") && !waiting.contains("Reconnecting"));
+    }
     app.update(Update::Delta("Checking **Rust**".into()));
     let writing = screen(&mut app, 72, 16);
     assert!(writing.contains("Checking Rust") && !writing.contains("Reconnecting"));

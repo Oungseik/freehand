@@ -94,6 +94,8 @@ impl Config {
             "bash_timeout_s",
             "request_max_retries",
             "stream_max_retries",
+            "stream_write_timeout_ms",
+            "stream_first_event_timeout_ms",
             "stream_idle_timeout_ms",
             "retry_budget_s",
             "unbounded_connection_retries",
@@ -215,6 +217,8 @@ mod tests {
             ("unbounded_connection_retries", json!("false")),
             ("request_max_retries", json!(-1)),
             ("retry_budget_s", json!(-1)),
+            ("stream_write_timeout_ms", json!(0)),
+            ("stream_first_event_timeout_ms", json!(0)),
             ("stream_idle_timeout_ms", json!(0)),
         ] {
             let err = Config::new(

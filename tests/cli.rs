@@ -1245,6 +1245,26 @@ fn lost_socket_or_evicted_id_resends_context_without_reexecuting_bash() {
                 .unwrap();
             assert_eq!(events[i + 1]["type"], "reconnect");
             assert_eq!(events[i + 1]["attempt"], 1);
+            assert_eq!(events[i + 2]["type"], "reconnected");
+            let path = s.home.join("trace").join(events[0]["id"].as_str().unwrap());
+            let log = fs::read_to_string(path.join("requests.jsonl")).unwrap();
+            let replies: Vec<_> = log
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row["kind"] == "response")
+                .collect();
+            let interrupted = &replies[1];
+            assert!(
+                interrupted["error_type"]
+                    .as_str()
+                    .unwrap()
+                    .contains("socket closed")
+            );
+            assert!(interrupted["first_event_ms"].is_number());
+            assert!(interrupted["last_event_ms"].is_number());
+            assert!(interrupted["connect_ms"].is_null());
+            assert!(replies[2]["connect_ms"].is_number());
+            assert!(!log.contains("fixture-access"));
         }
         let requests = worker.join().unwrap();
         assert_eq!(requests[1]["previous_response_id"], "resp_1");
@@ -1354,6 +1374,9 @@ async fn offline_wait_respects_opt_out_and_budget() {
         let expected = if expired {
             "token endpoint"
         } else {
+            let trace = s.run(&["trace", events[0]["id"].as_str().unwrap()]);
+            let summary = String::from_utf8(trace.stdout).unwrap();
+            assert!(summary.contains("WebSocket unavailable") && summary.contains("ms"));
             "WebSocket unavailable"
         };
         assert!(

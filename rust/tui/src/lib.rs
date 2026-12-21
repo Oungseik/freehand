@@ -66,6 +66,7 @@ pub enum Update {
     Busy(bool),
     Meter(String),
     Delta(String),
+    Reconnected,
     Reconnect {
         attempt: u64,
         wait: Duration,

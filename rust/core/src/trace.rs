@@ -1,8 +1,8 @@
 //! A content-addressed request trace kept outside the model's editable session.
-//! Only JSON payloads enter the trace. Authentication headers stay in the transport.
+//! Transport diagnostics contain only timings and fixed labels, never headers or server error text.
 use crate::{Home, directory, meter::grouped, now, write};
 use anyhow::{Context, Result, bail, ensure};
-use freehand_openai::Usage;
+use freehand_openai::{TransportStats, Usage};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -215,18 +215,40 @@ impl Trace {
         Ok(())
     }
 
+    // Failed handshakes have no wire payload or request number.
+    pub fn connect_failed(
+        &mut self,
+        turn: u64,
+        elapsed_ms: u128,
+        reason: &'static str,
+        status: Option<u16>,
+    ) -> Result<()> {
+        append(
+            &mut self.requests,
+            &json!({
+                "kind":"connect_failed", "ts":now(), "turn":turn,
+                "connect_ms":elapsed_ms, "error_type":reason, "status":status,
+            }),
+        )
+    }
+
     pub fn outcome(
         &mut self,
         n: u64,
         ok: bool,
         status: Option<u16>,
         usage: Option<&Usage>,
+        stats: &TransportStats,
     ) -> Result<()> {
         ensure!(
             n == self.n && self.started.is_some(),
             "Missing open trace request {n}"
         );
-        let mut record = json!({"n":n,"kind":"response","ts":now(),"ok":ok});
+        let mut record = serde_json::to_value(stats)?;
+        record["kind"] = json!("response");
+        record["n"] = json!(n);
+        record["ts"] = json!(now());
+        record["ok"] = json!(ok);
         if let Some(start) = self.started.take() {
             record["latency_s"] = json!(start.elapsed().as_millis() as f64 / 1000.);
         }
@@ -390,7 +412,7 @@ fn outcome(record: Option<&Value>) -> String {
     let Some(row) = record else {
         return "no outcome (cut short)".into();
     };
-    if row["ok"] == true {
+    let mut summary = if row["ok"] == true {
         let usage = &row["usage"];
         format!(
             "ok · {} in, {} out",
@@ -404,7 +426,13 @@ fn outcome(record: Option<&Value>) -> String {
             "failed: {}",
             row["error_type"].as_str().unwrap_or("no answer")
         )
+    };
+    for (key, label) in [("connect_ms", "connect"), ("first_event_ms", "first event")] {
+        if let Some(ms) = row[key].as_u64() {
+            summary.push_str(&format!(" · {label} {ms}ms"));
+        }
     }
+    summary
 }
 
 pub fn show(
@@ -423,6 +451,8 @@ pub fn show(
     let mut outcomes = HashMap::new();
     let mut edits = Vec::new();
     let mut failed = 0;
+    let mut failed_connections = 0;
+    let mut last_failure = None;
     rows(&dir.join("requests.jsonl"), |row: Value| {
         match row["kind"].as_str() {
             Some("request") => requests.push(serde_json::from_value(row)?),
@@ -433,11 +463,28 @@ pub fn show(
                 }
                 outcomes.insert(n, row);
             }
+            Some("connect_failed") => {
+                failed_connections += 1;
+                last_failure = Some(row);
+            }
             Some("edit") => edits.push(row),
             _ => {}
         }
         Ok(())
     })?;
+    if !verify
+        && request.is_none()
+        && let Some(row) = last_failure
+    {
+        println!(
+            "{id} · failed connections: {failed_connections} · last on turn {}: {}",
+            row["turn"],
+            outcome(Some(&row))
+        );
+        if requests.is_empty() {
+            return Ok(());
+        }
+    }
     let last = requests
         .last()
         .with_context(|| {
@@ -560,7 +607,7 @@ mod tests {
         let body = json!({"model":"example","input":[{"role":"user","content":"🦀 ဗမာ"}, {"role":"developer","content":"a"}],"stream":true});
         let mut trace = Trace::open(&home, "run")?;
         let n = trace.request(1, &body)?;
-        trace.outcome(n, false, Some(503), None)?;
+        trace.outcome(n, false, Some(503), None, &TransportStats::default())?;
         let n = trace.request(1, &body)?;
         let reply = json!({"role":"assistant","content":"很长".repeat(4000)});
         trace.output(std::slice::from_ref(&reply))?;
@@ -573,6 +620,7 @@ mod tests {
                 output_tokens: 123,
                 ..Usage::default()
             }),
+            &TransportStats::default(),
         )?;
         let before = body["input"].as_array().unwrap();
         trace.edit(1, "mid-turn", before, &before[..1])?;

@@ -9,7 +9,7 @@ pub use request::RejectedInput;
 pub use retry::{Retries, RetryPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-pub use transport::{Attempt, Client, Error, Progress};
+pub use transport::{Attempt, Client, Error, Progress, TransportStats};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Api {

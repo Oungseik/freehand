@@ -9,6 +9,8 @@ use crate::{Error, Progress};
 pub struct RetryPolicy {
     pub request_max_retries: u64,
     pub stream_max_retries: u64,
+    pub stream_write_timeout_ms: u64,
+    pub stream_first_event_timeout_ms: u64,
     pub stream_idle_timeout_ms: u64,
     pub unbounded_connection_retries: bool,
     pub retry_budget_s: Option<f64>,
@@ -19,6 +21,8 @@ impl Default for RetryPolicy {
         Self {
             request_max_retries: 4,
             stream_max_retries: 5,
+            stream_write_timeout_ms: 30_000,
+            stream_first_event_timeout_ms: 45_000,
             stream_idle_timeout_ms: 300_000,
             unbounded_connection_retries: true,
             retry_budget_s: None,
@@ -28,10 +32,16 @@ impl Default for RetryPolicy {
 
 impl RetryPolicy {
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.stream_idle_timeout_ms > 0,
-            "stream_idle_timeout_ms must be positive"
-        );
+        for (key, ms) in [
+            ("stream_write_timeout_ms", self.stream_write_timeout_ms),
+            (
+                "stream_first_event_timeout_ms",
+                self.stream_first_event_timeout_ms,
+            ),
+            ("stream_idle_timeout_ms", self.stream_idle_timeout_ms),
+        ] {
+            anyhow::ensure!(ms > 0, "{key} must be positive");
+        }
         if let Some(s) = self.retry_budget_s {
             anyhow::ensure!(
                 Duration::try_from_secs_f64(s).is_ok(),
@@ -51,6 +61,7 @@ impl RetryPolicy {
                 .map(|s| Duration::try_from_secs_f64(s).unwrap_or_default()),
             backoff: Duration::from_millis(200),
             attempt: 0,
+            reconnecting: false,
         }
     }
 }
@@ -63,9 +74,17 @@ pub struct Retries {
     budget: Option<Duration>,
     backoff: Duration,
     attempt: u64,
+    reconnecting: bool,
 }
 
 impl Retries {
+    pub(crate) fn connected(&mut self, progress: impl FnOnce(Progress<'_>)) {
+        if self.reconnecting {
+            self.reconnecting = false;
+            progress(Progress::Reconnected);
+        }
+    }
+
     pub async fn wait(&mut self, error: &Error, progress: impl FnOnce(Progress<'_>)) -> bool {
         let (wait, reason) = match error {
             Error::Interrupted(reason) if self.interruptions > 0 => {
@@ -100,6 +119,7 @@ impl Retries {
             *remaining = left;
         }
         self.attempt += 1;
+        self.reconnecting = true;
         progress(Progress::Reconnect {
             attempt: self.attempt,
             wait,
