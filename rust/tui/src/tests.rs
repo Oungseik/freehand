@@ -379,14 +379,15 @@ fn tool_state_stream_interrupt_and_finish() {
         description: "Check workspace".into(),
         output: Some(file.path().to_owned()),
     });
-    ctrl(&mut app, 'o');
+    let running = screen(&mut app, 72, 20);
+    click(&mut app, &running, "Check workspace");
     app.tick();
     let snapshot = screen(&mut app, 72, 20);
     assert!(snapshot.contains("Compiling freehand"));
     assert_eq!(snapshot.matches("Checking Rust").count(), 1);
     assert_eq!(press(&mut app, Esc), Effect::Send(Action::Cancel));
     assert_eq!(ctrl(&mut app, 'c'), Effect::Send(Action::Cancel));
-    ctrl(&mut app, 'o');
+    click(&mut app, &snapshot, "Check workspace");
     app.update(Update::ToolEnd("Build failed\n[exit 1, 1.0s]".into()));
     app.update(Update::Busy(false));
     let snapshot = screen(&mut app, 72, 20);
@@ -427,11 +428,13 @@ fn click_toggles_only_the_selected_tool_even_on_a_wrapped_description() {
     click(&mut app, &both, "repository");
     let first = screen(&mut app, 72, 20);
     assert!(first.contains("/workshop") && !first.contains("* main"));
+    // A stray Ctrl-O must leave the mixed fold state alone in either pane.
     ctrl(&mut app, 'o');
-    let all = screen(&mut app, 72, 20);
-    assert!(all.contains("/workshop") && all.contains("* main"));
+    assert_eq!(screen(&mut app, 72, 20), first);
+    press(&mut app, BackTab);
+    let output = screen(&mut app, 72, 20);
     ctrl(&mut app, 'o');
-    assert_eq!(screen(&mut app, 30, 20), folded);
+    assert_eq!(screen(&mut app, 72, 20), output);
 }
 
 #[test]
@@ -632,7 +635,7 @@ fn markdown_literal_shell_and_successful_commands() {
     assert!(folded.contains("See this and that."));
     assert!(folded.contains("Locate project"));
     assert!(!folded.contains("literal"));
-    ctrl(&mut app, 'o');
+    click(&mut app, &folded, "Locate project");
     assert!(screen(&mut app, 60, 20).contains("/tmp/**literal**"));
     app.paste("!!echo ok");
     assert!(screen(&mut app, 80, 24).contains("Private shell"));
@@ -916,11 +919,13 @@ fn output_cursor_stays_in_its_message_after_tool_folds_and_focus_changes() {
     ctrl(&mut app, 'k');
     screen(&mut app, 50, 16);
     keys(&mut app, "w");
-    ctrl(&mut app, 'o');
-    assert!(screen(&mut app, 50, 16).contains("cat hello"));
+    let folded = screen(&mut app, 50, 16);
+    click(&mut app, &folded, "Show greeting");
+    let open = screen(&mut app, 50, 16);
+    assert!(open.contains("cat hello"));
     assert_eq!(keys(&mut app, "v$y"), Effect::Copy("is the answer".into()));
     ctrl(&mut app, 'j');
-    ctrl(&mut app, 'o');
+    click(&mut app, &open, "Show greeting");
     app.update(Update::Append(Entry::Notice("later".into())));
     screen(&mut app, 32, 16);
     ctrl(&mut app, 'k');

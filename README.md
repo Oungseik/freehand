@@ -141,7 +141,6 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | Mouse wheel or PgUp / PgDn | Scroll through the conversation |
 | Ctrl-F, End | Find text, return to the newest message |
 | Click a tool description | Show or hide that command and its output |
-| Ctrl-O | Expand or fold all tool calls |
 | Ctrl-G | Edit a draft using `$VISUAL` or `$EDITOR` |
 | Alt-P, `/model`, `/effort`, `/theme` | Choose a model on this connection, effort or palette |
 | `/fast`, `/fast on`, `/fast off` | Toggle Fast mode or explicitly choose Fast or Standard speed |

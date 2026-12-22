@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Rect},
@@ -10,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     Entry,
-    input::{Kind, Menu, Snapshot, State, ToolFolds, ToolId},
+    input::{Kind, Menu, Snapshot, State, ToolId},
     output::Gutter,
 };
 
@@ -238,10 +240,10 @@ fn tool<'a>(
     description: &'a str,
     result: &'a str,
     id: Option<ToolId>,
-    tools: &ToolFolds,
+    tools: &HashSet<ToolId>,
     p: Palette,
 ) -> Message<'a> {
-    let expanded = id.is_none_or(|id| tools.expanded(id));
+    let expanded = id.is_none_or(|id| tools.contains(&id));
     let tail = result.lines().next_back().unwrap_or_default();
     let success = tail.starts_with("[exit 0,") || tail == "[exit 0]";
     let failed = !success
@@ -313,7 +315,7 @@ fn message<'a>(
     index: usize,
     p: Palette,
     width: u16,
-    tools: &ToolFolds,
+    tools: &HashSet<ToolId>,
 ) -> Message<'a> {
     let text = match entry {
         Entry::User(text, images) => {
@@ -364,17 +366,17 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
             count: state.view.history.len(),
             stream: state.stream.clone(),
             running: state.running.clone(),
-            tools: state.tools.clone(),
+            expanded_tools: state.expanded_tools.clone(),
         });
     }
     let (width, count, stream, running, tools) = match &scroll.snapshot {
-        Some(s) => (s.width, s.count, &s.stream, &s.running, &s.tools),
+        Some(s) => (s.width, s.count, &s.stream, &s.running, &s.expanded_tools),
         None => (
             area.width,
             state.view.history.len(),
             &state.stream,
             &state.running,
-            &state.tools,
+            &state.expanded_tools,
         ),
     };
     if scroll.widths != (area.width, width) {
@@ -542,7 +544,7 @@ fn shortcuts(in_tmux: bool) -> [&'static str; 14] {
         "gx       Open link     Ctrl-C twice Quit from output",
         "PgUp/Dn  Scroll        Wheel        Scroll three lines",
         "Ctrl-F   Find in chat  End          Jump to latest",
-        "Tab/Enter Toggle tool  Ctrl-O       Toggle all tools",
+        "Tab/Enter Toggle tool under output cursor",
         "Ctrl-G   Open editor   Ctrl-V       Paste image",
         if in_tmux {
             "Alt-P    Model         Ctrl-H/J/K/L tmux panes"
@@ -760,8 +762,6 @@ impl State {
             "Private shell"
         } else if shell {
             "Output shared with model"
-        } else if self.tools.expand_all {
-            "Ctrl-O fold output"
         } else {
             "? shortcuts"
         };

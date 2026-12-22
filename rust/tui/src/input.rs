@@ -63,19 +63,6 @@ pub(crate) enum ToolId {
     Running,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct ToolFolds {
-    pub expand_all: bool,
-    // Individual toggles override the Ctrl-O setting until the next global toggle.
-    overrides: HashSet<ToolId>,
-}
-
-impl ToolFolds {
-    pub fn expanded(&self, id: ToolId) -> bool {
-        self.expand_all ^ self.overrides.contains(&id)
-    }
-}
-
 /// Last painted output. History is append-only until reset, so only the mutable
 /// tail and the presentation settings need to be retained for Visual mode.
 pub(crate) struct Snapshot {
@@ -83,7 +70,7 @@ pub(crate) struct Snapshot {
     pub count: usize,
     pub stream: String,
     pub running: Option<Running>,
-    pub tools: ToolFolds,
+    pub expanded_tools: HashSet<ToolId>,
 }
 
 #[derive(Default)]
@@ -193,7 +180,7 @@ pub(crate) struct State {
     pub reconnect: Option<(Instant, Duration, u64)>,
     pub stream: String,
     pub running: Option<Running>,
-    pub tools: ToolFolds,
+    pub expanded_tools: HashSet<ToolId>,
     pub shortcuts: bool,
     pub scroll: Scroll,
     pub flash: Option<(Instant, &'static str)>,
@@ -232,7 +219,7 @@ impl State {
             running: None,
             flash: None,
             recall: None,
-            tools: ToolFolds::default(),
+            expanded_tools: HashSet::new(),
             shortcuts: false,
             stream: String::new(),
             scroll: Scroll::default(),
@@ -244,7 +231,7 @@ impl State {
             Update::Reset(view) if view.id == self.view.id && self.view.trust.is_none() => {
                 // Keep drafts across an Alt-P model switch within this session.
                 self.view = view;
-                self.tools.overrides.clear();
+                self.expanded_tools.clear();
                 self.scroll = Scroll::default();
                 self.menu = None;
             }
@@ -303,9 +290,8 @@ impl State {
                     ..
                 }) = self.running.take()
                 {
-                    if self.tools.overrides.remove(&ToolId::Running) {
-                        self.tools
-                            .overrides
+                    if self.expanded_tools.remove(&ToolId::Running) {
+                        self.expanded_tools
                             .insert(ToolId::History(self.view.history.len()));
                     }
                     self.view.history.push(if output.is_none() {
@@ -329,7 +315,7 @@ impl State {
                 self.busy = active.then(Instant::now);
                 if !active {
                     self.running = None;
-                    self.tools.overrides.remove(&ToolId::Running);
+                    self.expanded_tools.remove(&ToolId::Running);
                     self.reconnect = None;
                     self.stream.clear();
                 }
@@ -376,7 +362,7 @@ impl State {
 
     pub fn tick(&mut self) -> bool {
         if let Some(job) = &mut self.running
-            && self.tools.expanded(ToolId::Running)
+            && self.expanded_tools.contains(&ToolId::Running)
             && let Some(output) = job.tail()
         {
             job.tail = output;
@@ -558,8 +544,8 @@ impl State {
     }
 
     fn toggle_tool(&mut self, id: ToolId) {
-        if !self.tools.overrides.insert(id) {
-            self.tools.overrides.remove(&id);
+        if !self.expanded_tools.insert(id) {
+            self.expanded_tools.remove(&id);
         }
         if let ToolId::History(index) = id {
             self.scroll.ends.truncate(index);
@@ -680,12 +666,6 @@ impl State {
         let scroll = &mut self.scroll;
         if ctrl && key.code == Char('l') {
             return Effect::Clear;
-        }
-        if ctrl && key.code == Char('o') && !scroll.selecting() {
-            self.tools.expand_all = !self.tools.expand_all;
-            self.tools.overrides.clear();
-            scroll.ends.clear();
-            return Effect::None;
         }
         let switch = key.code == BackTab || (key.code == Tab && key.modifiers == Mods::SHIFT);
         if let Some(output) = &mut scroll.output {
