@@ -249,6 +249,39 @@ async fn output_selection_writes_plain_text_to_the_system_clipboard() -> Result<
 }
 
 #[tokio::test]
+async fn tmux_navigation_leaves_only_at_pane_boundaries() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.dir.path();
+    let tmux = bin.join("tmux");
+    fs::write(&tmux, "#!/bin/sh\necho \"$*\" >> \"$HOME/moves\"\n")?;
+    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700))?;
+    let mut cmd = command(&sandbox);
+    cmd.env("TMUX", "/tmp/test,123,0")
+        .env("TMUX_PANE", "%42")
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        );
+    let mut tty = terminal::Terminal::start(cmd, 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("\x0b!!echo ready\r")?; // Empty conversation: Ctrl-K goes straight up.
+    tty.expect(&["[exit 0", "ready"])?;
+    tty.send("draft\x08\x0bV")?; // Left, then focus output locally and select.
+    tty.expect(&["VISUAL LINE", "draft"])?;
+    tty.send("\x0c\x0b\x0a\x0a!")?; // Right, up, return to draft, down.
+    tty.expect(&["draft!"])?;
+    assert_eq!(
+        fs::read_to_string(bin.join("moves"))?,
+        "select-pane -t %42 -U\nselect-pane -t %42 -L\nselect-pane -t %42 -R\nselect-pane -t %42 -U\nselect-pane -t %42 -D\n"
+    );
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
 async fn gx_opens_one_literal_web_url_without_leaving_the_output_pane() -> Result<()> {
     let sandbox = Sandbox::new();
     let bin = sandbox.dir.path();

@@ -127,7 +127,7 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 
 | Input | Action |
 | --- | --- |
-| Enter, Alt-Enter | Send a message, insert a newline (Ctrl-J also inserts a newline in the draft) |
+| Enter, Alt-Enter | Send a message, insert a newline (Ctrl-J also inserts a newline outside tmux) |
 | Ctrl-V | Attach an image from the clipboard |
 | Ctrl-U | Delete back to the start of the current line or clear the menu filter |
 | Ctrl-J or Ctrl-N | Select the next menu item |
@@ -157,6 +157,13 @@ of the last visible non-empty row. Move to the text, then try `v$y` to copy to t
 end of the line or `Vjjy` to copy a selection of lines. **Ctrl-J** returns to your
 draft even while selecting. `i` also returns in Normal mode. Switching panes keeps
 your place in both.
+
+**Inside tmux**, Ctrl-H and Ctrl-L switch to the left and right tmux panes.
+Ctrl-K moves from the draft to the conversation, then to the pane above. If the
+conversation is empty, it goes straight up. Ctrl-J moves from the conversation
+to the draft, then to the pane below. Use Alt-Enter for a newline. Open menus
+still use Ctrl-J/K to move through their items. If you use `vim-tmux-navigator`,
+include `freehand` in `@vim_navigator_pattern` so tmux forwards these keys.
 
 | Conversation | Action |
 | --- | --- |

@@ -528,22 +528,28 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
 }
 
-const SHORTCUTS: [&str; 14] = [
-    "Enter    Send          Alt-Enter    New line",
-    "Ctrl-U   Delete back to start of line",
-    "Ctrl-J/N Next in menu  Ctrl-K/P     Previous in menu",
-    "↑ ↓      History       Ctrl-R       Search input",
-    "Ctrl-K   Output        Ctrl-J       Back to input",
-    "Shift-Tab Toggle panes · v/V select · y copy",
-    "gx       Open link     Ctrl-C twice Quit from output",
-    "PgUp/Dn  Scroll        Wheel        Scroll three lines",
-    "Ctrl-F   Find in chat  End          Jump to latest",
-    "Click    Tool details  Ctrl-O       All tool details",
-    "Ctrl-G   Open editor   Ctrl-V       Paste image",
-    "Alt-P    Model         Ctrl-L       Redraw",
-    "Esc Esc  Rewind with an empty draft",
-    "Esc      Stop/close    Ctrl-D       Quit",
-];
+fn shortcuts(in_tmux: bool) -> [&'static str; 14] {
+    [
+        "Enter    Send          Alt-Enter    New line",
+        "Ctrl-U   Delete back to start of line",
+        "Ctrl-J/N Next in menu  Ctrl-K/P     Previous in menu",
+        "↑ ↓      History       Ctrl-R       Search input",
+        "Ctrl-K   Output        Ctrl-J       Back to input",
+        "Shift-Tab Toggle panes · v/V select · y copy",
+        "gx       Open link     Ctrl-C twice Quit from output",
+        "PgUp/Dn  Scroll        Wheel        Scroll three lines",
+        "Ctrl-F   Find in chat  End          Jump to latest",
+        "Click    Tool details  Ctrl-O       All tool details",
+        "Ctrl-G   Open editor   Ctrl-V       Paste image",
+        if in_tmux {
+            "Alt-P    Model         Ctrl-H/J/K/L tmux panes"
+        } else {
+            "Alt-P    Model         Ctrl-L       Redraw"
+        },
+        "Esc Esc  Rewind with an empty draft",
+        "Esc      Stop/close    Ctrl-D       Quit",
+    ]
+}
 
 impl State {
     pub fn render(&mut self, frame: &mut Frame) {
@@ -593,10 +599,11 @@ impl State {
             .sum::<usize>()
             .min(10) as u16;
         let input_height = count.min((area.height - 5 - image_row).max(1)) + 2 + image_row;
+        let shortcuts = shortcuts(self.tmux_pane.is_some());
         let pop = self
             .menu
             .as_ref()
-            .map_or(if self.shortcuts { SHORTCUTS.len() } else { 0 }, |m| {
+            .map_or(if self.shortcuts { shortcuts.len() } else { 0 }, |m| {
                 m.matches().len().clamp(1, 6) + 1
             });
         let popup_height = (pop as u16).min(area.height.saturating_sub(input_height + 3));
@@ -623,7 +630,7 @@ impl State {
         if let Some(m) = &self.menu {
             menu(frame, popup, m, p);
         } else if self.shortcuts {
-            for (i, line) in SHORTCUTS.into_iter().enumerate() {
+            for (i, line) in shortcuts.into_iter().enumerate() {
                 frame.render_widget(Line::from(line).fg(p.dim), row(popup, i as u16));
             }
         }

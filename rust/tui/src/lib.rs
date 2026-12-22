@@ -248,7 +248,16 @@ pub async fn run(
     let mut terminal = ratatui::try_init()?;
     enable_input()?;
     let mut input = Input::start();
-    let mut state = State::new(initial);
+    let tmux_pane = std::env::var_os("TMUX")
+        .filter(|value| !value.is_empty())
+        .and_then(|_| {
+            std::env::var("TMUX_PANE")
+                .ok()?
+                .strip_prefix('%')?
+                .parse()
+                .ok()
+        });
+    let mut state = State::new(initial, tmux_pane);
     let mut openers = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_millis(60));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -336,6 +345,20 @@ pub async fn run(
                 state.clipboard = Some(Box::pin(
                     async move { Clipboard::Copy(copy_text(&text).await) },
                 ));
+            }
+            Effect::SelectPane(pane, direction) => {
+                // Target the originating pane, even if another client moved focus.
+                let status = tokio::process::Command::new("tmux")
+                    .args(["select-pane", "-t", &format!("%{pane}"), direction])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .status();
+                let result = tokio::time::timeout(Duration::from_millis(500), status).await;
+                if !matches!(result, Ok(Ok(status)) if status.success()) {
+                    state.feedback("Could not switch tmux pane");
+                }
             }
             Effect::OpenLink(None) => state.feedback("No link under cursor"),
             Effect::OpenLink(Some(url)) => {

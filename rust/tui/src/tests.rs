@@ -10,7 +10,7 @@ use ratatui::{Terminal, backend::TestBackend};
 use super::*;
 
 fn demo() -> State {
-    State::new(View {
+    let view = View {
         id: "33dee27cabcdef".into(),
         cwd: "/home/dev/freehand".into(),
         model: "gpt-6.3-astra".into(),
@@ -25,7 +25,8 @@ fn demo() -> State {
         .map(|(k, v)| (k.into(), v.into()))
         .collect(),
         ..View::default()
-    })
+    };
+    State::new(view, None)
 }
 
 fn press(state: &mut State, key: KeyCode) -> Effect {

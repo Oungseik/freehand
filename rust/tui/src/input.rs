@@ -22,6 +22,7 @@ pub(crate) enum Effect {
     Send(Action),
     Copy(String),
     OpenLink(Option<url::Url>),
+    SelectPane(u32, &'static str),
     External(External),
     Clear,
     Quit,
@@ -178,6 +179,7 @@ type ClipboardTask = Pin<Box<dyn Future<Output = Clipboard> + Send>>;
 
 pub(crate) struct State {
     pub view: View,
+    pub tmux_pane: Option<u32>,
     pub editor: TextArea<'static>,
     pub menu: Option<Menu>,
     pub busy: Option<Instant>,
@@ -197,7 +199,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub fn new(view: View) -> Self {
+    pub fn new(view: View, tmux_pane: Option<u32>) -> Self {
         let previous = view
             .history
             .iter()
@@ -210,6 +212,7 @@ impl State {
         editor.set_wrap_mode(WrapMode::WordOrGlyph);
         Self {
             view,
+            tmux_pane,
             editor,
             previous,
             files: FileIndex::default(),
@@ -238,11 +241,11 @@ impl State {
                 self.scroll = Scroll::default();
                 self.menu = None;
             }
-            Update::Reset(view) => *self = Self::new(view),
+            Update::Reset(view) => *self = Self::new(view, self.tmux_pane),
             Update::Rewound { view, draft } => {
                 // A same-session reset normally retains drafts and input history.
                 // Here both must come from the selected point, not the discarded tail.
-                *self = Self::new(view);
+                *self = Self::new(view, self.tmux_pane);
                 self.prefill(draft.into());
             }
             Update::Confirm { title, choices } => {
@@ -586,6 +589,26 @@ impl State {
     pub fn key(&mut self, key: KeyEvent) -> Effect {
         let ctrl = key.modifiers.contains(Mods::CONTROL);
         let alt = key.modifiers.contains(Mods::ALT);
+        let has_output =
+            !self.view.history.is_empty() || !self.stream.is_empty() || self.running.is_some();
+        // vim-tmux-navigator forwards all four directions. Keep vertical moves
+        // inside menus and between Freehand panes; delegate only at the edges.
+        if key.modifiers == Mods::CONTROL
+            && let Some(pane) = self.tmux_pane
+        {
+            let output = self.scroll.output.is_some();
+            match key.code {
+                Char('h') => return Effect::SelectPane(pane, "-L"),
+                Char('l') => return Effect::SelectPane(pane, "-R"),
+                Char('j') if self.menu.is_none() && !output => {
+                    return Effect::SelectPane(pane, "-D");
+                }
+                Char('k') if self.menu.is_none() && (output || !has_output) => {
+                    return Effect::SelectPane(pane, "-U");
+                }
+                _ => (),
+            }
+        }
         let last = self
             .flash
             .take()
@@ -683,7 +706,7 @@ impl State {
             }
             return Effect::None;
         } else if switch || (ctrl && key.code == Char('k')) {
-            if !self.view.history.is_empty() || !self.stream.is_empty() || self.running.is_some() {
+            if has_output {
                 self.shortcuts = false;
                 let output = scroll.saved.take().unwrap_or_default();
                 scroll.ends.truncate(output.message_count());
