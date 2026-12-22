@@ -462,8 +462,11 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
         }
         frame.render_widget(msg.paragraph.scroll((skipped as u16, 0)), bounds);
     }
-    if let Some(output) = &scroll.output {
-        output.paint(frame, area, top);
+    if let Some(output) = &scroll.output
+        && let Some(cursor) = output.paint(frame, area, top)
+    {
+        frame.set_cursor_position(cursor);
+        scroll.cursor_tool = scroll.tool_at(cursor);
     }
     // Live text can grow before the next draw; only committed offsets are stable.
     scroll.ends.truncate(history.len());
@@ -539,7 +542,7 @@ fn shortcuts(in_tmux: bool) -> [&'static str; 14] {
         "gx       Open link     Ctrl-C twice Quit from output",
         "PgUp/Dn  Scroll        Wheel        Scroll three lines",
         "Ctrl-F   Find in chat  End          Jump to latest",
-        "Click    Tool details  Ctrl-O       All tool details",
+        "Tab/Enter Toggle tool  Ctrl-O       Toggle all tools",
         "Ctrl-G   Open editor   Ctrl-V       Paste image",
         if in_tmux {
             "Alt-P    Model         Ctrl-H/J/K/L tmux panes"
@@ -554,6 +557,7 @@ fn shortcuts(in_tmux: bool) -> [&'static str; 14] {
 impl State {
     pub fn render(&mut self, frame: &mut Frame) {
         self.scroll.headers.clear();
+        self.scroll.cursor_tool = None;
         let p = Palette::resolve(&self.view.theme);
         let area = frame.area();
         let image_row = u16::from(!self.images.is_empty());
@@ -745,6 +749,8 @@ impl State {
             match (output.selecting(), footer.width) {
                 (true, ..=32) => "y copy",
                 (true, _) => "y copy · Esc cancel",
+                (false, ..=34) if self.scroll.cursor_tool.is_some() => "Tab toggle",
+                (false, _) if self.scroll.cursor_tool.is_some() => "Tab/Enter toggle · i input",
                 (false, ..=27) => "i input",
                 (false, 28..=40) => "v select · i input",
                 (false, 41..=51) => "hjkl move · v/V select · i input",

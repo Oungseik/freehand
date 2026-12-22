@@ -10,7 +10,7 @@ use crossterm::event::{
     KeyCode::*, KeyEvent, KeyModifiers as Mods, MouseButton, MouseEvent, MouseEventKind,
 };
 use freehand_core::{Attachment, Prompt};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui_textarea::{DataCursor, TextArea, WrapMode};
 
 use crate::output::Output;
@@ -66,7 +66,7 @@ pub(crate) enum ToolId {
 #[derive(Clone, Default)]
 pub(crate) struct ToolFolds {
     pub expand_all: bool,
-    // Clicks override the Ctrl-O setting until the next global toggle.
+    // Individual toggles override the Ctrl-O setting until the next global toggle.
     overrides: HashSet<ToolId>,
 }
 
@@ -94,6 +94,7 @@ pub(crate) struct Scroll {
     // or the user scrolls elsewhere. Only one of output and saved is populated.
     pub saved: Option<Output>,
     pub headers: Vec<(Rect, ToolId)>,
+    pub cursor_tool: Option<ToolId>,
     pub top: Option<usize>,
     pub jump: Option<usize>,
     pub page: isize,
@@ -105,6 +106,12 @@ pub(crate) struct Scroll {
 }
 
 impl Scroll {
+    pub fn tool_at(&self, position: Position) -> Option<ToolId> {
+        self.headers
+            .iter()
+            .find_map(|(area, id)| area.contains(position).then_some(*id))
+    }
+
     pub fn selecting(&self) -> bool {
         self.output.as_ref().is_some_and(Output::selecting)
     }
@@ -550,6 +557,17 @@ impl State {
         Effect::None
     }
 
+    fn toggle_tool(&mut self, id: ToolId) {
+        if !self.tools.overrides.insert(id) {
+            self.tools.overrides.remove(&id);
+        }
+        if let ToolId::History(index) = id {
+            self.scroll.ends.truncate(index);
+        }
+        // Pin the current view before the new tool height moves the bottom.
+        self.scroll.top.get_or_insert(self.scroll.bottom);
+    }
+
     pub fn mouse(&mut self, event: MouseEvent) -> bool {
         if self.view.trust.is_some() || self.menu.is_some() {
             return false;
@@ -558,23 +576,10 @@ impl State {
             MouseEventKind::Down(MouseButton::Left)
                 if event.modifiers.is_empty() && !self.scroll.selecting() =>
             {
-                let pos = (event.column, event.row).into();
-                let Some(&(_, id)) = self
-                    .scroll
-                    .headers
-                    .iter()
-                    .find(|(area, _)| area.contains(pos))
-                else {
+                let Some(id) = self.scroll.tool_at((event.column, event.row).into()) else {
                     return false;
                 };
-                if !self.tools.overrides.insert(id) {
-                    self.tools.overrides.remove(&id);
-                }
-                if let ToolId::History(index) = id {
-                    self.scroll.ends.truncate(index);
-                }
-                // Pin the current view before the new tool height moves the bottom.
-                self.scroll.top.get_or_insert(self.scroll.bottom);
+                self.toggle_tool(id);
                 return true;
             }
             MouseEventKind::ScrollUp => -3,
@@ -688,12 +693,21 @@ impl State {
                 || (ctrl && key.code == Char('j'))
                 || (!output.selecting() && key.code == Char('i') && !ctrl && !alt)
             {
-                output.blur();
+                output.reset_motion();
                 scroll.saved = scroll.output.take();
                 scroll.snapshot = None;
                 if scroll.top == Some(scroll.bottom) {
                     scroll.top = None;
                 }
+                return Effect::None;
+            }
+            if matches!(key.code, Tab | Enter)
+                && key.modifiers.is_empty()
+                && !output.selecting()
+                && let Some(id) = scroll.cursor_tool
+            {
+                output.reset_motion();
+                self.toggle_tool(id);
                 return Effect::None;
             }
             let half = scroll.page / 2 + 1;

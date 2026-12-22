@@ -435,6 +435,45 @@ fn click_toggles_only_the_selected_tool_even_on_a_wrapped_description() {
 }
 
 #[test]
+fn tab_and_enter_toggle_only_the_tool_title_under_the_output_cursor() {
+    let mut app = demo();
+    for (description, result) in [
+        ("First tool", "unrelated"),
+        ("Check the current branch in this repository", "main"),
+    ] {
+        app.update(Update::Append(Entry::Tool {
+            command: "git branch".into(),
+            description: description.into(),
+            result: format!("{result}\n[exit 0]"),
+        }));
+    }
+    press(&mut app, BackTab);
+    // Initial focus is the last wrapped row of the second title.
+    let folded = screen(&mut app, 30, 20);
+    press(&mut app, Tab);
+    let open = screen(&mut app, 30, 20);
+    assert!(
+        open.contains("│ main") && !open.contains("unrelated"),
+        "{open}"
+    );
+    press(&mut app, Enter);
+    assert_eq!(screen(&mut app, 30, 20), folded);
+
+    keys(&mut app, "V");
+    press(&mut app, Enter);
+    let selecting = screen(&mut app, 30, 20);
+    assert!(selecting.contains("VISUAL LINE") && !selecting.contains("│ main"));
+    press(&mut app, Esc);
+    press(&mut app, Enter);
+    screen(&mut app, 30, 20);
+    keys(&mut app, "jj"); // Move past the command onto its result.
+    screen(&mut app, 30, 20);
+    press(&mut app, Tab);
+    assert_eq!(keys(&mut app, "yy"), Effect::Copy("main".into()));
+    assert!(screen(&mut app, 30, 20).contains("│ main"));
+}
+
+#[test]
 fn toggling_a_long_result_near_the_bottom_keeps_the_title_in_place() {
     let mut app = demo();
     app.update(Update::Append(Entry::Notice("earlier\n".repeat(10))));

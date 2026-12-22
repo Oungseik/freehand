@@ -7,7 +7,7 @@ use linkify::{LinkFinder, LinkKind};
 use ratatui::{
     Frame,
     buffer::CellWidth,
-    layout::Rect,
+    layout::{Position, Rect},
     style::{Modifier, Style},
     text::Text,
 };
@@ -137,7 +137,7 @@ impl Output {
         self.starts.len()
     }
 
-    pub fn blur(&mut self) {
+    pub fn reset_motion(&mut self) {
         self.clear_selection();
         self.column = None;
     }
@@ -377,7 +377,8 @@ impl Output {
         top.min(row).max((row + 1).saturating_sub(height))
     }
 
-    pub fn paint(&self, frame: &mut Frame, area: Rect, top: usize) {
+    pub fn paint(&self, frame: &mut Frame, area: Rect, top: usize) -> Option<Position> {
+        let mut cursor = None;
         let selection = self.range();
         let cursor_row = self.row(self.cursor);
         for (y, row) in self
@@ -407,10 +408,13 @@ impl Output {
                 }
             }
             if y == cursor_row {
-                frame
-                    .set_cursor_position((area.x + col(self.cursor).min(area.width - 1), screen_y));
+                cursor = Some(Position::new(
+                    area.x + col(self.cursor).min(area.width - 1),
+                    screen_y,
+                ));
             }
         }
+        cursor
     }
 
     pub fn vertical(&mut self, delta: isize) {
