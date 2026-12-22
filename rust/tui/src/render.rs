@@ -535,7 +535,7 @@ const SHORTCUTS: [&str; 14] = [
     "↑ ↓      History       Ctrl-R       Search input",
     "Ctrl-K   Output        Ctrl-J       Back to input",
     "Shift-Tab Toggle panes · v/V select · y copy",
-    "gx       Open web link under output cursor",
+    "gx       Open link     Ctrl-C twice Quit from output",
     "PgUp/Dn  Scroll        Wheel        Scroll three lines",
     "Ctrl-F   Find in chat  End          Jump to latest",
     "Click    Tool details  Ctrl-O       All tool details",

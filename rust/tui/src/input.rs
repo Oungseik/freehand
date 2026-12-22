@@ -636,6 +636,19 @@ impl State {
         let empty = self.editor.is_empty() && self.images.is_empty();
         let busy = self.busy.is_some() || self.running.is_some();
         let until = Instant::now() + Duration::from_secs(2);
+        if ctrl && key.code == Char('c') {
+            if busy {
+                return Effect::Send(Action::Cancel);
+            }
+            if self.scroll.output.is_none() && !empty {
+                self.next_draft();
+            } else if last == Some(QUIT) {
+                return Effect::Send(Action::Quit);
+            } else {
+                self.flash = Some((until, QUIT));
+            }
+            return Effect::None;
+        }
         let scroll = &mut self.scroll;
         if ctrl && key.code == Char('l') {
             return Effect::Clear;
@@ -662,7 +675,6 @@ impl State {
             }
             let half = scroll.page / 2 + 1;
             match key.code {
-                Char('c') if ctrl && busy => return Effect::Send(Action::Cancel),
                 Char('u') if ctrl => scroll.shift(-half),
                 Char('d') if ctrl => scroll.shift(half),
                 PageUp => scroll.shift(-scroll.page),
@@ -689,18 +701,6 @@ impl State {
                 scroll.top = None;
                 if !self.view.history.is_empty() {
                     self.flash = Some((until, REWIND));
-                }
-            }
-            Char('c') if ctrl => {
-                if busy {
-                    return Effect::Send(Action::Cancel);
-                }
-                if !empty {
-                    self.next_draft();
-                } else if last == Some(QUIT) {
-                    return Effect::Send(Action::Quit);
-                } else {
-                    self.flash = Some((until, QUIT));
                 }
             }
             Char('d') if ctrl && empty => {

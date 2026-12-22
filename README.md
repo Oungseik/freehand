@@ -168,7 +168,8 @@ your place in both.
 | `v` / `V` | Select characters / whole logical lines. Move to extend the selection. |
 | `vi"` | Select inside double quotes on this line. Also works with single quotes, backticks and paired `()`, `[]`, `{}`. |
 | `y` / `yy` | Copy the selection / current line to the clipboard via `wl-copy` or `xclip` |
-| Esc | Cancel the selection without stopping generation. Use Ctrl-C to interrupt work. |
+| Esc | Cancel the selection without stopping generation. |
+| Ctrl-C | Interrupt active work. When idle, press twice within two seconds to quit from output. |
 
 The view holds incoming updates while selecting and catches up after `y` or Esc.
 Copying preserves tabs and real line breaks, not soft wraps, and omits prompt and tool gutters.

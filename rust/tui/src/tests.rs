@@ -950,3 +950,19 @@ fn gx_only_opens_web_links_at_the_cursor() {
         ))
     );
 }
+
+#[test]
+fn ctrl_c_confirms_quit_in_idle_output_without_clearing_the_draft() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Notice("result".into())));
+    app.paste("draft");
+    ctrl(&mut app, 'k');
+    screen(&mut app, 54, 12);
+    assert_eq!(ctrl(&mut app, 'c'), Effect::None);
+    assert!(screen(&mut app, 54, 12).contains("Press Ctrl-C again to quit"));
+    // An intervening key cancels confirmation, even when it starts a selection.
+    keys(&mut app, "v");
+    assert_eq!(ctrl(&mut app, 'c'), Effect::None);
+    assert_eq!(app.draft(), "draft");
+    assert_eq!(ctrl(&mut app, 'c'), Effect::Send(Action::Quit));
+}
