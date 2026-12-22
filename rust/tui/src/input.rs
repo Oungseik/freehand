@@ -21,6 +21,7 @@ pub(crate) enum Effect {
     None,
     Send(Action),
     Copy(String),
+    OpenLink(Option<url::Url>),
     External(External),
     Clear,
     Quit,
@@ -353,6 +354,10 @@ impl State {
             Update::Quit => return Effect::Quit,
         }
         Effect::None
+    }
+
+    pub fn feedback(&mut self, message: &'static str) {
+        self.flash = Some((Instant::now() + Duration::from_secs(2), message));
     }
 
     pub fn ticking(&self) -> bool {

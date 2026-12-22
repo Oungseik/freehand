@@ -249,6 +249,40 @@ async fn output_selection_writes_plain_text_to_the_system_clipboard() -> Result<
 }
 
 #[tokio::test]
+async fn gx_opens_one_literal_web_url_without_leaving_the_output_pane() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.dir.path();
+    let opener = bin.join("xdg-open");
+    fs::write(
+        &opener,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/opened\"\n",
+    )?;
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o700))?;
+    let mut cmd = command(&sandbox);
+    cmd.env(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH")?),
+    );
+    let mut tty = terminal::Terminal::start(cmd, 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    let url = "http://localhost:3000/docs?a=1&b=$HOME#test";
+    tty.send(&format!("!!echo 'See {url}.'\r"))?;
+    tty.expect(&["[exit 0", url])?;
+    tty.send("\x0bkgx")?;
+    tty.expect(&["NORMAL", "No link under cursor"])?;
+    tty.send("wgx")?;
+    tty.expect(&["NORMAL", "Opened link"])?;
+    assert_eq!(fs::read_to_string(bin.join("opened"))?, format!("{url}\n"));
+    fs::write(&opener, "#!/bin/sh\nexit 1\n")?;
+    tty.send("gx")?;
+    tty.expect(&["NORMAL", "Could not open link"])?;
+    tty.send("i")?;
+    tty.quit().await
+}
+
+#[tokio::test]
 async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let sandbox = Sandbox::new();

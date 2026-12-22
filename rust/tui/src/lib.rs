@@ -10,6 +10,7 @@ pub use clipboard::copy_text;
 
 use std::io::{self, Write, stdout};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -248,6 +249,7 @@ pub async fn run(
     enable_input()?;
     let mut input = Input::start();
     let mut state = State::new(initial);
+    let mut openers = tokio::task::JoinSet::new();
     let mut ticks = tokio::time::interval(Duration::from_millis(60));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut redraw = true;
@@ -269,10 +271,22 @@ pub async fn run(
                     Clipboard::Image(image) => if let Err(e) = image.and_then(|bytes| state.attach(bytes)) {
                         state.update(Update::Notice(e.to_string()));
                     },
-                    Clipboard::Copy(result) => state.flash = Some((
-                        std::time::Instant::now() + Duration::from_secs(2),
-                        if result.is_ok() { "Copied to clipboard" } else { "Copy failed · wl-copy/xclip" },
-                    )),
+                    Clipboard::Copy(result) => state.feedback(if result.is_ok() {
+                        "Copied to clipboard"
+                    } else {
+                        "Copy failed · wl-copy/xclip"
+                    }),
+                }
+                Effect::None
+            }
+            result = openers.join_next(), if !openers.is_empty() => {
+                // A slow opener must not replace a newer notice or input prompt.
+                if state.scroll.output.is_some() && state.flash.is_none() {
+                    state.feedback(if matches!(result, Some(Ok(true))) {
+                        "Opened link"
+                    } else {
+                        "Could not open link · xdg-open"
+                    });
                 }
                 Effect::None
             }
@@ -322,6 +336,21 @@ pub async fn run(
                 state.clipboard = Some(Box::pin(
                     async move { Clipboard::Copy(copy_text(&text).await) },
                 ));
+            }
+            Effect::OpenLink(None) => state.feedback("No link under cursor"),
+            Effect::OpenLink(Some(url)) => {
+                // xdg-open may live as long as the browser. Never hand off the TTY
+                // or block navigation while we wait for its exit status.
+                openers.spawn(async move {
+                    tokio::process::Command::new("xdg-open")
+                        .arg(url.as_str())
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await
+                        .is_ok_and(|status| status.success())
+                });
             }
             Effect::External(program) => {
                 // Stop the background event reader before handing the TTY to the child.

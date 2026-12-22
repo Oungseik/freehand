@@ -3,8 +3,16 @@
 use std::ops::Range;
 
 use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers};
-use ratatui::{Frame, buffer::CellWidth, layout::Rect, style::Style, text::Text};
+use linkify::{LinkFinder, LinkKind};
+use ratatui::{
+    Frame,
+    buffer::CellWidth,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Text,
+};
 use unicode_segmentation::UnicodeSegmentation;
+use url::Url;
 
 use crate::input::Effect;
 
@@ -17,6 +25,11 @@ pub(crate) enum Gutter {
     Tool {
         first_span: usize,
     },
+}
+
+struct MarkdownLink {
+    label: Range<usize>,
+    destination: Range<usize>,
 }
 
 struct Row {
@@ -37,6 +50,7 @@ struct Bookmark {
 pub(crate) struct Output {
     text: String,
     rows: Vec<Row>,
+    links: Vec<MarkdownLink>,
     starts: Vec<usize>,
     restore: Option<Bookmark>,
     cursor: usize,
@@ -193,6 +207,10 @@ impl Output {
             self.text.truncate(start);
             self.rows
                 .truncate(self.rows.partition_point(|r| r.bytes.start < start));
+            self.links.truncate(
+                self.links
+                    .partition_point(|link| link.destination.end <= start),
+            );
             self.starts.truncate(messages);
         }
     }
@@ -205,22 +223,41 @@ impl Output {
                 Gutter::Tool { first_span } => (if n == 0 { first_span } else { 1 }, 1),
                 _ => (0, usize::MAX),
             };
+            let base = self.text.len();
+            let mut underline = None;
+            let mut label = None;
             let mut raw = String::new();
             let mut content = 0..0;
             for (i, span) in line.spans.iter().enumerate() {
                 if i == skip {
                     content.start = raw.len();
                 }
+                let before = raw.len();
                 raw.extend(
                     span.content
                         .chars()
                         .filter(|c| *c == '\t' || !c.is_control()),
                 );
+                // tui-markdown emits underlined label spans, " (", the underlined
+                // destination and ")". Keep that association before soft wrapping.
+                if span.style.add_modifier.contains(Modifier::UNDERLINED) {
+                    underline.get_or_insert(base + before);
+                    if let Some(label) = label.take() {
+                        self.links.push(MarkdownLink {
+                            label,
+                            destination: base + before..base + raw.len(),
+                        });
+                    }
+                } else {
+                    label = underline
+                        .take()
+                        .filter(|_| span.content == " (")
+                        .map(|start| start..base + before);
+                }
                 if i < skip.saturating_add(take) {
                     content.end = raw.len();
                 }
             }
-            let base = self.text.len();
             self.text.push_str(&raw[content.clone()]);
             self.text.push('\n');
             wrap(&raw, limit.into(), |bytes| {
@@ -257,6 +294,28 @@ impl Output {
         let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
         let end = at + self.text[at..].find('\n').unwrap_or(self.text.len() - at);
         start..end
+    }
+
+    fn web_link(&self, line: Range<usize>) -> Option<Url> {
+        let idx = self
+            .links
+            .partition_point(|link| link.destination.end <= self.cursor);
+        let target = if let Some(link) = self.links.get(idx).filter(|link| {
+            link.label.contains(&self.cursor) || link.destination.contains(&self.cursor)
+        }) {
+            &self.text[link.destination.clone()]
+        } else {
+            let offset = self.cursor - line.start;
+            LinkFinder::new()
+                .kinds(&[LinkKind::Url])
+                .links(&self.text[line])
+                .find(|link| (link.start()..link.end()).contains(&offset))?
+                .as_str()
+        };
+        let (scheme, _) = target.split_once("://")?;
+        let url = Url::parse(target).ok()?;
+        (matches!(url.scheme(), "http" | "https") && scheme.eq_ignore_ascii_case(url.scheme()))
+            .then_some(url)
     }
 
     // The separator on an empty line is its only copyable character.
@@ -523,6 +582,9 @@ impl Output {
                     }
                     Char('$') => self.cursor = self.previous(line.end).max(line.start),
                     Char('g') if pending == Some('g') => self.cursor = 0,
+                    Char('x') if pending == Some('g') && !self.selecting() => {
+                        return Effect::OpenLink(self.web_link(line));
+                    }
                     Char('G') | End => {
                         self.cursor = self.previous(self.rows[self.last()].bytes.end)
                     }

@@ -164,6 +164,7 @@ your place in both.
 | `w` `b` `e` | Next word, previous word, end of word |
 | `0` `^` `$` | Start, first non-blank character or end of a logical line |
 | `gg` `G`, Ctrl-U / Ctrl-D | Jump to the start or end, move half a page |
+| `gx` | Open the HTTP(S) URL or Markdown link under the cursor via `xdg-open` (Normal mode). |
 | `v` / `V` | Select characters / whole logical lines. Move to extend the selection. |
 | `vi"` | Select inside double quotes on this line. Also works with single quotes, backticks and paired `()`, `[]`, `{}`. |
 | `y` / `yy` | Copy the selection / current line to the clipboard via `wl-copy` or `xclip` |

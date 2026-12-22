@@ -14,6 +14,7 @@ freehand-core.workspace = true
 tokio.workspace = true
 crossterm = "0.29"
 ignore = "0.4"
+linkify = "0.12"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache", "unstable-rendered-line-info"] }
 ratatui-textarea = "0.9.5"
 shell-words = "1"
@@ -21,3 +22,4 @@ tempfile.workspace = true
 tui-markdown = { version = "0.3.15", default-features = false }
 unicode-segmentation = "1"
 unicode-width = "0.2"
+url = "2"

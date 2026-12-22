@@ -905,3 +905,48 @@ fn output_selection_below_a_reflowing_table_survives_resize_and_release() {
     screen(&mut app, 80, 18);
     assert_eq!(keys(&mut app, "yy"), Effect::Copy("Some text here".into()));
 }
+
+#[test]
+fn gx_follows_a_styled_markdown_label_and_its_wrapped_destination() {
+    let mut app = demo();
+    let url = "https://example.org/doc_(v2)/guide?lang=文#intro";
+    app.update(Update::Append(Entry::Assistant(format!(
+        "[**Read** more]({url}) · [Other](https://example.org/other)"
+    ))));
+    ctrl(&mut app, 'k');
+    screen(&mut app, 90, 14);
+    let expected = Effect::OpenLink(Some(url.parse().unwrap()));
+    assert_eq!(keys(&mut app, "gggx"), expected);
+    assert_eq!(keys(&mut app, "wgx"), expected);
+    screen(&mut app, 23, 14);
+    assert_eq!(keys(&mut app, "0jjgx"), expected);
+    assert_eq!(
+        keys(&mut app, "Ghgx"),
+        Effect::OpenLink(Some("https://example.org/other".parse().unwrap()))
+    );
+    assert_eq!(keys(&mut app, "vgx"), Effect::None);
+    assert_eq!(keys(&mut app, "y"), Effect::Copy("r".into()));
+}
+
+#[test]
+fn gx_only_opens_web_links_at_the_cursor() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Assistant(
+        "[local](file:///tmp/example) [run](javascript:alert(1))".into(),
+    )));
+    app.update(Update::Append(Entry::Notice(
+        "ftp://example.org/docs\nSee (https://example.org/wiki/Rust_(language)).".into(),
+    )));
+    ctrl(&mut app, 'k');
+    screen(&mut app, 90, 15);
+    assert_eq!(keys(&mut app, "gggx"), Effect::OpenLink(None));
+    assert_eq!(keys(&mut app, "$hhgx"), Effect::OpenLink(None));
+    assert_eq!(keys(&mut app, "Gk0gx"), Effect::OpenLink(None));
+    assert_eq!(keys(&mut app, "Ggx"), Effect::OpenLink(None));
+    assert_eq!(
+        keys(&mut app, "hhgx"),
+        Effect::OpenLink(Some(
+            "https://example.org/wiki/Rust_(language)".parse().unwrap()
+        ))
+    );
+}

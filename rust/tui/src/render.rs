@@ -528,13 +528,14 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
 }
 
-const SHORTCUTS: [&str; 13] = [
+const SHORTCUTS: [&str; 14] = [
     "Enter    Send          Alt-Enter    New line",
     "Ctrl-U   Delete back to start of line",
     "Ctrl-J/N Next in menu  Ctrl-K/P     Previous in menu",
     "↑ ↓      History       Ctrl-R       Search input",
     "Ctrl-K   Output        Ctrl-J       Back to input",
     "Shift-Tab Toggle panes · v/V select · y copy",
+    "gx       Open web link under output cursor",
     "PgUp/Dn  Scroll        Wheel        Scroll three lines",
     "Ctrl-F   Find in chat  End          Jump to latest",
     "Click    Tool details  Ctrl-O       All tool details",
@@ -724,7 +725,12 @@ impl State {
             }
         } else if let Some((_, msg)) = self.flash {
             if self.scroll.output.is_some() && msg.width() > usize::from(footer.width) {
-                msg.split_once(" · ").map_or("Copied", |(brief, _)| brief)
+                match msg {
+                    "Copied to clipboard" => "Copied",
+                    "No link under cursor" => "No link",
+                    "Could not open link · xdg-open" => "Open failed",
+                    _ => msg.split_once(" · ").map_or(msg, |(brief, _)| brief),
+                }
             } else {
                 msg
             }
@@ -734,7 +740,8 @@ impl State {
                 (true, _) => "y copy · Esc cancel",
                 (false, ..=27) => "i input",
                 (false, 28..=40) => "v select · i input",
-                (false, _) => "hjkl move · v/V select · i input",
+                (false, 41..=51) => "hjkl move · v/V select · i input",
+                (false, _) => "hjkl move · v/V select · gx open · i input",
             }
         } else if self.editor.lines()[0].starts_with("!!") {
             "Private shell"
