@@ -3,7 +3,10 @@
 mod clipboard;
 mod files;
 mod input;
+mod output;
 mod render;
+
+pub use clipboard::copy_text;
 
 use std::io::{self, Write, stdout};
 use std::path::{Path, PathBuf};
@@ -23,7 +26,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
 use freehand_core::Prompt;
-use input::{Effect, State};
+use input::{Clipboard, Effect, State};
 
 #[derive(Debug, Default)]
 pub struct View {
@@ -259,11 +262,17 @@ pub async fn run(
         redraw = true;
         let effect = tokio::select! {
             // Preserve key order (including an immediate Enter) while the clipboard
-            // is read, but keep draining model updates and rendering the terminal.
+            // is in use, but keep draining model updates and rendering the terminal.
             result = async { state.clipboard.as_mut().unwrap().await }, if state.clipboard.is_some() => {
                 state.clipboard = None;
-                if let Err(e) = result.and_then(|bytes| state.attach(bytes)) {
-                    state.update(Update::Notice(e.to_string()));
+                match result {
+                    Clipboard::Image(image) => if let Err(e) = image.and_then(|bytes| state.attach(bytes)) {
+                        state.update(Update::Notice(e.to_string()));
+                    },
+                    Clipboard::Copy(result) => state.flash = Some((
+                        std::time::Instant::now() + Duration::from_secs(2),
+                        if result.is_ok() { "Copied to clipboard" } else { "Copy failed · wl-copy/xclip" },
+                    )),
                 }
                 Effect::None
             }
@@ -308,6 +317,11 @@ pub async fn run(
                 if actions.send(action).is_err() || quit {
                     break;
                 }
+            }
+            Effect::Copy(text) => {
+                state.clipboard = Some(Box::pin(
+                    async move { Clipboard::Copy(copy_text(&text).await) },
+                ));
             }
             Effect::External(program) => {
                 // Stop the background event reader before handing the TTY to the child.

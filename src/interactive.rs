@@ -4,14 +4,7 @@ use freehand_core::{Config, Event, Prompt, Record, Run, Session, Status, auth};
 use freehand_openai::Client;
 use freehand_tui::{Action, Entry, Update, View};
 use serde_json::json;
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{collections::BTreeMap, fs, io::Write, path::Path, time::Duration};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
@@ -95,7 +88,7 @@ fn entries(options: &[&str]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn copy(s: &Session, arg: &str) -> Result<String> {
+async fn copy(s: &Session, arg: &str) -> Result<String> {
     let index = if arg.is_empty() || arg == "code" {
         1
     } else {
@@ -124,29 +117,8 @@ fn copy(s: &Session, arg: &str) -> Result<String> {
     } else {
         reply
     };
-    for (program, args) in [
-        ("wl-copy", vec![]),
-        ("xclip", vec!["-selection", "clipboard"]),
-    ] {
-        let Ok(mut child) = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        child
-            .stdin
-            .take()
-            .context("No clipboard input")?
-            .write_all(data.as_bytes())?;
-        if child.wait()?.success() {
-            return Ok("Copied to clipboard".into());
-        }
-    }
-    bail!("Clipboard unavailable. Install wl-clipboard or xclip.")
+    freehand_tui::copy_text(data).await?;
+    Ok("Copied to clipboard".into())
 }
 
 fn event(tx: &UnboundedSender<Update>, e: Event) {
@@ -441,6 +413,8 @@ impl Controller {
                 "Freehand  ·  Enter to send, Alt-Enter for a newline, Esc to interrupt\n",
                 "Ctrl-V attaches an image  ·  Backspace at start removes the last one\n",
                 "Ctrl-U deletes back to line start  ·  In menus: Ctrl-J/N next, Ctrl-K/P previous\n",
+                "Ctrl-K output  ·  Ctrl-J input  ·  Shift-Tab toggle panes\n",
+                "In output: hjkl move  ·  v/V select  ·  y copy  ·  i return\n",
                 "Wheel or PgUp/PgDn to scroll  ·  End to jump to latest  ·  Ctrl-F find\n",
                 "Ctrl-O command output  ·  Ctrl-R history  ·  Esc Esc rewind with an empty draft\n",
                 "!command shares output  ·  !!command keeps it private  ·  @ completes paths\n",
@@ -548,7 +522,7 @@ impl Controller {
                 fs::File::create_new(&path)?.write_all(s.export(html).as_bytes())?;
                 self.notice(format!("Exported to {}", path.display()));
             }
-            "copy" => self.notice(copy(s, arg)?),
+            "copy" => self.notice(copy(s, arg).await?),
             "diff" => {
                 let path = (!matches!(arg, "" | "all")).then(|| Path::new(arg));
                 let diff = s.snapshots().diff(arg == "all", path)?;

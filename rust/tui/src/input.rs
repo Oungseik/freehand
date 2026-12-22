@@ -13,17 +13,20 @@ use freehand_core::{Attachment, Prompt};
 use ratatui::layout::Rect;
 use ratatui_textarea::{DataCursor, TextArea, WrapMode};
 
+use crate::output::Output;
 use crate::{Action, Entry, External, Update, View, files::FileIndex};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
     None,
     Send(Action),
+    Copy(String),
     External(External),
     Clear,
     Quit,
 }
 
+#[derive(Clone)]
 pub(crate) struct Running {
     pub command: String,
     pub description: String,
@@ -58,7 +61,7 @@ pub(crate) enum ToolId {
     Running,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ToolFolds {
     pub expand_all: bool,
     // Clicks override the Ctrl-O setting until the next global toggle.
@@ -71,23 +74,49 @@ impl ToolFolds {
     }
 }
 
+/// Last painted output. History is append-only until reset, so only the mutable
+/// tail and the presentation settings need to be retained for Visual mode.
+pub(crate) struct Snapshot {
+    pub width: u16,
+    pub count: usize,
+    pub stream: String,
+    pub running: Option<Running>,
+    pub tools: ToolFolds,
+}
+
 #[derive(Default)]
 pub(crate) struct Scroll {
+    pub output: Option<Output>,
+    pub snapshot: Option<Snapshot>,
+    // Keep the committed index between pane switches, until the draft is sent
+    // or the user scrolls elsewhere. Only one of output and saved is populated.
+    pub saved: Option<Output>,
     pub headers: Vec<(Rect, ToolId)>,
     pub top: Option<usize>,
     pub jump: Option<usize>,
     pub page: isize,
     pub bottom: usize,
-    pub width: u16,
+    /// Wrapping width and width used to format Markdown tables and image labels.
+    pub widths: (u16, u16),
     /// Exclusive end row of each committed message, including its spacer.
     pub ends: Vec<usize>,
 }
 
 impl Scroll {
+    pub fn selecting(&self) -> bool {
+        self.output.as_ref().is_some_and(Output::selecting)
+    }
+
     fn shift(&mut self, rows: isize) {
+        self.saved = None;
         let top = self.top.unwrap_or(self.bottom).saturating_add_signed(rows);
-        // None follows incoming messages once we reach the bottom again.
-        self.top = (top < self.bottom).then_some(top);
+        // Only the input pane follows new messages at the bottom.
+        if let Some(output) = &mut self.output {
+            output.vertical(rows);
+            self.top = Some(top.min(self.bottom));
+        } else {
+            self.top = (top < self.bottom).then_some(top);
+        }
     }
 }
 
@@ -139,7 +168,12 @@ impl Menu {
     }
 }
 
-type ClipboardRead = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
+pub(crate) enum Clipboard {
+    Image(Result<Vec<u8>>),
+    Copy(Result<()>),
+}
+
+type ClipboardTask = Pin<Box<dyn Future<Output = Clipboard> + Send>>;
 
 pub(crate) struct State {
     pub view: View,
@@ -153,7 +187,7 @@ pub(crate) struct State {
     pub shortcuts: bool,
     pub scroll: Scroll,
     pub flash: Option<(Instant, &'static str)>,
-    pub clipboard: Option<ClipboardRead>,
+    pub clipboard: Option<ClipboardTask>,
     pub images: Vec<Attachment>,
     files: FileIndex,
     unsent: VecDeque<Prompt>,
@@ -359,7 +393,7 @@ impl State {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.view.trust.is_some() {
+        if self.view.trust.is_some() || (self.scroll.output.is_some() && self.menu.is_none()) {
             return;
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -464,6 +498,7 @@ impl State {
         }
         self.next_draft();
         self.scroll.top = None;
+        self.scroll.saved = None;
         Effect::Send(Action::Submit(prompt))
     }
 
@@ -479,7 +514,10 @@ impl State {
         let selected = matches.get(menu.selected).map(|(name, _)| name.clone());
         match (&menu.kind, selected) {
             (Kind::History, Some(text)) => self.prefill(text.into()),
-            (Kind::Find, Some(index)) => self.scroll.jump = index.parse().ok(),
+            (Kind::Find, Some(index)) => {
+                self.scroll.saved = None;
+                self.scroll.jump = index.parse().ok();
+            }
             (Kind::Commands, Some(name)) => {
                 self.replace_text(&name);
                 if name == "/rename" {
@@ -509,7 +547,9 @@ impl State {
             return false;
         }
         let rows = match event.kind {
-            MouseEventKind::Down(MouseButton::Left) if event.modifiers.is_empty() => {
+            MouseEventKind::Down(MouseButton::Left)
+                if event.modifiers.is_empty() && !self.scroll.selecting() =>
+            {
                 let pos = (event.column, event.row).into();
                 let Some(&(_, id)) = self
                     .scroll
@@ -535,7 +575,7 @@ impl State {
         };
         let previous = self.scroll.top;
         self.scroll.shift(rows);
-        self.scroll.top != previous
+        self.scroll.output.is_some() || self.scroll.top != previous
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Effect {
@@ -592,6 +632,48 @@ impl State {
         let busy = self.busy.is_some() || self.running.is_some();
         let until = Instant::now() + Duration::from_secs(2);
         let scroll = &mut self.scroll;
+        if ctrl && key.code == Char('l') {
+            return Effect::Clear;
+        }
+        if ctrl && key.code == Char('o') && !scroll.selecting() {
+            self.tools.expand_all = !self.tools.expand_all;
+            self.tools.overrides.clear();
+            scroll.ends.clear();
+            return Effect::None;
+        }
+        let switch = key.code == BackTab || (key.code == Tab && key.modifiers == Mods::SHIFT);
+        if let Some(output) = &mut scroll.output {
+            if switch
+                || (ctrl && key.code == Char('j'))
+                || (!output.selecting() && key.code == Char('i') && !ctrl && !alt)
+            {
+                output.blur();
+                scroll.saved = scroll.output.take();
+                scroll.snapshot = None;
+                if scroll.top == Some(scroll.bottom) {
+                    scroll.top = None;
+                }
+                return Effect::None;
+            }
+            let half = scroll.page / 2 + 1;
+            match key.code {
+                Char('c') if ctrl && busy => return Effect::Send(Action::Cancel),
+                Char('u') if ctrl => scroll.shift(-half),
+                Char('d') if ctrl => scroll.shift(half),
+                PageUp => scroll.shift(-scroll.page),
+                PageDown => scroll.shift(scroll.page),
+                _ => return output.key(key),
+            }
+            return Effect::None;
+        } else if switch || (ctrl && key.code == Char('k')) {
+            if !self.view.history.is_empty() || !self.stream.is_empty() || self.running.is_some() {
+                self.shortcuts = false;
+                let output = scroll.saved.take().unwrap_or_default();
+                scroll.ends.truncate(output.message_count());
+                scroll.output = Some(output);
+            }
+            return Effect::None;
+        }
         match key.code {
             Esc if self.shortcuts => self.shortcuts = false,
             Esc if busy => return Effect::Send(Action::Cancel),
@@ -631,19 +713,16 @@ impl State {
                 self.images.pop();
             }
             Char('v') if ctrl && !alt => {
-                self.clipboard = Some(Box::pin(crate::clipboard::paste(self.view.image_limit)));
+                let limit = self.view.image_limit;
+                self.clipboard = Some(Box::pin(async move {
+                    Clipboard::Image(crate::clipboard::paste(limit).await)
+                }));
             }
             Char('u') if ctrl => {
                 // At column zero, delete_line_by_head would join the previous line.
                 if self.editor.cursor().1 > 0 {
                     self.editor.delete_line_by_head();
                 }
-            }
-            Char('l') if ctrl => return Effect::Clear,
-            Char('o') if ctrl => {
-                self.tools.expand_all = !self.tools.expand_all;
-                self.tools.overrides.clear();
-                scroll.ends.clear();
             }
             Char('g') if ctrl => return Effect::External(External::Edit(None)),
             Char('p' | 'P') if alt => return Effect::Send(Action::Submit("/model".into())),
@@ -680,7 +759,10 @@ impl State {
             }
             PageUp => scroll.shift(-scroll.page),
             PageDown => scroll.shift(scroll.page),
-            End if scroll.top.is_some() => scroll.top = None,
+            End if scroll.top.is_some() => {
+                scroll.top = None;
+                scroll.saved = None;
+            }
             Up | Down if key.modifiers.is_empty() => {
                 // Navigate soft wraps and multiline drafts before leaving the editor.
                 let cursor = self.editor.cursor();

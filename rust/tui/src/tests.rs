@@ -632,3 +632,276 @@ fn local_command_output_is_visible_without_expanding_agent_commands() {
     let snapshot = screen(&mut app, 80, 24);
     assert!(snapshot.contains("/tmp/example") && !snapshot.contains("example.txt"));
 }
+
+fn keys(app: &mut State, text: &str) -> Effect {
+    let mut effect = Effect::None;
+    for c in text.chars() {
+        assert_eq!(effect, Effect::None);
+        effect = press(app, Char(c));
+    }
+    effect
+}
+
+#[test]
+fn output_focus_preserves_the_draft_and_styled_view_and_returns_to_the_saved_position() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Assistant(
+        "# Heading\n\nUse **these** `words`.".into(),
+    )));
+    app.paste("pending");
+    press(&mut app, Left);
+    let mut tty = Terminal::new(TestBackend::new(56, 15)).unwrap();
+    tty.draw(|f| app.render(f)).unwrap();
+    let before = tty.backend().buffer().clone();
+    let draft = tty.get_cursor_position().unwrap();
+    press(&mut app, BackTab);
+    tty.draw(|f| app.render(f)).unwrap();
+    let start = tty.get_cursor_position().unwrap();
+    assert_eq!(before[start].symbol(), "U");
+    for y in 1..10 {
+        for x in 0..56 {
+            assert_eq!(before[(x, y)], tty.backend().buffer()[(x, y)]);
+        }
+    }
+    app.paste("ignored");
+    assert_eq!(press(&mut app, Enter), Effect::None);
+    keys(&mut app, "wv");
+    tty.draw(|f| app.render(f)).unwrap();
+    let pos = tty.get_cursor_position().unwrap();
+    let cell = &tty.backend().buffer()[pos];
+    assert_eq!(cell.symbol(), "t");
+    assert!(
+        cell.modifier
+            .contains(ratatui::style::Modifier::BOLD | ratatui::style::Modifier::REVERSED)
+    );
+    press(&mut app, Esc);
+    press(&mut app, Char('i'));
+    tty.draw(|f| app.render(f)).unwrap();
+    assert_eq!(tty.get_cursor_position().unwrap(), draft);
+    assert_eq!(app.draft(), "pending");
+    press(&mut app, BackTab);
+    tty.draw(|f| app.render(f)).unwrap();
+    assert_eq!(tty.get_cursor_position().unwrap(), pos);
+    assert_eq!(keys(&mut app, "v$y"), Effect::Copy("these words.".into()));
+}
+
+#[test]
+fn yanks_keep_real_line_breaks_and_ignore_wraps_and_tool_gutters() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::User("question".into(), 0)));
+    let command = "cargo build --release --target x86_64-unknown-linux-gnu";
+    app.update(Update::Append(Entry::Shell {
+        description: String::new(),
+        command: command.into(),
+        result: "  first\nsecond".into(),
+    }));
+    press(&mut app, BackTab);
+    screen(&mut app, 22, 11);
+    assert_eq!(keys(&mut app, "kkVy"), Effect::Copy(command.into()));
+    keys(&mut app, "V");
+    screen(&mut app, 80, 12);
+    assert_eq!(
+        keys(&mut app, "jjy"),
+        Effect::Copy(format!("{command}\n  first\nsecond"))
+    );
+    assert_eq!(
+        keys(&mut app, "Gvggy"),
+        Effect::Copy(format!("question\n\n{command}\n  first\nsecond"))
+    );
+    assert_eq!(
+        keys(&mut app, "vGy"),
+        Effect::Copy(format!("question\n\n{command}\n  first\nsecond"))
+    );
+}
+
+#[test]
+fn character_motion_respects_graphemes_word_ends_and_escaped_quotes() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Notice(
+        "界👩‍💻e\u{301} one two three four\nouter(inner(value))\nuse \"a \\\"quoted\\\" value\""
+            .into(),
+    )));
+    press(&mut app, BackTab);
+    screen(&mut app, 50, 14);
+    assert_eq!(
+        keys(&mut app, "ggvlly"),
+        Effect::Copy("界👩‍💻e\u{301}".into())
+    );
+    assert_eq!(
+        keys(&mut app, "lllveeeey"),
+        Effect::Copy(" one two three four".into())
+    );
+    assert_eq!(
+        keys(&mut app, "Gk0wvi(y"),
+        Effect::Copy("inner(value)".into())
+    );
+    assert_eq!(
+        keys(&mut app, "Gbvi\"y"),
+        Effect::Copy(r#"a \"quoted\" value"#.into())
+    );
+}
+
+#[test]
+fn visual_selection_survives_stream_reformatting_and_commit() {
+    let mut app = demo();
+    app.update(Update::Busy(true));
+    app.update(Update::Delta("First\n\n**partial".into()));
+    press(&mut app, BackTab);
+    screen(&mut app, 44, 12);
+    // A delta can arrive between the last paint and the Visual keystroke.
+    app.update(Update::Delta("**".into()));
+    keys(&mut app, "V");
+    app.update(Update::Delta("\n\nMore".into()));
+    assert!(screen(&mut app, 44, 12).contains("**partial"));
+    app.update(Update::Append(Entry::Assistant(
+        "First\n\n**partial**\n\nMore".into(),
+    )));
+    assert!(!screen(&mut app, 44, 12).contains("More"));
+    assert_eq!(press(&mut app, Char('y')), Effect::Copy("**partial".into()));
+    let latest = screen(&mut app, 44, 12);
+    assert!(latest.contains("More") && latest.contains("NORMAL"));
+    assert_eq!(keys(&mut app, "Gyy"), Effect::Copy("More".into()));
+    keys(&mut app, "v");
+    assert_eq!(press(&mut app, Esc), Effect::None);
+    assert_eq!(ctrl(&mut app, 'c'), Effect::Send(Action::Cancel));
+}
+
+#[test]
+fn completing_a_tool_does_not_fold_an_active_selection() {
+    let mut app = demo();
+    app.update(Update::ToolStart {
+        command: "cargo check".into(),
+        description: "Check project".into(),
+        output: Some("log".into()),
+    });
+    screen(&mut app, 50, 14);
+    assert!(app.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1)));
+    press(&mut app, BackTab);
+    screen(&mut app, 50, 14);
+    keys(&mut app, "V");
+    app.update(Update::ToolEnd("done\n[exit 0]".into()));
+    assert!(screen(&mut app, 50, 14).contains("cargo check"));
+    assert_eq!(keys(&mut app, "y"), Effect::Copy("cargo check".into()));
+}
+
+#[test]
+fn output_starts_on_the_last_visible_row_not_the_end_of_scrollback() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Notice(
+        (0..50).map(|i| format!("row {i}\n")).collect(),
+    )));
+    screen(&mut app, 26, 13);
+    press(&mut app, PageUp);
+    let scrolled = screen(&mut app, 26, 13);
+    let last = scrolled
+        .lines()
+        .rfind(|line| line.contains("row "))
+        .unwrap()
+        .trim();
+    assert_ne!(last, "row 49");
+    press(&mut app, BackTab);
+    let focused = screen(&mut app, 26, 13);
+    assert!(focused.contains("i input"));
+    assert_eq!(keys(&mut app, "v$y"), Effect::Copy(last.into()));
+    keys(&mut app, "ggV");
+    screen(&mut app, 26, 13);
+    ctrl(&mut app, 'd');
+    assert!(!screen(&mut app, 26, 13).contains("row 0\n"));
+    ctrl(&mut app, 'u');
+    assert_eq!(keys(&mut app, "y"), Effect::Copy("row 0".into()));
+}
+
+#[test]
+fn output_line_yanks_keep_code_and_shell_tabs_but_not_gutters() {
+    let mut app = demo();
+    let recipe = "\tcargo build\t--locked";
+    app.update(Update::Append(Entry::Assistant(format!(
+        "```make\nbuild:\n{recipe}\n```"
+    ))));
+    app.update(Update::Append(Entry::Shell {
+        description: String::new(),
+        command: "cat Makefile".into(),
+        result: recipe.into(),
+    }));
+    press(&mut app, BackTab);
+    screen(&mut app, 18, 17);
+    keys(&mut app, "ggj");
+    assert_eq!(keys(&mut app, "jyy"), Effect::Copy(recipe.into()));
+    // Tabs are not painted, so the first selectable cell is the c of cargo.
+    assert_eq!(keys(&mut app, "vy"), Effect::Copy("c".into()));
+    assert_eq!(keys(&mut app, "GVy"), Effect::Copy(recipe.into()));
+}
+
+#[test]
+fn output_empty_line_yanks_a_newline() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Notice("one\n\nthree".into())));
+    press(&mut app, BackTab);
+    screen(&mut app, 28, 12);
+    assert_eq!(keys(&mut app, "kyy"), Effect::Copy("\n".into()));
+    assert_eq!(keys(&mut app, "Vy"), Effect::Copy("\n".into()));
+}
+
+#[test]
+fn output_cursor_skips_consumed_wrap_spaces_but_a_range_keeps_them() {
+    let mut app = demo();
+    // The first line's trailing tab must not create a phantom display row.
+    app.update(Update::Append(Entry::Notice(
+        "123456789012 \t\nabcdefghijkl mnop".into(),
+    )));
+    press(&mut app, BackTab);
+    let mut tty = Terminal::new(TestBackend::new(14, 12)).unwrap();
+    tty.draw(|f| app.render(f)).unwrap();
+    keys(&mut app, "hv");
+    tty.draw(|f| app.render(f)).unwrap();
+    let position = tty.get_cursor_position().unwrap();
+    let cell = &tty.backend().buffer()[position];
+    assert_eq!(cell.symbol(), "l");
+    assert!(cell.modifier.contains(ratatui::style::Modifier::REVERSED));
+    assert_eq!(keys(&mut app, "y"), Effect::Copy("l".into()));
+    assert_eq!(keys(&mut app, "vly"), Effect::Copy("l m".into()));
+}
+
+#[test]
+fn output_cursor_stays_in_its_message_after_tool_folds_and_focus_changes() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Tool {
+        command: "cat hello".into(),
+        description: "Show greeting".into(),
+        result: "hello\n[exit 0]".into(),
+    }));
+    app.update(Update::Append(Entry::Assistant(
+        "This is the answer".into(),
+    )));
+    ctrl(&mut app, 'k');
+    screen(&mut app, 50, 16);
+    keys(&mut app, "w");
+    ctrl(&mut app, 'o');
+    assert!(screen(&mut app, 50, 16).contains("cat hello"));
+    assert_eq!(keys(&mut app, "v$y"), Effect::Copy("is the answer".into()));
+    ctrl(&mut app, 'j');
+    ctrl(&mut app, 'o');
+    app.update(Update::Append(Entry::Notice("later".into())));
+    screen(&mut app, 32, 16);
+    ctrl(&mut app, 'k');
+    screen(&mut app, 32, 16);
+    assert_eq!(keys(&mut app, "v$y"), Effect::Copy("is the answer".into()));
+    assert_eq!(keys(&mut app, "Gyy"), Effect::Copy("later".into()));
+}
+
+#[test]
+fn output_selection_below_a_reflowing_table_survives_resize_and_release() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Assistant(
+        "| Name | Value |\n| --- | --- |\n| Test | This cell spans multiple lines when the terminal narrows |\n\nSome text here".into(),
+    )));
+    press(&mut app, BackTab);
+    screen(&mut app, 80, 18);
+    keys(&mut app, "wve");
+    screen(&mut app, 30, 18);
+    assert_eq!(keys(&mut app, "y"), Effect::Copy("text".into()));
+    screen(&mut app, 30, 18);
+    assert_eq!(keys(&mut app, "v$y"), Effect::Copy("text here".into()));
+    screen(&mut app, 80, 18);
+    assert_eq!(keys(&mut app, "yy"), Effect::Copy("Some text here".into()));
+}

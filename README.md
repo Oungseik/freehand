@@ -127,7 +127,7 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 
 | Input | Action |
 | --- | --- |
-| Enter, Alt-Enter | Send a message, insert a newline (Ctrl-J also works outside menus) |
+| Enter, Alt-Enter | Send a message, insert a newline (Ctrl-J also inserts a newline in the draft) |
 | Ctrl-V | Attach an image from the clipboard |
 | Ctrl-U | Delete back to the start of the current line or clear the menu filter |
 | Ctrl-J or Ctrl-N | Select the next menu item |
@@ -136,6 +136,8 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | Esc twice with an empty draft, `/rewind` | Return to an earlier prompt and edit it |
 | Ctrl-D | Leave the terminal |
 | ↑ / ↓, Ctrl-R | Recall or search input history |
+| Ctrl-K / Ctrl-J | Move up from the draft to the conversation / down from the conversation to the draft |
+| Shift-Tab | Toggle between panes |
 | Mouse wheel or PgUp / PgDn | Scroll through the conversation |
 | Ctrl-F, End | Find text, return to the newest message |
 | Click a tool description | Show or hide that command and its output |
@@ -149,6 +151,27 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | `/diff`, `/diff all`, `/undo` | Review recorded changes or restore files from the last interactive turn |
 | `/new`, `/resume`, `/rename`, `/fork` | Manage conversations |
 | `/export [PATH]`, `/copy [N\|code]` | Save the conversation or copy a reply via wl-copy or xclip |
+
+To copy part of a reply, press **Ctrl-K** or **Shift-Tab**. The cursor starts at the beginning
+of the last visible non-empty row. Move to the text, then try `v$y` to copy to the
+end of the line or `Vjjy` to copy a selection of lines. **Ctrl-J** returns to your
+draft even while selecting. `i` also returns in Normal mode. Switching panes keeps
+your place in both.
+
+| Conversation | Action |
+| --- | --- |
+| `h` `j` `k` `l`, arrows | Move left, down, up or right. Vertical movement follows screen rows. |
+| `w` `b` `e` | Next word, previous word, end of word |
+| `0` `^` `$` | Start, first non-blank character or end of a logical line |
+| `gg` `G`, Ctrl-U / Ctrl-D | Jump to the start or end, move half a page |
+| `v` / `V` | Select characters / whole logical lines. Move to extend the selection. |
+| `vi"` | Select inside double quotes on this line. Also works with single quotes, backticks and paired `()`, `[]`, `{}`. |
+| `y` / `yy` | Copy the selection / current line to the clipboard via `wl-copy` or `xclip` |
+| Esc | Cancel the selection without stopping generation. Use Ctrl-C to interrupt work. |
+
+The view holds incoming updates while selecting and catches up after `y` or Esc.
+Copying preserves tabs and real line breaks, not soft wraps, and omits prompt and tool gutters.
+Use `V` or `yy` to include the entire line’s indentation. Yanking a blank line copies a newline.
 
 Type `@env.ts` to find matching files anywhere in the project, without typing their
 parent directories. Search respects `.gitignore`, ignores case and falls back to

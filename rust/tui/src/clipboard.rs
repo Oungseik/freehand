@@ -1,7 +1,11 @@
-//! Read only explicitly requested image formats, never the clipboard's default text.
+//! Write plain text and read only explicitly requested image formats.
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, io::ErrorKind, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
 
 // Bound both the list of advertised types and the image itself. Dropping the
 // future on timeout or session change also stops a blocked clipboard helper.
@@ -63,4 +67,40 @@ pub(super) async fn paste(limit: u64) -> Result<Vec<u8>> {
     timeout(Duration::from_secs(2), image(limit))
         .await
         .context("Clipboard read timed out")?
+}
+
+/// Copy a reply or a selection without blocking the terminal event loop.
+pub async fn copy_text(data: &str) -> Result<()> {
+    timeout(Duration::from_secs(2), write(data))
+        .await
+        .context("Clipboard write timed out")?
+}
+
+async fn write(data: &str) -> Result<()> {
+    for (program, args) in [
+        ("wl-copy", vec![]),
+        ("xclip", vec!["-selection", "clipboard"]),
+    ] {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            continue;
+        };
+        // A helper for another display may exit before reading even one byte.
+        let written = child
+            .stdin
+            .take()
+            .context("No clipboard input")?
+            .write_all(data.as_bytes())
+            .await;
+        if child.wait().await?.success() && written.is_ok() {
+            return Ok(());
+        }
+    }
+    bail!("Clipboard unavailable. Install wl-clipboard or xclip.")
 }

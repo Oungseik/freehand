@@ -226,6 +226,29 @@ esac
 }
 
 #[tokio::test]
+async fn output_selection_writes_plain_text_to_the_system_clipboard() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.dir.path();
+    let mut tty = clipboard_terminal(&sandbox, command(&sandbox), "WAYLAND_DISPLAY", "wl-copy")?;
+    fs::write(bin.join("wl-copy"), "#!/bin/sh\ncat > \"$HOME/yanked\"\n")?;
+    tty.send("!!printf 'red green blue\\n'\r")?;
+    tty.expect(&["[exit 0", "red green blue"])?;
+    tty.send("draft\x1b[Zkwv$")?; // Shift-Tab, previous row, next word, select to end
+    tty.expect(&["VISUAL", "draft"])?;
+    tty.send("y")?;
+    tty.expect(&["NORMAL", "Copied to clipboard"])?;
+    assert_eq!(fs::read_to_string(bin.join("yanked"))?, "green blue");
+    // Ctrl-J returns even from Visual mode; Ctrl-K must not cut the draft's tail.
+    tty.send("v\x0a\x02\x0b")?;
+    tty.expect(&["NORMAL", "draft"])?;
+    tty.send("\x0a!")?;
+    tty.expect(&["draf!t"])?;
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
 async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let sandbox = Sandbox::new();

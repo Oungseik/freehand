@@ -10,7 +10,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     Entry,
-    input::{Kind, Menu, State, ToolFolds, ToolId},
+    input::{Kind, Menu, Snapshot, State, ToolFolds, ToolId},
+    output::Gutter,
 };
 
 #[derive(Clone, Copy)]
@@ -203,15 +204,31 @@ fn wrapped<'a>(text: impl Into<Text<'a>>) -> Paragraph<'a> {
 
 #[derive(Default)]
 struct Message<'a> {
+    body: Text<'a>,
+    gutter: Gutter,
+    header: Option<ToolId>,
+}
+
+#[derive(Default)]
+struct Widget<'a> {
     paragraph: Paragraph<'a>,
     header: Option<(ToolId, Line<'a>)>,
 }
 
 impl<'a> Message<'a> {
+    fn widget(self) -> Widget<'a> {
+        Widget {
+            header: self
+                .header
+                .and_then(|id| self.body.lines.first().cloned().map(|line| (id, line))),
+            paragraph: wrapped(self.body),
+        }
+    }
+
     fn plain(text: Text<'a>) -> Self {
         Self {
-            paragraph: wrapped(text),
-            header: None,
+            body: text,
+            ..Self::default()
         }
     }
 }
@@ -273,8 +290,11 @@ fn tool<'a>(
         }
     }
     Message {
-        header: id.zip(lines.first().cloned()),
-        paragraph: wrapped(lines),
+        header: id,
+        gutter: Gutter::Tool {
+            first_span: if !described && id.is_some() { 2 } else { 1 },
+        },
+        body: lines.into(),
     }
 }
 
@@ -305,7 +325,11 @@ fn message<'a>(
             if let Some(line) = text.lines.first_mut() {
                 line.spans.insert(0, "› ".fg(p.accent));
             }
-            text.bold()
+            return Message {
+                body: text.bold(),
+                gutter: Gutter::Prompt,
+                header: None,
+            };
         }
         Entry::Assistant(text) => reply(text, p, width),
         Entry::Shell {
@@ -331,18 +355,45 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
         return;
     }
     let scroll = &mut state.scroll;
-    if area.width != scroll.width {
+    // Deltas may arrive between a draw and the next keystroke. Freeze what was
+    // actually painted, including the logical table layout. Paragraph still
+    // rewraps those lines to fit the current terminal during Visual mode.
+    if scroll.output.is_some() && !scroll.selecting() {
+        scroll.snapshot = Some(Snapshot {
+            width: area.width,
+            count: state.view.history.len(),
+            stream: state.stream.clone(),
+            running: state.running.clone(),
+            tools: state.tools.clone(),
+        });
+    }
+    let (width, count, stream, running, tools) = match &scroll.snapshot {
+        Some(s) => (s.width, s.count, &s.stream, &s.running, &s.tools),
+        None => (
+            area.width,
+            state.view.history.len(),
+            &state.stream,
+            &state.running,
+            &state.tools,
+        ),
+    };
+    if scroll.widths != (area.width, width) {
         scroll.ends.clear();
-        scroll.width = area.width;
+        scroll.widths = (area.width, width);
     }
     // Only remeasure committed messages when the width or expansion changes.
-    let history = &state.view.history;
     let mut total = scroll.ends.last().copied().unwrap_or(0);
+    // Invalidate hidden rows too, but only build new ones while focused.
+    if let Some(output) = scroll.output.as_mut().or(scroll.saved.as_mut()) {
+        output.truncate(scroll.ends.len());
+    }
+    let history = &state.view.history[..count];
     for (i, entry) in history.iter().enumerate().skip(scroll.ends.len()) {
-        total += message(entry, i, p, area.width, &state.tools)
-            .paragraph
-            .line_count(area.width)
-            + 1;
+        let msg = message(entry, i, p, width, tools);
+        if let Some(output) = &mut scroll.output {
+            output.append(&msg.body, msg.gutter, area.width);
+        }
+        total += wrapped(msg.body).line_count(area.width) + 1;
         scroll.ends.push(total);
     }
     if let Some(index) = scroll.jump.take() {
@@ -353,29 +404,32 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
                 .unwrap_or(0),
         );
     }
-    let live = [
-        (!state.stream.is_empty()).then(|| Message::plain(reply(&state.stream, p, area.width))),
-        state.running.as_ref().map(|job| {
+    let mut live = Vec::new();
+    for msg in [
+        (!stream.is_empty()).then(|| Message::plain(reply(stream, p, width))),
+        running.as_ref().map(|job| {
             let id = job.output.as_ref().map(|_| ToolId::Running);
-            tool(
-                &job.command,
-                &job.description,
-                &job.tail,
-                id,
-                &state.tools,
-                p,
-            )
+            tool(&job.command, &job.description, &job.tail, id, tools, p)
         }),
-    ];
-    let mut live = live.into_iter().flatten().collect::<Vec<_>>();
-    for msg in &live {
-        total += msg.paragraph.line_count(area.width) + 1;
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(output) = &mut scroll.output {
+            output.append(&msg.body, msg.gutter, area.width);
+        }
+        let widget = msg.widget();
+        total += widget.paragraph.line_count(area.width) + 1;
         scroll.ends.push(total);
+        live.push(widget);
     }
     scroll.bottom = total.saturating_sub(usize::from(area.height));
     scroll.page = area.height.saturating_sub(2).max(1) as isize;
-    let top = scroll.top.unwrap_or(scroll.bottom).min(scroll.bottom);
-    if top == scroll.bottom {
+    let mut top = scroll.top.unwrap_or(scroll.bottom).min(scroll.bottom);
+    if let Some(output) = &mut scroll.output {
+        top = output.viewport(top, area.height.into()).min(scroll.bottom);
+        scroll.top = Some(top);
+    } else if top == scroll.bottom {
         scroll.top = None;
     }
     let first = scroll.ends.partition_point(|&end| end <= top);
@@ -393,7 +447,7 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
             .min(usize::from(area.height) - offset);
         let bounds = Rect::new(area.x, area.y + offset as u16, area.width, lines as u16);
         let msg = if let Some(entry) = history.get(i) {
-            message(entry, i, p, area.width, &state.tools)
+            message(entry, i, p, width, tools).widget()
         } else {
             std::mem::take(&mut live[i - history.len()])
         };
@@ -407,6 +461,9 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
             }
         }
         frame.render_widget(msg.paragraph.scroll((skipped as u16, 0)), bounds);
+    }
+    if let Some(output) = &scroll.output {
+        output.paint(frame, area, top);
     }
     // Live text can grow before the next draw; only committed offsets are stable.
     scroll.ends.truncate(history.len());
@@ -471,11 +528,13 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
 }
 
-const SHORTCUTS: [&str; 11] = [
+const SHORTCUTS: [&str; 13] = [
     "Enter    Send          Alt-Enter    New line",
     "Ctrl-U   Delete back to start of line",
     "Ctrl-J/N Next in menu  Ctrl-K/P     Previous in menu",
     "↑ ↓      History       Ctrl-R       Search input",
+    "Ctrl-K   Output        Ctrl-J       Back to input",
+    "Shift-Tab Toggle panes · v/V select · y copy",
     "PgUp/Dn  Scroll        Wheel        Scroll three lines",
     "Ctrl-F   Find in chat  End          Jump to latest",
     "Click    Tool details  Ctrl-O       All tool details",
@@ -549,7 +608,11 @@ impl State {
             Constraint::Length(1),
         ])
         .areas(canvas);
-        if self.view.history.is_empty() && self.stream.is_empty() && self.running.is_none() {
+        if self.view.history.is_empty()
+            && self.stream.is_empty()
+            && self.running.is_none()
+            && self.scroll.output.is_none()
+        {
             if self.menu.is_none() && !self.shortcuts {
                 welcome(frame, body, self, p);
             }
@@ -600,7 +663,7 @@ impl State {
             inside.height.saturating_sub(image_row),
         );
         frame.render_widget(&self.editor, editor_area);
-        if self.menu.as_ref().is_none_or(Menu::completing) {
+        if self.scroll.output.is_none() && self.menu.as_ref().is_none_or(Menu::completing) {
             // Rendering updates wrapping and scroll offsets for the current viewport.
             let cursor = self.editor.screen_cursor();
             let (top, left) = self.editor.scroll_offset();
@@ -639,8 +702,13 @@ impl State {
                     format!("   {}s", elapsed.as_secs()).fg(p.dim),
                 ])
             };
-            pair(frame, activity, line, Line::from("Esc stop").fg(p.dim));
-        } else if self.scroll.top.is_some() {
+            let stop = if self.scroll.output.is_some() {
+                "Ctrl-C stop"
+            } else {
+                "Esc stop"
+            };
+            pair(frame, activity, line, Line::from(stop).fg(p.dim));
+        } else if self.scroll.top.is_some() && self.scroll.output.is_none() {
             frame.render_widget(
                 Line::from("End   Jump to latest")
                     .right_aligned()
@@ -649,9 +717,25 @@ impl State {
             );
         }
         let hint = if self.clipboard.is_some() {
-            "Reading clipboard…"
+            if self.scroll.output.is_some() {
+                "Copying…"
+            } else {
+                "Reading clipboard…"
+            }
         } else if let Some((_, msg)) = self.flash {
-            msg
+            if self.scroll.output.is_some() && msg.width() > usize::from(footer.width) {
+                msg.split_once(" · ").map_or("Copied", |(brief, _)| brief)
+            } else {
+                msg
+            }
+        } else if let Some(output) = &self.scroll.output {
+            match (output.selecting(), footer.width) {
+                (true, ..=32) => "y copy",
+                (true, _) => "y copy · Esc cancel",
+                (false, ..=27) => "i input",
+                (false, 28..=40) => "v select · i input",
+                (false, _) => "hjkl move · v/V select · i input",
+            }
         } else if self.editor.lines()[0].starts_with("!!") {
             "Private shell"
         } else if shell {
@@ -661,8 +745,12 @@ impl State {
         } else {
             "? shortcuts"
         };
-        let mut left = Line::from(self.view.model.as_str()).fg(p.dim);
-        if self.view.fast {
+        let mut left = if let Some(output) = &self.scroll.output {
+            Line::from(output.mode()).bold().fg(p.accent)
+        } else {
+            Line::from(self.view.model.as_str()).fg(p.dim)
+        };
+        if self.view.fast && self.scroll.output.is_none() {
             left.push_span(" · Fast".fg(p.accent));
         }
         let meter = &self.view.meter;
@@ -673,11 +761,12 @@ impl State {
             right = Line::from(context.trim()).fg(p.dim);
         }
         if self.flash.is_some()
+            || self.scroll.output.is_some()
             || left.width() + hint.width() + right.width() + 5 <= usize::from(footer.width)
         {
             if left.width() + hint.width() + 3 <= usize::from(footer.width) {
                 left.push_span(format!("   {hint}").fg(accent));
-            } else {
+            } else if self.scroll.output.is_none() || self.flash.is_some() {
                 left = Line::from(hint).fg(accent);
             }
         }
