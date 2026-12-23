@@ -55,6 +55,7 @@ pub(crate) struct Output {
     restore: Option<Bookmark>,
     cursor: usize,
     initialized: bool,
+    click: Option<(usize, usize)>,
     column: Option<usize>,
     anchor: Option<usize>,
     linewise: bool,
@@ -356,7 +357,10 @@ impl Output {
         if self.rows.is_empty() {
             return top;
         }
-        if let Some(mark) = self.restore.take() {
+        if let Some((row, col)) = self.click.take() {
+            self.restore = None;
+            self.cursor = self.at_column(row, col);
+        } else if let Some(mark) = self.restore.take() {
             self.cursor = self.resolve(mark);
         } else if !self.initialized {
             let bottom = (top + height).min(self.rows.len());
@@ -425,24 +429,42 @@ impl Output {
         let col = *self
             .column
             .get_or_insert_with(|| row.indent + width(&self.text[row.bytes.start..self.cursor]));
-        let target = self
-            .row(self.cursor)
-            .saturating_add_signed(delta)
-            .min(self.last());
-        let row = &self.rows[target];
-        self.cursor = row.bytes.start;
+        let target = self.row(self.cursor).saturating_add_signed(delta);
+        self.cursor = self.at_column(target.min(self.last()), col);
+    }
+
+    pub fn click(&mut self, row: usize, col: usize) {
+        self.reset_motion();
+        // The first click can focus output before its rows have been indexed.
+        self.click = Some((row, col));
+    }
+
+    pub fn drag(&mut self, row: usize, col: usize) {
+        let target = self.at_column(row, col);
+        if target != self.cursor {
+            self.anchor.get_or_insert(self.cursor);
+            self.cursor = target;
+        }
+    }
+
+    fn at_column(&self, row: usize, col: usize) -> usize {
+        let Some(row) = self.rows.get(row) else {
+            return self.cursor;
+        };
+        let mut at = row.bytes.start;
         let mut x = row.indent;
         for (i, g) in self.text[row.bytes.clone()].grapheme_indices(true) {
             let size = cells(g);
             if size == 0 {
                 continue;
             }
-            self.cursor = row.bytes.start + i;
+            at = row.bytes.start + i;
             x += size;
             if x > col {
                 break;
             }
         }
+        at
     }
 
     // Hidden tabs and spaces consumed by wrapping belong in a range spanning

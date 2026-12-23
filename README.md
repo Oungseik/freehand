@@ -138,6 +138,8 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | ↑ / ↓, Ctrl-R | Recall or search input history |
 | Ctrl-K / Ctrl-J | Move up from the draft to the conversation / down from the conversation to the draft |
 | Shift-Tab | Toggle between panes |
+| Click conversation text or the draft | Move the conversation cursor to the clicked character or return to the draft |
+| Drag across conversation text | Select text in Visual mode, then press `y` to copy |
 | Mouse wheel or PgUp / PgDn | Scroll through the conversation |
 | Ctrl-F, End | Find text, return to the newest message |
 | Click a tool description | Show or hide that command and its output |
@@ -151,11 +153,15 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | `/new`, `/resume`, `/rename`, `/fork` | Manage conversations |
 | `/export [PATH]`, `/copy [N\|code]` | Save the conversation or copy a reply via wl-copy or xclip |
 
-To copy part of a reply, press **Ctrl-K** or **Shift-Tab**. The cursor starts at the beginning
-of the last visible non-empty row. Move to the text, then try `v$y` to copy to the
-end of the line or `Vjjy` to copy a selection of lines. **Ctrl-J** returns to your
-draft even while selecting. `i` also returns in Normal mode. Switching panes keeps
-your place in both.
+To copy a line, click anywhere on it and press `yy` or `Vy`. To copy part of a reply,
+drag across the text, release the mouse, then press `y`. You can adjust the selection
+with the movement keys before copying.
+
+To start with the keyboard, press **Ctrl-K** or **Shift-Tab**. The cursor starts at the
+beginning of the last visible non-empty row. Move to the text, then try `v$y` to copy
+to the end of the line or `Vjjy` to copy a selection of lines. Click the draft or press
+**Ctrl-J** to return to it even while selecting. `i` also returns in Normal mode.
+Switching panes keeps your place in both.
 
 **Inside tmux**, Ctrl-H and Ctrl-L switch to the left and right tmux panes.
 Ctrl-K moves from the draft to the conversation, then to the pane above. If the
@@ -214,7 +220,7 @@ under `model_options` for the active model, `/fast` updates that override instea
 
 Scrolling up holds your place while replies stream in. Scroll to the bottom or
 press End to follow new messages again. In most terminals, hold Shift while
-dragging to select text while Freehand captures the mouse.
+dragging to use the terminal’s own selection instead of Freehand’s Visual mode.
 
 To change an answer, run `/rewind` when Freehand is idle. Type to filter your
 prompts or use ↑ / ↓, then press Enter. Choose what to restore and press Enter

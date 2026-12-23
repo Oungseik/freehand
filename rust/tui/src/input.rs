@@ -80,6 +80,9 @@ pub(crate) struct Scroll {
     // Keep the committed index between pane switches, until the draft is sent
     // or the user scrolls elsewhere. Only one of output and saved is populated.
     pub saved: Option<Output>,
+    pub body: Rect,
+    pub input: Rect,
+    dragging: bool,
     pub headers: Vec<(Rect, ToolId)>,
     pub cursor_tool: Option<ToolId>,
     pub top: Option<usize>,
@@ -101,6 +104,23 @@ impl Scroll {
 
     pub fn selecting(&self) -> bool {
         self.output.as_ref().is_some_and(Output::selecting)
+    }
+
+    fn output_cell(&self, pos: Position) -> (usize, usize) {
+        let y = pos.y.clamp(self.body.y, self.body.bottom() - 1);
+        let row = self.top.unwrap_or(self.bottom) + usize::from(y - self.body.y);
+        (row, usize::from(pos.x.saturating_sub(self.body.x)))
+    }
+
+    fn focus_input(&mut self) {
+        if let Some(mut output) = self.output.take() {
+            output.reset_motion();
+            self.saved = Some(output);
+            self.snapshot = None;
+            if self.top == Some(self.bottom) {
+                self.top = None;
+            }
+        }
     }
 
     fn shift(&mut self, rows: isize) {
@@ -554,30 +574,63 @@ impl State {
         self.scroll.top.get_or_insert(self.scroll.bottom);
     }
 
+    fn focus_output(&mut self) -> &mut Output {
+        self.shortcuts = false;
+        let scroll = &mut self.scroll;
+        scroll.output.get_or_insert_with(|| {
+            let output = scroll.saved.take().unwrap_or_default();
+            scroll.ends.truncate(output.message_count());
+            output
+        })
+    }
+
     pub fn mouse(&mut self, event: MouseEvent) -> bool {
+        let scroll = &mut self.scroll;
+        if matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_)) {
+            scroll.dragging = false;
+        }
         if self.view.trust.is_some() || self.menu.is_some() {
             return false;
         }
+        let pos = Position::new(event.column, event.row);
         let rows = match event.kind {
-            MouseEventKind::Down(MouseButton::Left)
-                if event.modifiers.is_empty() && !self.scroll.selecting() =>
-            {
-                let Some(id) = self.scroll.tool_at((event.column, event.row).into()) else {
+            MouseEventKind::Down(MouseButton::Left) if event.modifiers.is_empty() => {
+                if let Some(id) = scroll.tool_at(pos)
+                    && !scroll.selecting()
+                {
+                    self.toggle_tool(id);
+                } else if scroll.body.contains(pos) {
+                    let (row, col) = scroll.output_cell(pos);
+                    scroll.dragging = true;
+                    self.focus_output().click(row, col);
+                } else if scroll.input.contains(pos) && scroll.output.is_some() {
+                    scroll.focus_input();
+                } else {
                     return false;
-                };
-                self.toggle_tool(id);
+                }
+                self.flash = None;
+                return true;
+            }
+            MouseEventKind::Drag(MouseButton::Left)
+                if scroll.dragging && !scroll.body.is_empty() =>
+            {
+                let (row, col) = scroll.output_cell(pos);
+                if let Some(output) = &mut scroll.output {
+                    output.drag(row, col);
+                }
                 return true;
             }
             MouseEventKind::ScrollUp => -3,
             MouseEventKind::ScrollDown => 3,
             _ => return false,
         };
-        let previous = self.scroll.top;
-        self.scroll.shift(rows);
-        self.scroll.output.is_some() || self.scroll.top != previous
+        let previous = scroll.top;
+        scroll.shift(rows);
+        scroll.output.is_some() || scroll.top != previous
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Effect {
+        self.scroll.dragging = false;
         let ctrl = key.modifiers.contains(Mods::CONTROL);
         let alt = key.modifiers.contains(Mods::ALT);
         let has_output =
@@ -673,12 +726,7 @@ impl State {
                 || (ctrl && key.code == Char('j'))
                 || (!output.selecting() && key.code == Char('i') && !ctrl && !alt)
             {
-                output.reset_motion();
-                scroll.saved = scroll.output.take();
-                scroll.snapshot = None;
-                if scroll.top == Some(scroll.bottom) {
-                    scroll.top = None;
-                }
+                scroll.focus_input();
                 return Effect::None;
             }
             if matches!(key.code, Tab | Enter)
@@ -701,10 +749,7 @@ impl State {
             return Effect::None;
         } else if switch || (ctrl && key.code == Char('k')) {
             if has_output {
-                self.shortcuts = false;
-                let output = scroll.saved.take().unwrap_or_default();
-                scroll.ends.truncate(output.message_count());
-                scroll.output = Some(output);
+                self.focus_output();
             }
             return Effect::None;
         }

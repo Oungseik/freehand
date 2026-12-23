@@ -421,8 +421,10 @@ fn click_toggles_only_the_selected_tool_even_on_a_wrapped_description() {
     );
     assert!(!one.contains("/workshop"));
     click(&mut app, &one, "* main");
-    assert_eq!(screen(&mut app, 30, 20), one);
-    click(&mut app, &one, "project root");
+    let focused = screen(&mut app, 30, 20);
+    assert!(focused.contains("* main") && !focused.contains("/workshop"));
+    assert_eq!(keys(&mut app, "Vy"), Effect::Copy("* main".into()));
+    click(&mut app, &focused, "project root");
     let both = screen(&mut app, 72, 20);
     assert!(both.contains("/workshop") && both.contains("* main"));
     click(&mut app, &both, "repository");
@@ -729,6 +731,54 @@ fn output_focus_preserves_the_draft_and_styled_view_and_returns_to_the_saved_pos
 }
 
 #[test]
+fn clicking_scrolled_output_targets_the_painted_character_and_preserves_the_draft() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Notice(
+        "offscreen\nabove\nabc界def\nbelow\nlast".into(),
+    )));
+    app.paste("draft");
+    press(&mut app, Left);
+    let view = screen(&mut app, 56, 10);
+    // Column 6 is the second cell of 界, not the start of the next character.
+    let row = click(&mut app, &view, "abc界");
+    let mut tty = Terminal::new(TestBackend::new(56, 10)).unwrap();
+    tty.draw(|f| app.render(f)).unwrap();
+    let pos = tty.get_cursor_position().unwrap();
+    assert_eq!(usize::from(pos.y), row);
+    assert_eq!(tty.backend().buffer()[pos].symbol(), "界");
+    assert_eq!(keys(&mut app, "v$y"), Effect::Copy("界def".into()));
+    click(&mut app, &view, "draft");
+    press(&mut app, Char('!'));
+    assert_eq!(app.draft(), "draf!t");
+}
+
+#[test]
+fn dragging_backwards_across_wrapped_output_leaves_a_keyboard_selection() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    let mut app = demo();
+    app.update(Update::Append(Entry::Shell {
+        command: "cat".into(),
+        description: String::new(),
+        result: "abcdefghij klmn\nopqrs".into(),
+    }));
+    let view = screen(&mut app, 14, 12);
+    assert!(view.contains("│ abcdefghij\n klmn\n │ opqrs"), "{view}");
+    app.mouse(mouse(Down(Left), 4)); // r
+    screen(&mut app, 14, 12);
+    app.mouse(MouseEvent {
+        column: 12,
+        ..mouse(Drag(Left), 2)
+    }); // j
+    app.mouse(MouseEvent {
+        column: 12,
+        ..mouse(Up(Left), 2)
+    });
+    assert!(screen(&mut app, 14, 12).contains("VISUAL"));
+    assert_eq!(keys(&mut app, "hy"), Effect::Copy("ij klmn\nopqr".into()));
+}
+
+#[test]
 fn yanks_keep_real_line_breaks_and_ignore_wraps_and_tool_gutters() {
     let mut app = demo();
     app.update(Update::Append(Entry::User("question".into(), 0)));
@@ -878,11 +928,15 @@ fn output_line_yanks_keep_code_and_shell_tabs_but_not_gutters() {
 #[test]
 fn output_empty_line_yanks_a_newline() {
     let mut app = demo();
-    app.update(Update::Append(Entry::Notice("one\n\nthree".into())));
+    app.update(Update::Append(Entry::Notice("one\n\nthree\n\n".into())));
     press(&mut app, BackTab);
     screen(&mut app, 28, 12);
     assert_eq!(keys(&mut app, "kyy"), Effect::Copy("\n".into()));
     assert_eq!(keys(&mut app, "Vy"), Effect::Copy("\n".into()));
+    // A final blank line is still selectable, unlike the spacer after a message.
+    app.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4));
+    screen(&mut app, 28, 12);
+    assert_eq!(keys(&mut app, "yy"), Effect::Copy("\n".into()));
 }
 
 #[test]

@@ -434,6 +434,11 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
     } else if top == scroll.bottom {
         scroll.top = None;
     }
+    // Exclude the final message spacer and any unused space below the conversation.
+    scroll.body = Rect {
+        height: total.saturating_sub(top + 1).min(area.height.into()) as u16,
+        ..area
+    };
     let first = scroll.ends.partition_point(|&end| end <= top);
     let mut position = scroll.ends[..first].last().copied().unwrap_or(0);
     for (i, &end) in scroll.ends.iter().enumerate().skip(first) {
@@ -533,7 +538,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
     }
 }
 
-fn shortcuts(in_tmux: bool) -> [&'static str; 14] {
+fn shortcuts(in_tmux: bool) -> [&'static str; 15] {
     [
         "Enter    Send          Alt-Enter    New line",
         "Ctrl-U   Delete back to start of line",
@@ -541,6 +546,7 @@ fn shortcuts(in_tmux: bool) -> [&'static str; 14] {
         "↑ ↓      History       Ctrl-R       Search input",
         "Ctrl-K   Output        Ctrl-J       Back to input",
         "Shift-Tab Toggle panes · v/V select · y copy",
+        "Click    Focus pane    Drag         Select output",
         "gx       Open link     Ctrl-C twice Quit from output",
         "PgUp/Dn  Scroll        Wheel        Scroll three lines",
         "Ctrl-F   Find in chat  End          Jump to latest",
@@ -558,6 +564,8 @@ fn shortcuts(in_tmux: bool) -> [&'static str; 14] {
 
 impl State {
     pub fn render(&mut self, frame: &mut Frame) {
+        self.scroll.body = Rect::default();
+        self.scroll.input = Rect::default();
         self.scroll.headers.clear();
         self.scroll.cursor_tool = None;
         let p = Palette::resolve(&self.view.theme);
@@ -646,6 +654,7 @@ impl State {
             .borders(Borders::TOP | Borders::BOTTOM)
             .border_style(if shell { p.shell } else { p.rule });
         let inside = block.inner(input);
+        self.scroll.input = inside;
         frame.render_widget(block, input);
         if !self.images.is_empty() {
             let labels = image_labels(self.images.len(), width);
