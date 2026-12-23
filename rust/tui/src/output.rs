@@ -353,11 +353,26 @@ impl Output {
             .floor_char_boundary(at.min(self.text.len().saturating_sub(1)))
     }
 
-    pub fn viewport(&mut self, top: usize, height: usize) -> usize {
+    // Check the last content row before the live rows are rebuilt. A pending
+    // click targets the old viewport and takes precedence over following.
+    pub fn tail_column(&self) -> Option<usize> {
+        let last = self.last();
+        if self.click.is_some() || self.row(self.cursor) != last {
+            return None;
+        }
+        let row = self.rows.get(last)?;
+        Some(row.indent + width(&self.text[row.bytes.start..self.cursor]))
+    }
+
+    pub fn viewport(&mut self, top: usize, height: usize, follow: Option<usize>) -> usize {
         if self.rows.is_empty() {
             return top;
         }
-        if let Some((row, col)) = self.click.take() {
+        if let Some((row, col)) = self
+            .click
+            .take()
+            .or_else(|| follow.map(|col| (self.last(), col)))
+        {
             self.restore = None;
             self.cursor = self.at_column(row, col);
         } else if let Some(mark) = self.restore.take() {

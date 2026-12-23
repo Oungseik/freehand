@@ -360,14 +360,24 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
     // Deltas may arrive between a draw and the next keystroke. Freeze what was
     // actually painted, including the logical table layout. Paragraph still
     // rewraps those lines to fit the current terminal during Visual mode.
-    if scroll.output.is_some() && !scroll.selecting() {
-        scroll.snapshot = Some(Snapshot {
+    let mut follow = None;
+    if let Some(output) = &scroll.output
+        && !output.selecting()
+    {
+        let next = Snapshot {
             width: area.width,
             count: state.view.history.len(),
             stream: state.stream.clone(),
             running: state.running.clone(),
             expanded_tools: state.expanded_tools.clone(),
-        });
+        };
+        // Follow incoming content, not a resize or a manually expanded tool.
+        if scroll.snapshot.as_ref().is_some_and(|old| {
+            old.count != next.count || old.stream != next.stream || old.running != next.running
+        }) {
+            follow = output.tail_column();
+        }
+        scroll.snapshot = Some(next);
     }
     let (width, count, stream, running, tools) = match &scroll.snapshot {
         Some(s) => (s.width, s.count, &s.stream, &s.running, &s.expanded_tools),
@@ -427,9 +437,14 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
     }
     scroll.bottom = total.saturating_sub(usize::from(area.height));
     scroll.page = area.height.saturating_sub(2).max(1) as isize;
+    if follow.is_some() {
+        scroll.top = None;
+    }
     let mut top = scroll.top.unwrap_or(scroll.bottom).min(scroll.bottom);
     if let Some(output) = &mut scroll.output {
-        top = output.viewport(top, area.height.into()).min(scroll.bottom);
+        top = output
+            .viewport(top, area.height.into(), follow)
+            .min(scroll.bottom);
         scroll.top = Some(top);
     } else if top == scroll.bottom {
         scroll.top = None;

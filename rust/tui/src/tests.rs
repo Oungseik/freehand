@@ -546,6 +546,41 @@ fn wheel_keeps_position_while_streaming_and_follows_again_at_bottom() {
 }
 
 #[test]
+fn focused_output_follows_streaming_only_from_the_last_screen_row() {
+    let mut app = demo();
+    app.update(Update::Busy(true));
+    app.update(Update::Append(Entry::User("question".into(), 0)));
+    press(&mut app, BackTab);
+    screen(&mut app, 30, 10);
+
+    app.update(Update::Delta("one\n\ntwo\n\nthree\n\nfour".into()));
+    let latest = screen(&mut app, 30, 10);
+    assert!(latest.contains("four"), "{latest}");
+    assert_eq!(keys(&mut app, "yy"), Effect::Copy("four".into()));
+
+    app.update(Update::Delta(" words that fill the row wrapped".into()));
+    let wrapped = screen(&mut app, 30, 10);
+    assert!(wrapped.contains("row\n wrapped"), "{wrapped}");
+    press(&mut app, Up); // Same logical line, but no longer on the last screen row.
+    app.update(Update::Delta("\n\nfive\n\nsix".into()));
+    let paused = screen(&mut app, 30, 10);
+    assert!(
+        paused.contains("four") && !paused.contains("six"),
+        "{paused}"
+    );
+    assert_eq!(
+        keys(&mut app, "yy"),
+        Effect::Copy("four words that fill the row wrapped".into())
+    );
+
+    press(&mut app, End);
+    app.update(Update::Delta("\n\nseven\n\neight".into()));
+    let resumed = screen(&mut app, 30, 10);
+    assert!(resumed.contains("eight"), "{resumed}");
+    assert_eq!(keys(&mut app, "yy"), Effect::Copy("eight".into()));
+}
+
+#[test]
 fn scrolling_search_and_resize_are_stable() {
     let mut app = demo();
     for i in 0..20 {

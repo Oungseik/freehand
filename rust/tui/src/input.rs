@@ -28,7 +28,7 @@ pub(crate) enum Effect {
     Quit,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Running {
     pub command: String,
     pub description: String,
@@ -126,7 +126,7 @@ impl Scroll {
     fn shift(&mut self, rows: isize) {
         self.saved = None;
         let top = self.top.unwrap_or(self.bottom).saturating_add_signed(rows);
-        // Only the input pane follows new messages at the bottom.
+        // In output, the cursor determines whether to follow, not the scroll offset.
         if let Some(output) = &mut self.output {
             output.vertical(rows);
             self.top = Some(top.min(self.bottom));

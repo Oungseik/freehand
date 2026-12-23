@@ -184,7 +184,9 @@ include `freehand` in `@vim_navigator_pattern` so tmux forwards these keys.
 | Esc | Cancel the selection without stopping generation. |
 | Ctrl-C | Interrupt active work. When idle, press twice within two seconds to quit from output. |
 
-The view holds incoming updates while selecting and catches up after `y` or Esc.
+In Normal mode, the conversation follows new output while the cursor is on the last
+screen row of text. Move up to pause. Press `G` or **End** to return to the last row
+and resume following. While selecting, the view holds updates until you press `y` or Esc.
 Copying preserves tabs and real line breaks, not soft wraps, and omits prompt and tool gutters.
 Use `V` or `yy` to include the entire line’s indentation. Yanking a blank line copies a newline.
 
