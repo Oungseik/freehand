@@ -1,8 +1,10 @@
+mod myanmar;
+
 use std::collections::HashSet;
 
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Margin, Rect},
+    layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Text},
     widgets::{Block, Borders, Paragraph, Wrap},
@@ -77,11 +79,26 @@ fn row(area: Rect, offset: u16) -> Rect {
     Rect::new(area.x, area.y.saturating_add(offset), area.width, 1).intersection(area)
 }
 
-fn input_cursor(frame: &mut Frame, area: Rect, col: usize, row: usize) {
+fn input_cursor(area: Rect, col: usize, row: usize) -> Option<Position> {
     // Both inputs have a right margin for the caret after a completely full line.
-    if col <= usize::from(area.width) && row < usize::from(area.height) {
-        frame.set_cursor_position((area.x + col as u16, area.y + row as u16));
+    (col <= usize::from(area.width) && row < usize::from(area.height))
+        .then(|| Position::new(area.x + col as u16, area.y + row as u16))
+}
+
+fn editor_cursor(
+    frame: &mut Frame,
+    area: Rect,
+    editor: &ratatui_textarea::TextArea,
+) -> Option<Position> {
+    let caret = editor.screen_cursor();
+    let (top, left) = editor.scroll_offset();
+    let col = caret.col.saturating_sub(usize::from(left));
+    let row = caret.row.saturating_sub(usize::from(top));
+    let mut pos = input_cursor(area, col, row)?;
+    if caret.char.is_some_and(myanmar::is_myanmar_char) {
+        myanmar::restore_caret(frame.buffer_mut(), area, editor, caret.row, &mut pos);
     }
+    Some(pos)
 }
 
 fn pair(frame: &mut Frame, area: Rect, left: Line, right: Line) {
@@ -352,9 +369,9 @@ fn message<'a>(
     Message::plain(text)
 }
 
-fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
+fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) -> Option<Position> {
     if area.is_empty() {
-        return;
+        return None;
     }
     let scroll = &mut state.scroll;
     // Deltas may arrive between a draw and the next keystroke. Freeze what was
@@ -484,17 +501,17 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) {
         }
         frame.render_widget(msg.paragraph.scroll((skipped as u16, 0)), bounds);
     }
-    if let Some(output) = &scroll.output
-        && let Some(cursor) = output.paint(frame, area, top)
-    {
-        frame.set_cursor_position(cursor);
-        scroll.cursor_tool = scroll.tool_at(cursor);
-    }
+    let cursor = scroll
+        .output
+        .as_ref()
+        .and_then(|output| output.paint(frame, area, top));
+    scroll.cursor_tool = cursor.and_then(|pos| scroll.tool_at(pos));
     // Live text can grow before the next draw; only committed offsets are stable.
     scroll.ends.truncate(history.len());
+    cursor
 }
 
-fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
+fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position> {
     let options = m.matches();
     let room = usize::from(area.height.saturating_sub(1));
     let start = m
@@ -521,13 +538,15 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
         title.bold().fg(p.accent),
         format!("  {}", m.query).into(),
     ]);
-    if !m.completing() && !matches!(m.kind, Kind::Confirm { .. }) {
-        input_cursor(frame, area, heading.width(), 0);
-    }
+    let cursor = if !m.completing() && !matches!(m.kind, Kind::Confirm { .. }) {
+        input_cursor(area, heading.width(), 0)
+    } else {
+        None
+    };
     pair(frame, row(area, 0), heading, Line::from(hint).fg(p.dim));
     if options.is_empty() {
         frame.render_widget(Line::from("No matches").fg(p.dim), row(area, 1));
-        return;
+        return cursor;
     }
     let label_width = options
         .iter()
@@ -551,6 +570,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) {
         }
         frame.render_widget(line, row(area, i as u16 + 1));
     }
+    cursor
 }
 
 fn shortcuts(in_tmux: bool) -> [&'static str; 15] {
@@ -579,6 +599,18 @@ fn shortcuts(in_tmux: bool) -> [&'static str; 15] {
 
 impl State {
     pub fn render(&mut self, frame: &mut Frame) {
+        let mut cursor = self.layout(frame);
+        self.scroll.joined.clear();
+        if self.kitty {
+            myanmar::kitty_cells(frame.buffer_mut(), &mut self.scroll, &mut cursor);
+        }
+        if let Some(pos) = cursor {
+            frame.set_cursor_position(pos);
+        }
+    }
+
+    fn layout(&mut self, frame: &mut Frame) -> Option<Position> {
+        let mut cursor = None;
         self.scroll.body = Rect::default();
         self.scroll.input = Rect::default();
         self.scroll.headers.clear();
@@ -588,7 +620,7 @@ impl State {
         let image_row = u16::from(!self.images.is_empty());
         if area.width < 14 || area.height < 5 + image_row {
             frame.render_widget("Resize terminal", area);
-            return;
+            return None;
         }
         let canvas = inset(area, if area.width > 50 { 2 } else { 1 });
         let top = row(canvas, 0);
@@ -616,7 +648,7 @@ impl State {
                 .into(),
             ]);
             frame.render_widget(choices.centered(), footer);
-            return;
+            return None;
         }
         let width = usize::from(canvas.width - 2);
         let count = self
@@ -654,10 +686,10 @@ impl State {
                 welcome(frame, body, self, p);
             }
         } else {
-            conversation(frame, body, self, p);
+            cursor = conversation(frame, body, self, p);
         }
         if let Some(m) = &self.menu {
-            menu(frame, popup, m, p);
+            cursor = menu(frame, popup, m, p);
         } else if self.shortcuts {
             for (i, line) in shortcuts.into_iter().enumerate() {
                 frame.render_widget(Line::from(line).fg(p.dim), row(popup, i as u16));
@@ -701,13 +733,9 @@ impl State {
             inside.height.saturating_sub(image_row),
         );
         frame.render_widget(&self.editor, editor_area);
+        let caret = editor_cursor(frame, editor_area, &self.editor);
         if self.scroll.output.is_none() && self.menu.as_ref().is_none_or(Menu::completing) {
-            // Rendering updates wrapping and scroll offsets for the current viewport.
-            let cursor = self.editor.screen_cursor();
-            let (top, left) = self.editor.scroll_offset();
-            let col = cursor.col.saturating_sub(usize::from(left));
-            let row = cursor.row.saturating_sub(usize::from(top));
-            input_cursor(frame, editor_area, col, row);
+            cursor = caret;
         }
         if let Some(start) = self.busy {
             let elapsed = start.elapsed();
@@ -825,5 +853,6 @@ impl State {
             right.spans.insert(0, "━".repeat(fill).fg(p.accent));
         }
         pair(frame, footer, left, right);
+        cursor
     }
 }

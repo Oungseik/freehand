@@ -775,6 +775,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "freehand-core",
+ "icu_properties",
  "ignore",
  "linkify",
  "ratatui",

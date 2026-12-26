@@ -82,6 +82,8 @@ pub(crate) struct Scroll {
     pub saved: Option<Output>,
     pub body: Rect,
     pub input: Rect,
+    /// Each entry is a terminal cell that absorbed an extra layout column.
+    pub joined: Vec<Position>,
     dragging: bool,
     pub headers: Vec<(Rect, ToolId)>,
     pub cursor_tool: Option<ToolId>,
@@ -109,7 +111,12 @@ impl Scroll {
     fn output_cell(&self, pos: Position) -> (usize, usize) {
         let y = pos.y.clamp(self.body.y, self.body.bottom() - 1);
         let row = self.top.unwrap_or(self.bottom) + usize::from(y - self.body.y);
-        (row, usize::from(pos.x.saturating_sub(self.body.x)))
+        let extra = self
+            .joined
+            .iter()
+            .filter(|p| p.y == y && p.x < pos.x)
+            .count();
+        (row, usize::from(pos.x.saturating_sub(self.body.x)) + extra)
     }
 
     fn focus_input(&mut self) {
@@ -194,6 +201,7 @@ type ClipboardTask = Pin<Box<dyn Future<Output = Clipboard> + Send>>;
 pub(crate) struct State {
     pub view: View,
     pub tmux_pane: Option<u32>,
+    pub kitty: bool,
     pub editor: TextArea<'static>,
     pub menu: Option<Menu>,
     pub busy: Option<Instant>,
@@ -227,6 +235,7 @@ impl State {
         Self {
             view,
             tmux_pane,
+            kitty: std::env::var("TERM").is_ok_and(|term| term == "xterm-kitty"),
             editor,
             previous,
             files: FileIndex::default(),

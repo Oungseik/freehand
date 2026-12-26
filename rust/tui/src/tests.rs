@@ -1100,3 +1100,63 @@ fn ctrl_c_confirms_quit_in_idle_output_without_clearing_the_draft() {
     assert_eq!(app.draft(), "draft");
     assert_eq!(ctrl(&mut app, 'c'), Effect::Send(Action::Quit));
 }
+
+#[test]
+fn kitty_keeps_myanmar_marks_with_their_letters_across_redraws() {
+    let mut app = demo();
+    app.kitty = true;
+    let mut tty = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    app.update(Update::Delta("မြန်မာစာ".into()));
+    tty.draw(|f| app.render(f)).unwrap();
+    app.update(Update::Delta(" ကျောင်းX".into()));
+    app.paste("မင်္ဂလာပါX");
+    press(&mut app, Left);
+    tty.draw(|f| app.render(f)).unwrap();
+    let pos = tty.get_cursor_position().unwrap();
+    let buf = tty.backend().buffer();
+    // Kitty advances one cell per base with its marks, including spacing vowels.
+    for (i, expected) in ["မြ", "န်", "မာ", "စာ", " ", "ကျော", "င်း", "X"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(buf[(2 + i as u16, 1)].symbol(), *expected);
+    }
+    assert_eq!(pos.x, 8);
+    assert_eq!(buf[pos].symbol(), "X");
+    let mut down = mouse(MouseEventKind::Down(MouseButton::Left), 1);
+    down.column = 9;
+    app.mouse(down);
+    tty.draw(|f| app.render(f)).unwrap();
+    assert_eq!(keys(&mut app, "vy"), Effect::Copy("X".into()));
+}
+
+#[test]
+fn moving_the_caret_preserves_burmese_text_even_across_a_wrap() {
+    // The editor can wrap inside a conjunct. Redrawing the caret must neither
+    // drop its marks nor duplicate a letter from the next row.
+    for (width, text) in [
+        (80, "ကို"),
+        (15, "TestCodeကမ္ဘာABC"),
+        (15, "TestCodesမင်္ဂလာပါABC"),
+    ] {
+        let mut app = demo();
+        app.kitty = true;
+        app.paste(text);
+        for _ in text.chars() {
+            press(&mut app, Left);
+            let view = screen(&mut app, width, 16);
+            let visible = view.split_whitespace().collect::<String>();
+            assert!(visible.contains(text), "{view}");
+        }
+    }
+}
+
+#[test]
+fn kitty_keeps_a_spacing_vowel_with_its_base_at_a_soft_wrap() {
+    let mut app = demo();
+    app.kitty = true;
+    app.update(Update::Delta("မြန်မာစာမင်္ဂလာပါX".into()));
+    // At 13 layout columns the final vowel falls on the next row.
+    let text = screen(&mut app, 15, 12);
+    assert!(text.contains("မြန်မာစာမင်္ဂလာပါ\n X"), "{text}");
+}
