@@ -9,7 +9,7 @@ mod render;
 
 pub use clipboard::copy_text;
 
-use std::io::{self, Write, stdout};
+use std::io::{self, IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -150,7 +150,7 @@ fn disable_input() -> io::Result<()> {
 impl Drop for Restore {
     fn drop(&mut self) {
         let _ = disable_input();
-        ratatui::restore();
+        let _ = ratatui::try_restore();
     }
 }
 
@@ -231,8 +231,15 @@ impl Input {
     fn start() -> Self {
         let (tx, events) = mpsc::channel(32);
         let reader = tokio::task::spawn_blocking(move || {
+            // Crossterm's tty backend rounds the remaining wait down to whole
+            // milliseconds, then spins until the deadline. Allow a little setup
+            // time so poll(2) sleeps for 30 ms instead of 29 ms on idle TTYs.
+            let timeout = Duration::from_millis(30) + Duration::from_micros(50);
             while !tx.is_closed() {
-                let event = match event::poll(Duration::from_millis(30)) {
+                let event = match event::poll(timeout) {
+                    // On Linux a hung-up PTY stops being a terminal. Closing
+                    // the event channel follows the normal quit path.
+                    Ok(false) if !io::stdin().is_terminal() => break,
                     Ok(false) => continue,
                     Ok(true) => event::read(),
                     Err(e) => Err(e),
@@ -282,7 +289,12 @@ pub async fn run(
         if redraw {
             next_frame = Instant::now() + Duration::from_millis(33);
             pending = false;
-            terminal.draw(|f| state.render(f))?;
+            // A redraw can notice a hangup before the input reader does.
+            match terminal.draw(|f| state.render(f)) {
+                Ok(_) => (),
+                Err(_) if !stdout().is_terminal() => break,
+                Err(error) => return Err(error.into()),
+            }
         }
         redraw = true;
         let effect = tokio::select! {

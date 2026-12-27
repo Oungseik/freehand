@@ -93,6 +93,18 @@ second" ]] || exit 1
 }
 
 #[tokio::test]
+async fn terminal_exits_when_the_pty_closes() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut tty = terminal::Terminal::start(command(&sandbox), 80, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("!printf '%s%s' hello world\r")?;
+    tty.expect(&["helloworld", "Ask anything"])?;
+    tty.hang_up().await
+}
+
+#[tokio::test]
 async fn terminal_scrolls_with_pages_and_wheel() -> Result<()> {
     let sandbox = Sandbox::new();
     let mut tty = terminal::Terminal::start(command(&sandbox), 80, 24)?;

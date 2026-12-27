@@ -124,6 +124,14 @@ impl Terminal {
         self.assert_restored()
     }
 
+    pub(super) async fn hang_up(mut self) -> Result<()> {
+        // No controlling terminal: closing the master gives EOF without SIGHUP.
+        drop(self.master);
+        let status = timeout(WAIT, self.child.wait()).await??;
+        assert!(status.success(), "{status}");
+        Ok(())
+    }
+
     pub(super) async fn quit(mut self) -> Result<()> {
         self.send("\x04")?;
         self.wait_for(&[], false)?;

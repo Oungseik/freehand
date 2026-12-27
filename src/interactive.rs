@@ -673,7 +673,12 @@ pub async fn start(session: Session, initial: Option<String>, pick: bool, new: b
     ui.await??;
     result?;
     if !controller.session.history.is_empty() {
-        println!("Resume with freehand --resume {}", controller.session.id);
+        // A terminal hangup can also end the session. The hint is best effort.
+        let _ = writeln!(
+            std::io::stdout(),
+            "Resume with freehand --resume {}",
+            controller.session.id
+        );
     }
     Ok(())
 }
