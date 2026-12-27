@@ -573,7 +573,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
     cursor
 }
 
-fn shortcuts(in_tmux: bool) -> [&'static str; 15] {
+fn shortcuts(in_tmux: bool) -> [&'static str; 16] {
     [
         "Enter    Send          Alt-Enter    New line",
         "Ctrl-U   Delete back to start of line",
@@ -581,6 +581,7 @@ fn shortcuts(in_tmux: bool) -> [&'static str; 15] {
         "↑ ↓      History       Ctrl-R       Search input",
         "Ctrl-K   Output        Ctrl-J       Back to input",
         "Shift-Tab Toggle panes · v/V select · y copy",
+        "[ ]      Previous / next prompt in output",
         "Click    Focus pane    Drag         Select output",
         "gx       Open link     Ctrl-C twice Quit from output",
         "PgUp/Dn  Scroll        Wheel        Scroll three lines",

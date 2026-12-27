@@ -52,6 +52,8 @@ pub(crate) struct Output {
     rows: Vec<Row>,
     links: Vec<MarkdownLink>,
     starts: Vec<usize>,
+    // Message indices, not byte offsets, so a multiline prompt is one stop.
+    prompts: Vec<usize>,
     restore: Option<Bookmark>,
     cursor: usize,
     initialized: bool,
@@ -155,11 +157,26 @@ impl Output {
         }
     }
 
-    fn bookmark(&self) -> Option<Bookmark> {
-        let message = self
-            .starts
+    fn current_message(&self) -> Option<usize> {
+        self.starts
             .partition_point(|&i| i <= self.cursor)
-            .checked_sub(1)?;
+            .checked_sub(1)
+    }
+
+    fn adjacent_prompt(&self, next: bool) -> Option<usize> {
+        let current = self.current_message()?;
+        let index = if next {
+            self.prompts.partition_point(|&i| i <= current)
+        } else {
+            self.prompts
+                .partition_point(|&i| i < current)
+                .checked_sub(1)?
+        };
+        self.prompts.get(index).copied()
+    }
+
+    fn bookmark(&self) -> Option<Bookmark> {
+        let message = self.current_message()?;
         let line = self.line(self.cursor);
         Some(Bookmark {
             message,
@@ -213,10 +230,15 @@ impl Output {
                     .partition_point(|link| link.destination.end <= start),
             );
             self.starts.truncate(messages);
+            self.prompts
+                .truncate(self.prompts.partition_point(|&i| i < messages));
         }
     }
 
     pub fn append(&mut self, body: &Text, gutter: Gutter, limit: u16) {
+        if matches!(gutter, Gutter::Prompt) {
+            self.prompts.push(self.starts.len());
+        }
         self.starts.push(self.text.len());
         for (n, line) in body.lines.iter().enumerate() {
             let (skip, take) = match gutter {
@@ -595,7 +617,7 @@ impl Output {
         self.pending = None;
     }
 
-    pub fn key(&mut self, key: KeyEvent) -> Effect {
+    pub fn key(&mut self, key: KeyEvent, jump: &mut Option<usize>) -> Effect {
         let pending = self.pending.take();
         if self.rows.is_empty()
             || key
@@ -623,6 +645,12 @@ impl Output {
                     }
                     Char('$') => self.cursor = self.previous(line.end).max(line.start),
                     Char('g') if pending == Some('g') => self.cursor = 0,
+                    Char(c @ ('[' | ']')) => {
+                        if let Some(message) = self.adjacent_prompt(c == ']') {
+                            self.cursor = self.starts[message];
+                            *jump = Some(message);
+                        }
+                    }
                     Char('x') if pending == Some('g') && !self.selecting() => {
                         return Effect::OpenLink(self.web_link(line));
                     }

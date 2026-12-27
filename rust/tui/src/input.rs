@@ -753,7 +753,7 @@ impl State {
                 Char('d') if ctrl => scroll.shift(half),
                 PageUp => scroll.shift(-scroll.page),
                 PageDown => scroll.shift(scroll.page),
-                _ => return output.key(key),
+                _ => return output.key(key, &mut scroll.jump),
             }
             return Effect::None;
         } else if switch || (ctrl && key.code == Char('k')) {

@@ -940,6 +940,37 @@ fn output_starts_on_the_last_visible_row_not_the_end_of_scrollback() {
 }
 
 #[test]
+fn output_brackets_jump_between_user_prompts_without_wrapping() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::User("First [topic]".into(), 0)));
+    app.update(Update::Append(Entry::Assistant(
+        "long reply\n\n".repeat(20),
+    )));
+    app.update(Update::Append(Entry::Notice("› not a prompt".into())));
+    app.update(Update::Append(Entry::User("Second\nmore detail".into(), 0)));
+    app.update(Update::Append(Entry::Assistant(
+        "latest reply\n\n".repeat(20),
+    )));
+    ctrl(&mut app, 'k');
+    screen(&mut app, 36, 14);
+
+    keys(&mut app, "[");
+    assert!(screen(&mut app, 36, 14).contains("› Second"));
+    // Even from the second line of a prompt, [ moves to the previous message.
+    assert_eq!(keys(&mut app, "j[yy"), Effect::Copy("First [topic]".into()));
+    assert!(screen(&mut app, 36, 14).contains("› First [topic]"));
+    assert_eq!(keys(&mut app, "[wvi[y"), Effect::Copy("topic".into()));
+
+    keys(&mut app, "]");
+    let jumped = screen(&mut app, 36, 14);
+    assert!(
+        jumped.contains("› Second") && jumped.contains("latest reply"),
+        "{jumped}"
+    );
+    assert_eq!(keys(&mut app, "]v$y"), Effect::Copy("Second".into()));
+}
+
+#[test]
 fn output_line_yanks_keep_code_and_shell_tabs_but_not_gutters() {
     let mut app = demo();
     let recipe = "\tcargo build\t--locked";

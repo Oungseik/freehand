@@ -415,6 +415,7 @@ impl Controller {
                 "Ctrl-U deletes back to line start  ·  In menus: Ctrl-J/N next, Ctrl-K/P previous\n",
                 "Ctrl-K output  ·  Ctrl-J input  ·  Shift-Tab toggle panes\n",
                 "In output: hjkl move  ·  v/V select  ·  y copy  ·  i return\n",
+                "In output: [ previous prompt  ·  ] next prompt\n",
                 "Wheel or PgUp/PgDn to scroll  ·  End to jump to latest  ·  Ctrl-F find\n",
                 "Tab/Enter on a tool title toggles its output  ·  Ctrl-R history\n",
                 "Esc Esc rewind with an empty draft\n",
