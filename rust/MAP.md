@@ -14,26 +14,21 @@ workspace uses the original prompt and mode-specific Bash arguments. See [decisi
 
 ## Upstream reference
 
-The Linux CLI has been reviewed against [Microsoft FreeHand v0.1.6 (`e4bfb39`)](https://github.com/microsoft/FreeHand/tree/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c)
-from 2026-12-19. Rust Freehand 0.1.6 uses the same version number to identify
-this upstream baseline, not to claim full feature parity. Historical research notes retain the
-revision they examined.
+Rust Freehand 0.2.0 was reviewed against [Microsoft FreeHand v0.2.0 (`51617ce`)](https://github.com/microsoft/FreeHand/tree/51617ce7b2dd50bf6e340a920ecb166b28b30683)
+from 2026-12-26. Matching version numbers identify the upstream baseline, not full
+feature parity. Historical research notes retain the revision they examined.
 
-This review covered local image completeness and replay, rejected images and
-encrypted reasoning, session locks and counter recovery, and Bash descriptions.
-The current interface determines the Bash schema and context estimate on every
-submission, including after a resume.
-
-Selected changes from [v0.2.0 (`51617ce`)](https://github.com/microsoft/FreeHand/releases/tag/v0.2.0)
-are also implemented: background checkpoints, inline skill mentions, additional
+This release adopts background checkpoints, inline skill mentions, additional
 `@` search directories, reasoning continuity and interactive questions. The terminal
-offers `request_user_input` alongside Bash; scripts keep the Bash-only schema.
+offers `request_user_input` alongside Bash; scripts keep the Bash-only schema. The
+current interface determines the tool schema and context estimate on every
+submission, including after a resume. See the [Linux changelog](../CHANGELOG.md).
 
 To review new features, run these commands in the Microsoft FreeHand checkout.
 Fetching updates `origin/main` without changing the working tree.
 
 ```sh
-base=e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c
+base=51617ce7b2dd50bf6e340a920ecb166b28b30683
 git fetch origin
 git log --oneline "$base"..origin/main
 git diff --stat "$base" origin/main -- src/freehand tests
@@ -65,6 +60,31 @@ dynamic imports, shared state and a dependency cycle. The comparison records sta
 `target/migration` so the reference checkout remains untouched. Whole-app obligations
 remain open. No Python bindings, equivalence gate or automatic cutover were applied.
 
+### 0.2.0 local performance
+
+Compared optimized Rust builds of `0c7054f` (0.1.6) and `dd0eb57` with the 0.2.0
+version bump on an AMD Ryzen AI 7 450, Linux x86-64, ext4 and nightly `087137af9`.
+These are **median milliseconds**, not live ChatGPT latency. Each case used 40
+fresh processes after a warm-up, randomized build order, a 115×32 pseudo-terminal,
+temporary profiles and the smoke tests’ loopback server. Filesystem caches stayed warm.
+
+| From submitting a prompt to the next idle prompt | 0.1.6 | 0.2.0 |
+| --- | ---: | ---: |
+| Text only, Rust checkout (91 tracked files) | 9.25 | 6.68 |
+| Text only, Microsoft checkout (`b8fa9d9`, 383 tracked files) | 16.20 | 6.69 |
+| Text only, 20,000 generated 1 KiB files in 200 directories | 230.08 | 6.82 |
+| `printf bench_ok`, generated tree, immediate tool call | 230.31 | 235.56 |
+| Same command, 150 ms before the tool call | 396.64 | 303.70 |
+
+Bash still waits for a checkpoint. With an immediate tool call there is little
+work to overlap; with a delay, scanning can finish while the model responds.
+
+With both checkouts in `@` search, typing the first letter of `@agent` to the
+menu redraw took 1.33 ms (p95 1.61); the next letter took 0.13 ms. On the
+generated tree, the first letter of `@engine` took 11.55 ms (p95 15.56) and the
+next took 0.63 ms. These measure the first recursive lookup and a cached lookup,
+not cold disk reads.
+
 ## Differences to account for
 
 - The scope excludes desktop, web, benchmarks and the ACP server. Rebuild with Cargo
@@ -78,7 +98,8 @@ remain open. No Python bindings, equivalence gate or automatic cutover were appl
   identifies uncertain commands after a crash, without rerunning them.
 - Follow-ups wait for the next model call. Each MCP command opens its own connection.
 - The terminal supports keyboard editing, file references, clipboard images and mouse
-  wheel scrolling. Vim mode and drag-to-copy are unavailable.
+  wheel scrolling. The output pane supports Vim-style navigation and selection;
+  drag to select text, then press `y` to copy.
 - Undo restores eligible working files only. It leaves the Git index and transcript
   intact. See the [snapshot limits](../README.md#terminal).
 - Model sync updates unavailable defaults. Statistics aggregate lifetime totals for sessions active

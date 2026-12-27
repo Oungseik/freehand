@@ -5,8 +5,8 @@ CLI rewrite of [Microsoft FreeHand](https://github.com/microsoft/FreeHand) runs 
 agent loop in a Ratatui terminal and in scripts. The model can run `bash` and edit the conversation
 it receives on the next call. In the terminal it can also ask you questions.
 
-**Reviewed upstream** · [`v0.1.6`](https://github.com/microsoft/FreeHand/tree/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c)
-(2026-12-19) · [Compare with Microsoft’s main branch](https://github.com/microsoft/FreeHand/compare/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c...main)
+[**What’s new in 0.2.0**](CHANGELOG.md) · **Reviewed upstream** · [`v0.2.0`](https://github.com/microsoft/FreeHand/tree/51617ce7b2dd50bf6e340a920ecb166b28b30683)
+(2026-12-26) · [Compare with Microsoft’s main branch](https://github.com/microsoft/FreeHand/compare/51617ce7b2dd50bf6e340a920ecb166b28b30683...main)
 · [Feature differences](rust/MAP.md#differences-to-account-for)
 
 **Bash runs with your user permissions, without a sandbox or approval prompts.** It inherits
