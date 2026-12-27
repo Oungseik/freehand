@@ -8,6 +8,8 @@ struct Header<M, I> {
     meter: M,
     items: I,
     history_bytes: u64,
+    #[serde(default)]
+    removed_reasoning: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,7 +47,12 @@ fn sync(dir: &Path) -> Result<()> {
 }
 
 impl Session {
-    pub(crate) fn begin_tools(&self, items: &[Value], accepted_rewrite: bool) -> Result<Journal> {
+    pub(crate) fn begin_tools(
+        &self,
+        items: &[Value],
+        removed_reasoning: &[String],
+        accepted_rewrite: bool,
+    ) -> Result<Journal> {
         let state = self.path.join(".state");
         let path = state.join("tools.jsonl");
         ensure!(!path.try_exists()?, "Unresolved tool journal");
@@ -63,6 +70,7 @@ impl Session {
         let mut header = serde_json::to_vec(&Header {
             meter: &self.meter,
             items,
+            removed_reasoning: removed_reasoning.to_vec(),
             history_bytes: history.metadata()?.len(),
         })?;
         header.push(b'\n');
@@ -170,25 +178,46 @@ impl Session {
                     let (command, description) =
                         running.take().context("Unexpected tool result")?;
                     self.meter.bash_calls = bash_calls;
-                    records.push(Record::Tool {
-                        command,
-                        description,
-                        result,
+                    records.push(if calls[records.len()]["name"] == "request_user_input" {
+                        Record::Questions {
+                            description,
+                            result,
+                        }
+                    } else {
+                        Record::Tool {
+                            command,
+                            description,
+                            result,
+                        }
                     });
                 }
             }
         }
         if let Some((command, description)) = running {
-            records.push(Record::Tool {
-                command, description,
-                result: "[harness] Freehand stopped during this command. Completion is unknown; verify its effects before retrying.".into(),
-            });
+            if calls[records.len()]["name"] == "request_user_input" {
+                records.push(Record::Questions {
+                    description,
+                    result: "[harness] interrupted before receiving an answer".into(),
+                });
+            } else {
+                records.push(Record::Tool {
+                    command,
+                    description,
+                    result: concat!(
+                        "[harness] Freehand stopped during this command. ",
+                        "Completion is unknown; verify its effects before retrying."
+                    )
+                    .into(),
+                });
+            }
         }
         let mut outputs = Vec::with_capacity(calls.len());
         for (i, call) in calls.into_iter().enumerate() {
             let id = call["call_id"].as_str().context("Missing tool call ID")?;
             let result = match records.get(i) {
-                Some(Record::Tool { result, .. }) => result.as_str(),
+                Some(Record::Tool { result, .. } | Record::Questions { result, .. }) => {
+                    result.as_str()
+                }
                 _ => "[harness] not run: Freehand stopped before this command started.",
             };
             outputs.push(freehand_openai::tool_result(id, result));
@@ -196,7 +225,7 @@ impl Session {
         tail.extend(outputs);
         self.restore_history(header.history_bytes, records)?;
         let mut trace = Trace::open(&self.home, &self.id)?;
-        self.merge_edit(tail, None, &mut trace)?;
+        self.merge_edit(tail, &header.removed_reasoning, None, &mut trace)?;
         self.meter.status = "interrupted".into();
         self.meter.finish_summary = Some("Recovered an interrupted tool turn".into());
         self.commit_tools()

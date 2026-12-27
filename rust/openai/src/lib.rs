@@ -119,6 +119,8 @@ pub struct Usage {
 
 #[derive(Debug, Default)]
 pub struct Reply {
+    /// IDs of reasoning in the request that the service discarded.
+    pub removed_reasoning: Vec<String>,
     pub items: Vec<Value>,
     pub text: String,
     pub calls: Vec<Call>,

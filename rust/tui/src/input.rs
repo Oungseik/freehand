@@ -145,6 +145,7 @@ impl Scroll {
 
 pub(crate) enum Kind {
     Commands,
+    Skills(usize),
     Files(String),
     Pick(String),
     Confirm { title: String, actions: Vec<Action> },
@@ -169,11 +170,12 @@ impl Menu {
         }
     }
 
-    pub fn matches(&self) -> Vec<&(String, String)> {
+    pub fn matches(&self) -> Vec<(usize, &(String, String))> {
         let query = self.query.to_lowercase();
         self.options
             .iter()
-            .filter(|(name, about)| {
+            .enumerate()
+            .filter(|(_, (name, about))| {
                 query.is_empty()
                     || name.to_lowercase().contains(&query)
                     || about.to_lowercase().contains(&query)
@@ -182,7 +184,7 @@ impl Menu {
     }
 
     pub fn completing(&self) -> bool {
-        matches!(self.kind, Kind::Commands | Kind::Files(_))
+        matches!(self.kind, Kind::Commands | Kind::Skills(_) | Kind::Files(_))
     }
 
     fn cycle(&mut self, previous: bool) {
@@ -214,9 +216,11 @@ pub(crate) struct State {
     pub flash: Option<(Instant, &'static str)>,
     pub clipboard: Option<ClipboardTask>,
     pub images: Vec<Attachment>,
+    pub questions: VecDeque<crate::questions::Pending>,
     files: FileIndex,
     unsent: VecDeque<Prompt>,
-    previous: Vec<String>,
+    literal: bool,
+    previous: Vec<(String, bool)>,
     recall: Option<(usize, Prompt)>,
 }
 
@@ -226,7 +230,9 @@ impl State {
             .history
             .iter()
             .filter_map(|item| match item {
-                Entry::User(text, _) if !text.trim().is_empty() => Some(text.clone()),
+                Entry::User { text, literal, .. } if !text.trim().is_empty() => {
+                    Some((text.clone(), *literal))
+                }
                 _ => None,
             })
             .collect();
@@ -237,7 +243,9 @@ impl State {
             tmux_pane,
             kitty: std::env::var("TERM").is_ok_and(|term| term == "xterm-kitty"),
             editor,
+            literal: false,
             previous,
+            questions: VecDeque::new(),
             files: FileIndex::default(),
             unsent: VecDeque::new(),
             images: Vec::new(),
@@ -257,6 +265,12 @@ impl State {
 
     pub fn update(&mut self, update: Update) -> Effect {
         match update {
+            Update::Ask(request) => self.ask(request),
+            Update::DiscardTurnQuestions => self.questions.retain(|q| q.from_prior_turn),
+            Update::FileRoots(roots) => {
+                self.view.file_roots = roots;
+                self.files = FileIndex::default();
+            }
             Update::Reset(view) if view.id == self.view.id && self.view.trust.is_none() => {
                 // Keep drafts across an Alt-P model switch within this session.
                 self.view = view;
@@ -269,7 +283,7 @@ impl State {
                 // A same-session reset normally retains drafts and input history.
                 // Here both must come from the selected point, not the discarded tail.
                 *self = Self::new(view, self.tmux_pane);
-                self.prefill(draft.into());
+                self.prefill(draft);
             }
             Update::Confirm { title, choices } => {
                 let (mut options, actions): (Vec<_>, _) = choices
@@ -343,6 +357,11 @@ impl State {
             Update::Busy(active) => {
                 self.busy = active.then(Instant::now);
                 if !active {
+                    // Successful non-blocking questions may still be answered later.
+                    self.questions.retain(|q| !q.request.blocking());
+                    for question in &mut self.questions {
+                        question.from_prior_turn = true;
+                    }
                     self.running = None;
                     self.expanded_tools.remove(&ToolId::Running);
                     self.reconnect = None;
@@ -410,6 +429,7 @@ impl State {
     fn prefill(&mut self, prompt: Prompt) {
         self.files = FileIndex::default();
         self.images = prompt.images;
+        self.literal = prompt.literal;
         self.replace_text(&prompt.text);
     }
 
@@ -423,6 +443,10 @@ impl State {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if let Some(q) = self.questions.front_mut().filter(|q| q.open) {
+            q.insert(text);
+            return;
+        }
         if self.view.trust.is_some() || (self.scroll.output.is_some() && self.menu.is_none()) {
             return;
         }
@@ -452,6 +476,7 @@ impl State {
     fn take_prompt(&mut self) -> Prompt {
         Prompt {
             text: self.draft(),
+            literal: self.literal,
             images: std::mem::take(&mut self.images),
         }
     }
@@ -459,31 +484,73 @@ impl State {
     fn suggest(&mut self) {
         self.menu = None;
         let lines = self.editor.lines();
-        let Some(last) = lines.last() else { return };
-        if self.editor.cursor() != (lines.len() - 1, last.chars().count()) {
-            return;
-        }
-        if lines.len() == 1
-            && let Some(prefix) = last.strip_prefix('/')
-        {
+        let DataCursor(row, col) = self.editor.cursor();
+        let line = &lines[row];
+        let (left, right) =
+            line.split_at(line.char_indices().nth(col).map_or(line.len(), |(i, _)| i));
+        let token = left.rsplit(char::is_whitespace).next().unwrap_or("");
+        let at_end = row + 1 == lines.len() && right.is_empty();
+        if let Some(prefix) = token.strip_prefix('/') {
+            if self.literal
+                || lines[0].starts_with('!')
+                || right.starts_with(|c: char| !c.is_whitespace())
+            {
+                return;
+            }
+            let leading = at_end && row == 0 && token == left;
+            let mut before = lines[..row].join("\n");
+            if row > 0 {
+                before.push('\n');
+            }
+            before.push_str(left);
+            let mut mentions = freehand_core::context::skill_mentions(&before);
+            if !leading && mentions.pop() != Some(prefix) {
+                return;
+            }
+            let prefix = prefix.to_lowercase();
             let options: Vec<_> = self
                 .view
                 .commands
                 .iter()
-                .filter(|(name, _)| name.starts_with(prefix))
+                .filter(|(name, _)| {
+                    name.starts_with(&prefix)
+                        && (leading
+                            || (self.view.skills.contains(name)
+                                && !mentions.iter().any(|m| m.eq_ignore_ascii_case(name))))
+                })
                 .map(|(name, description)| (format!("/{name}"), description.clone()))
                 .collect();
-            if !options.is_empty() && !options.iter().any(|(name, _)| name == last) {
-                self.menu = Some(Menu::new(Kind::Commands, options));
+            if !options.is_empty()
+                && !options
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(token))
+            {
+                let kind = if leading {
+                    Kind::Commands
+                } else {
+                    Kind::Skills(token.chars().count())
+                };
+                self.menu = Some(Menu::new(kind, options));
             }
-        } else if let Some(token) = last.rsplit(char::is_whitespace).next()
+        } else if at_end
             && let Some(prefix) = token.strip_prefix('@')
-            && let Some(options) = self.files.matches(&self.view.cwd, prefix)
+            && let Some(options) = self
+                .files
+                .matches(&self.view.cwd, &self.view.file_roots, prefix)
         {
             let mut base = self.draft();
             base.truncate(base.len() - token.len());
             self.menu = Some(Menu::new(Kind::Files(base), options));
         }
+    }
+
+    fn recall_prompt(&mut self, index: usize) {
+        let (text, literal) = self.previous[index].clone();
+        self.prefill(Prompt {
+            text,
+            literal,
+            ..Default::default()
+        });
     }
 
     fn history(&mut self, older: bool) {
@@ -500,8 +567,8 @@ impl State {
         } else {
             (pos + 1).min(count)
         };
-        if let Some(text) = self.previous.get(next).cloned() {
-            self.prefill(text.into());
+        if next < count {
+            self.recall_prompt(next);
             self.recall = Some((next, draft));
         } else {
             self.prefill(draft);
@@ -514,7 +581,13 @@ impl State {
     }
 
     fn submit(&mut self) -> Effect {
-        if !self.images.is_empty() && self.editor.lines()[0].starts_with(['!', '/']) {
+        let first = &self.editor.lines()[0];
+        let skill = first
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.strip_prefix('/'))
+            .is_some_and(|s| self.view.skills.contains(&s.to_lowercase()));
+        if !self.literal && !self.images.is_empty() && first.starts_with(['!', '/']) && !skill {
             return self.update(Update::Notice(
                 "Remove images before running a command.".into(),
             ));
@@ -523,8 +596,11 @@ impl State {
         if prompt.is_empty() {
             return Effect::None;
         }
-        if !prompt.text.trim().is_empty() && self.previous.last() != Some(&prompt.text) {
-            self.previous.push(prompt.text.clone());
+        if !prompt.text.trim().is_empty() {
+            let entry = (prompt.text.clone(), prompt.literal);
+            if self.previous.last() != Some(&entry) {
+                self.previous.push(entry);
+            }
         }
         self.next_draft();
         self.scroll.top = None;
@@ -541,19 +617,35 @@ impl State {
                 .map_or(Effect::None, Effect::Send);
         }
         let matches = menu.matches();
-        let selected = matches.get(menu.selected).map(|(name, _)| name.clone());
+        let selected = matches
+            .get(menu.selected)
+            .map(|(_, (name, _))| name.clone());
         match (&menu.kind, selected) {
-            (Kind::History, Some(text)) => self.prefill(text.into()),
+            (Kind::History, Some(_)) => {
+                self.recall_prompt(self.previous.len() - 1 - matches[menu.selected].0)
+            }
             (Kind::Find, Some(index)) => {
                 self.scroll.saved = None;
                 self.scroll.jump = index.parse().ok();
             }
             (Kind::Commands, Some(name)) => {
                 self.replace_text(&name);
-                if name == "/rename" {
+                if self.view.skills.contains(&name[1..])
+                    || matches!(name.as_str(), "/rename" | "/add-dir")
+                {
                     self.editor.insert_char(' ');
                 } else if !tab {
                     return self.submit();
+                }
+            }
+            (Kind::Skills(chars), Some(name)) => {
+                for _ in 0..*chars {
+                    self.editor.delete_char();
+                }
+                self.editor.insert_str(name);
+                let DataCursor(row, col) = self.editor.cursor();
+                if self.editor.lines()[row].chars().nth(col).is_none() {
+                    self.editor.insert_char(' ');
                 }
             }
             (Kind::Files(base), Some(path)) => {
@@ -598,7 +690,10 @@ impl State {
         if matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_)) {
             scroll.dragging = false;
         }
-        if self.view.trust.is_some() || self.menu.is_some() {
+        if self.view.trust.is_some()
+            || self.menu.is_some()
+            || self.questions.front().is_some_and(|q| q.open)
+        {
             return false;
         }
         let pos = Position::new(event.column, event.row);
@@ -640,6 +735,13 @@ impl State {
 
     pub fn key(&mut self, key: KeyEvent) -> Effect {
         self.scroll.dragging = false;
+        if self
+            .questions
+            .front()
+            .is_some_and(|q| q.open || matches!(key.code, F(2) | F(3)))
+        {
+            return self.question_key(key);
+        }
         let ctrl = key.modifiers.contains(Mods::CONTROL);
         let alt = key.modifiers.contains(Mods::ALT);
         let has_output =
@@ -807,7 +909,7 @@ impl State {
                     .previous
                     .iter()
                     .rev()
-                    .map(|text| (text.clone(), String::new()))
+                    .map(|(text, _)| (text.clone(), String::new()))
                     .collect();
                 self.menu = Some(Menu::new(Kind::History, choices));
             }
@@ -820,7 +922,9 @@ impl State {
                     .rev()
                     .map(|(i, entry)| {
                         let text = match entry {
-                            Entry::User(s, _) | Entry::Assistant(s) | Entry::Notice(s) => s.clone(),
+                            Entry::User { text: s, .. }
+                            | Entry::Assistant(s)
+                            | Entry::Notice(s) => s.clone(),
                             Entry::Shell {
                                 command, result, ..
                             }

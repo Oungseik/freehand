@@ -4,7 +4,20 @@ use serde_json::{Value, json};
 impl Reply {
     pub(crate) fn decode(mut data: Value) -> Result<Self, Error> {
         let usage = &data["usage"];
+        let removed_reasoning = data["input_transformations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["type"] == "reasoning" && entry["action"] == "removed")
+            .filter_map(|entry| {
+                entry["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect();
         let mut reply = Self {
+            removed_reasoning,
             usage: Usage {
                 input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
                 output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),

@@ -33,13 +33,21 @@ impl Session {
             .filter(|(_, v)| v["role"] == "user");
         let mut points = Vec::new();
         for (history, record) in self.history.iter().enumerate() {
-            let Record::User { .. } = record else {
+            let Record::User {
+                text: original,
+                images: count,
+                ..
+            } = record
+            else {
                 continue;
             };
             let Some((items, item)) = users.next() else {
                 return;
             };
-            if item_record(item).as_ref() != Some(record) {
+            let Some(Record::User { text, images, .. }) = item_record(item) else {
+                return;
+            };
+            if *original != text || *count != images {
                 return;
             }
             points.push(Point {
@@ -110,20 +118,20 @@ impl Session {
     pub fn prompts(&self) -> impl DoubleEndedIterator<Item = (usize, &str)> {
         (1..=self.meter.rewind.len()).filter_map(|n| {
             self.prompt_at(n)
-                .map(|(_, text)| (n, Self::prompt_title(text)))
+                .map(|(_, text, _)| (n, Self::prompt_title(text)))
         })
     }
 
-    fn prompt_at(&self, number: usize) -> Option<(&Point, &str)> {
+    fn prompt_at(&self, number: usize) -> Option<(&Point, &str, bool)> {
         let point = self.meter.rewind.get(number.checked_sub(1)?)?;
-        let Record::User { text, .. } = self.history.get(point.history)? else {
+        let Record::User { text, literal, .. } = self.history.get(point.history)? else {
             return None;
         };
-        Some((point, text))
+        Some((point, text, *literal))
     }
 
     pub fn rewind_options(&self, number: usize) -> Result<(&str, bool)> {
-        let (point, text) = self.prompt_at(number).context("No such prompt")?;
+        let (point, text, _) = self.prompt_at(number).context("No such prompt")?;
         let files = point
             .snapshot
             .as_ref()
@@ -136,7 +144,7 @@ impl Session {
         number: usize,
         conversation: bool,
         files: bool,
-    ) -> Result<(String, usize)> {
+    ) -> Result<(crate::Prompt, usize)> {
         let _guard = self.lock()?;
         let mut next = self.clone();
         next.reload()?;
@@ -144,8 +152,12 @@ impl Session {
             next.meter.transcript_sha == self.meter.transcript_sha && next.history == self.history,
             "This session changed. Use /resume before rewinding."
         );
-        let (point, text) = self.prompt_at(number).context("No such prompt")?;
-        let draft = text.to_owned();
+        let (point, text, literal) = self.prompt_at(number).context("No such prompt")?;
+        let draft = crate::Prompt {
+            text: text.to_owned(),
+            literal,
+            ..Default::default()
+        };
         if conversation {
             ensure!(
                 next.meter.transcript_sha.is_empty()
@@ -178,7 +190,7 @@ impl Session {
         };
         if conversation {
             if next.history.is_empty() {
-                next.clear_task(&draft)?;
+                next.clear_task(&draft.text)?;
             }
             next.save_history()?;
             *self = next;

@@ -16,6 +16,7 @@ use freehand_core::read_json;
 use issuer::{Issuer, assert_no_secrets};
 use responses::Responses;
 use sandbox::Sandbox;
+use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 use tokio::{
     process::{Child, Command},
@@ -184,6 +185,7 @@ async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
     let mut resumed = Responses::connect(issuer).await?;
     let request = resumed.request().await?;
     assert!(request["input"].to_string().contains("First user turn"));
+    assert_eq!(request["tools"][0]["tools"].as_array().unwrap().len(), 1);
     let bash = &request["tools"][0]["tools"][0];
     assert!(bash["description"].as_str().unwrap().contains("bash -lc"));
     let params = &bash["parameters"];
@@ -554,9 +556,15 @@ async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     tty.expect(&["Created database", "Ask anything"])?;
     tty.send("Add indexes\r")?;
     socket.request().await?;
+    fs::write(
+        sandbox.project.join("notes"),
+        "manual edit during a text reply",
+    )?;
     socket.answer("Indexed").await?;
     tty.expect(&["Indexed", "Ask anything"])?;
 
+    tty.send("/diff\r")?;
+    tty.expect(&["No changes"])?;
     let database = sandbox.project.join("database");
     fs::write(&database, "manual change")?;
     tty.send("/rewind\r")?;
@@ -572,6 +580,7 @@ async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     tty.send("\x1b[B\r")?;
     tty.expect(&["Which database?", "Use Postgres", "Rewound"])?;
     assert!(!database.exists());
+    assert!(sandbox.project.join("notes").exists());
     tty.send("\x15Use SQLite\r")?;
     let input = socket.replay().await?["input"].to_string();
     for keep in ["Plan storage", "Which database?", "Use SQLite"] {
@@ -768,4 +777,307 @@ async fn chatgpt_plan_login_websocket_and_logout() -> Result<()> {
     }
     assert_eq!(issuer.login(&sandbox, false, None).await?, host);
     Ok(())
+}
+
+#[tokio::test]
+async fn inline_skills_and_external_files_share_a_draft_without_importing_trust() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    for name in ["alpha", "beta", "gamma"] {
+        let dir = sandbox.dir.path().join(".agents/skills").join(name);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndisable-model-invocation: true\n---\n"),
+        )?;
+    }
+    let commands = sandbox.home.join("commands");
+    fs::create_dir_all(&commands)?;
+    fs::write(commands.join("inspect.md"), "Check $ARGUMENTS using /gamma")?;
+    let root = sandbox.dir.path().join("upstream");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("agent.py"), "")?;
+    fs::write(root.join("AGENTS.md"), "external-instructions")?;
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 100, 28)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("y")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("/add-dir ../upstream\r")?;
+    tty.expect(&["Added", root.to_str().unwrap()])?;
+    tty.quit().await?;
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 100, 28)?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("/alph\rwith /bet\tand @agen")?;
+    tty.expect(&["/alpha with /beta and @agen", "upstream/agent.py"])?;
+    tty.send("\tand /alpha, not `/gamma` or /gamma/file or /gamma.rs.\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let request = socket.request().await?;
+    let text = request["input"][0]["content"][0]["text"].as_str().unwrap();
+    for name in ["alpha", "beta"] {
+        assert_eq!(
+            text.matches(&format!("/{name}/SKILL.md")).count(),
+            1,
+            "{text}"
+        );
+    }
+    assert!(
+        !text.contains("/gamma/SKILL.md") && !text.contains("external-instructions"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("@{}/agent.py", root.display())),
+        "{text}"
+    );
+    socket.answer("Checked").await?;
+    tty.expect(&["Checked", "Ask anything"])?;
+    tty.send("Use /alpha and /beta.\r")?;
+    let follow_up = socket.request().await?["input"].to_string();
+    assert!(
+        follow_up.contains("/alpha/SKILL.md") && follow_up.contains("/beta/SKILL.md"),
+        "{follow_up}"
+    );
+    socket.answer("Reviewed").await?;
+    tty.expect(&["Reviewed", "Ask anything"])?;
+    for (draft, expanded) in [
+        ("/review use /alph\t\r", "Review my uncommitted changes"),
+        ("/inspect with /alpha\r", "Check with /alpha using /gamma"),
+    ] {
+        tty.send(draft)?;
+        let input = socket.request().await?["input"].to_string();
+        assert!(input.contains(expanded), "{input}");
+        assert_eq!(input.matches("/alpha/SKILL.md").count(), 1, "{input}");
+        assert!(!input.contains("/gamma/SKILL.md"), "{input}");
+        socket.answer(expanded).await?;
+        tty.expect(&[expanded, "Ask anything"])?;
+    }
+    tty.send("/remove-dir ../upstream\r")?;
+    tty.expect(&["Removed", root.to_str().unwrap()])?;
+    tty.quit().await
+}
+
+async fn question_session(
+    sandbox: &Sandbox,
+    issuer: &mut Issuer,
+) -> Result<(terminal::Terminal, Responses)> {
+    issuer.login(sandbox, true, None).await?;
+    let mut tty = terminal::Terminal::start(issuer.cli(sandbox), 80, 21)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("Plan storage\r")?;
+    Ok((tty, Responses::connect(issuer).await?))
+}
+
+#[tokio::test]
+async fn questions_return_once_without_displacing_a_draft() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    let request = socket.request().await?;
+    assert_eq!(
+        request["tools"][0]["tools"][1]["name"],
+        "request_user_input"
+    );
+    tty.send("Unsent draft")?;
+    let questions = json!([{"title":"Storage?","options":["Local","Cloud"]},{"title":"Name?"}]);
+    socket.ask("blocking", true, questions.clone()).await?;
+    tty.expect(&["F2", "Storage?", "Unsent draft"])?;
+    tty.send("\x1bOQ\x1b[B\r")?;
+    tty.expect(&["Name?"])?;
+    tty.send("Not\x1b")?;
+    tty.expect(&["Unsent draft", "Name?"])?;
+    tty.send("\x1bOQes\r")?;
+    let answers = socket.request().await?;
+    let receipt: serde_json::Value =
+        serde_json::from_str(answers["input"][0]["output"].as_str().unwrap())?;
+    assert_eq!(receipt["answers"][0]["answer"], "Cloud");
+    assert_eq!(receipt["answers"][1]["answer"], "Notes");
+    socket.ask("later", false, questions.clone()).await?;
+    let pending = socket.request().await?;
+    let receipt: serde_json::Value =
+        serde_json::from_str(pending["input"][0]["output"].as_str().unwrap())?;
+    assert_eq!(receipt["status"], "pending");
+    socket.answer("Independent work complete").await?;
+    tty.expect(&["Independent work complete", "F2", "Unsent draft"])?;
+    tty.send("\x1bOR")?;
+    let skipped = socket.request().await?;
+    let replies: Vec<_> = skipped["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .collect();
+    assert_eq!(replies.len(), 1);
+    let text = replies[0]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains(receipt["request_id"].as_str().unwrap()) && text.contains("Skipped"));
+    socket.answer("Finished").await?;
+    tty.expect(&["Finished", "Unsent draft"])?;
+    tty.send("\x15")?;
+    tty.expect(&["Ask anything"])?;
+
+    tty.send("Start again\r")?;
+    socket.request().await?;
+    socket.ask("interrupt", true, questions).await?;
+    tty.expect(&["F2", "Waiting"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["interrupted by the user", "Ask anything"])?;
+    tty.send("Continue after cancellation\r")?;
+    let resumed = socket.request().await?;
+    let result = resumed["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["call_id"] == "interrupt")
+        .unwrap();
+    assert!(result["output"].as_str().unwrap().contains("cancelled"));
+    socket.answer("Recovered").await?;
+    tty.expect(&["Recovered", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn blocking_questions_keep_manual_edits_out_of_undo() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    let notes = sandbox.project.join("notes");
+    socket.request().await?;
+    socket
+        .ask("read", true, json!([{"title":"Which file?"}]))
+        .await?;
+    tty.expect(&["Waiting", "Which file?"])?;
+    fs::write(&notes, "my notes")?;
+    tty.send("\x1bOQnotes\r")?;
+    socket.request().await?;
+    socket.bash("cat notes").await?;
+    assert!(
+        socket.request().await?["input"]
+            .to_string()
+            .contains("my notes")
+    );
+    socket.answer("Read only").await?;
+    tty.expect(&["Read only", "Ask anything"])?;
+    tty.send("/undo\r")?;
+    tty.expect(&["Restored"])?;
+    assert_eq!(fs::read_to_string(&notes)?, "my notes");
+
+    // Bash on both sides of a wait belongs to one undo, not the manual edit in between.
+    tty.send("Prepare copies\r")?;
+    socket.request().await?;
+    socket.bash("cp notes first").await?;
+    socket.request().await?;
+    socket
+        .ask("copy", true, json!([{"title":"Ready?"}]))
+        .await?;
+    tty.expect(&["Waiting", "Ready?"])?;
+    fs::write(&notes, "new notes")?;
+    tty.send("\x1bOQyes\r")?;
+    socket.request().await?;
+    socket.bash("cp notes second").await?;
+    socket.request().await?;
+    socket.answer("Copies ready").await?;
+    tty.expect(&["Copies ready", "Ask anything"])?;
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join("first"))?,
+        "my notes"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join("second"))?,
+        "new notes"
+    );
+    tty.send("/undo\r")?;
+    tty.expect(&["Restored 2 files"])?;
+    assert_eq!(fs::read_to_string(&notes)?, "new notes");
+    assert!(!sandbox.project.join("first").exists() && !sandbox.project.join("second").exists());
+
+    // Even if the final version matches Bash's output, a manual change to
+    // that same file interrupts the chain. Don't restore over it or go back further.
+    tty.send("Append a footer\r")?;
+    socket.request().await?;
+    socket.bash("printf ' first' >> notes").await?;
+    socket.request().await?;
+    socket
+        .ask("footer", true, json!([{"title":"Continue?"}]))
+        .await?;
+    tty.expect(&["Waiting", "Continue?"])?;
+    fs::write(&notes, "manual correction")?;
+    tty.send("\x1bOQyes\r")?;
+    socket.request().await?;
+    socket.bash("printf ' last' >> notes").await?;
+    socket.request().await?;
+    socket.answer("Footer added").await?;
+    tty.expect(&["Footer added", "Ask anything"])?;
+    tty.send("/undo\r")?;
+    tty.expect(&["Missing file snapshot"])?;
+    assert_eq!(fs::read_to_string(notes)?, "manual correction last");
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn interrupted_question_reply_stays_literal_on_retry_and_recall() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let skill = sandbox.dir.path().join(".agents/skills/alpha");
+    fs::create_dir_all(&skill)?;
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: alpha\ndisable-model-invocation: true\n---\n",
+    )?;
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask("permission", false, json!([{"title":"Can I use /alpha?"}]))
+        .await?;
+    socket.request().await?;
+    tty.expect(&["F2", "Can I use /alpha?"])?;
+    tty.send("\x1bOQno\r")?;
+    tty.expect(&["Queued for the next model call"])?;
+    tty.send("\x1b")?;
+    tty.expect(&[
+        "interrupted by the user",
+        "Restored unsent message",
+        "› Reply to",
+    ])?;
+    tty.send("\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    for (keys, response) in [
+        ("", "Retried"),
+        ("\x1b[A\r", "Recalled"),
+        ("\x12reply\r\r", "Found"),
+    ] {
+        tty.send(keys)?;
+        let request = socket.request().await?;
+        let user = request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|v| v["role"] == "user")
+            .unwrap();
+        let text = user["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with("Can I use /alpha?\nno"), "{text}");
+        socket.answer(response).await?;
+        tty.expect(&[response, "Ask anything"])?;
+    }
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn failed_turn_dismisses_its_pending_questions() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask("failed", false, json!([{"title":"Still pending?"}]))
+        .await?;
+    socket.request().await?;
+    tty.expect(&["F2", "Still pending?"])?;
+    socket.send(json!({"type":"error","status":400,"error":{"code":"invalid_prompt","message":"Plan rejected"}})).await?;
+    tty.expect(&["Plan rejected", "Ask anything"])?;
+    tty.send("\x1bOQfresh draft")?;
+    tty.expect(&["› fresh draft", "Plan rejected"])?;
+    tty.send("\x15")?;
+    tty.quit().await
 }

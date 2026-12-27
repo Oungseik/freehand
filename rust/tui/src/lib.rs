@@ -4,6 +4,7 @@ mod clipboard;
 mod files;
 mod input;
 mod output;
+mod questions;
 mod render;
 
 pub use clipboard::copy_text;
@@ -40,6 +41,8 @@ pub struct View {
     pub meter: String,
     pub history: Vec<Entry>,
     pub commands: Vec<(String, String)>,
+    pub skills: std::collections::HashSet<String>,
+    pub file_roots: Vec<PathBuf>,
     pub warning: Option<String>,
     pub theme: String,
     pub trust: Option<String>,
@@ -47,7 +50,11 @@ pub struct View {
 
 #[derive(Debug)]
 pub enum Entry {
-    User(String, usize),
+    User {
+        text: String,
+        images: usize,
+        literal: bool,
+    },
     Assistant(String),
     Tool {
         command: String,
@@ -65,7 +72,10 @@ pub enum Entry {
 
 #[derive(Debug)]
 pub enum Update {
+    Ask(freehand_core::questions::Questions),
+    DiscardTurnQuestions,
     Reset(View),
+    FileRoots(Vec<PathBuf>),
     Append(Entry),
     Busy(bool),
     Meter(String),
@@ -93,7 +103,7 @@ pub enum Update {
     },
     Rewound {
         view: View,
-        draft: String,
+        draft: Prompt,
     },
     Edit {
         path: PathBuf,
@@ -109,6 +119,10 @@ pub enum Update {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
+    Answer {
+        session: String,
+        text: String,
+    },
     Submit(Prompt),
     Rewind {
         number: usize,

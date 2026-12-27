@@ -7,6 +7,7 @@ pub mod engine;
 mod hooks;
 mod images;
 mod meter;
+pub mod questions;
 pub mod session;
 pub mod trace;
 

@@ -36,8 +36,14 @@ fn no_images(count: &usize) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record {
+    Questions {
+        description: String,
+        result: String,
+    },
     User {
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        literal: bool,
         #[serde(default, skip_serializing_if = "no_images")]
         images: usize,
     },
@@ -588,6 +594,30 @@ impl Session {
         self.items.extend(items);
     }
 
+    // Before appending this response: an output can legitimately reuse an input ID.
+    pub(crate) fn prune_reasoning(&mut self, removed: &[String]) -> Result<()> {
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let keep = |item: &Value| {
+            item["type"] != "reasoning"
+                || !item["id"]
+                    .as_str()
+                    .is_some_and(|id| removed.iter().any(|r| r == id))
+        };
+        if !self.items.iter().all(keep) {
+            let old = std::mem::take(&mut self.items);
+            let archive = self.archive("transformed", &old);
+            self.items = old;
+            archive?;
+            self.items.retain(keep);
+        }
+        if let Some(backup) = &mut self.edit_backup {
+            backup.retain(keep);
+        }
+        Ok(())
+    }
+
     pub(crate) fn accept_context(&mut self) {
         self.edit_backup = None;
         self.meter.estimated_context_tokens = None;
@@ -658,13 +688,17 @@ impl Session {
         let mut md = format!("# Freehand · {}\n\n", self.id);
         for record in &self.history {
             match record {
-                Record::User { text, images } => {
+                Record::User { text, images, .. } => {
                     md += "## You\n\n";
                     if *images != 0 {
                         md += &format!("Images: {images}\n\n");
                     }
                     md += &format!("{text}\n\n");
                 }
+                Record::Questions {
+                    description,
+                    result,
+                } => md += &format!("{}\n\n", crate::questions::receipt(description, result)),
                 Record::Assistant { text } => md += &format!("## Assistant\n\n{text}\n\n"),
                 Record::Tool {
                     command, result, ..
@@ -706,6 +740,9 @@ fn item_record(item: &Value) -> Option<Record> {
     match item["role"].as_str()? {
         "user" => Some(Record::User {
             images,
+            // A recovery from the wire transcript has no original draft metadata.
+            // Its text is already expanded and must not be interpreted again.
+            literal: true,
             text: text
                 .split_once("</context>\n\n")
                 .map_or(text.as_str(), |(_, s)| s)

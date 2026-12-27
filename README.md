@@ -2,8 +2,8 @@
 
 A Linux terminal coding agent for ChatGPT subscriptions, written in Rust. This independent
 CLI rewrite of [Microsoft FreeHand](https://github.com/microsoft/FreeHand) runs the same
-agent loop in a Ratatui terminal and in scripts. The model has one tool, `bash`, and can
-edit the conversation it receives on the next call.
+agent loop in a Ratatui terminal and in scripts. The model can run `bash` and edit the conversation
+it receives on the next call. In the terminal it can also ask you questions.
 
 **Reviewed upstream** · [`v0.1.6`](https://github.com/microsoft/FreeHand/tree/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c)
 (2026-12-19) · [Compare with Microsoft’s main branch](https://github.com/microsoft/FreeHand/compare/e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c...main)
@@ -87,7 +87,11 @@ new items with `previous_response_id`.
 
 The model can shorten or reorganize `transcript.json` with Bash during a task.
 The next request sends the edited history plus the current calls and results. If the
-service rejects the edit as invalid input, Freehand retries with the previous history,
+only change is to append image messages, Freehand sends those after the tool results
+so the preceding reasoning and calls stay together. If the service reports that it
+dropped specific reasoning items, Freehand omits them from future requests.
+
+If the service rejects an edit as invalid input, Freehand retries with the previous history,
 keeping completed tool results and new user messages. An unrelated settings error
 leaves the edit pending. A rejected automatic summary instead restores the history
 from before the summary and stops, so the same turn won't pay for another summary.
@@ -147,6 +151,8 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | Alt-P, `/model`, `/effort`, `/theme` | Choose a model on this connection, effort or palette |
 | `/fast`, `/fast on`, `/fast off` | Toggle Fast mode or explicitly choose Fast or Standard speed |
 | `@name` | Search files and directories by name or path. Tab inserts a match or opens a directory. |
+| `/add-dir PATH`, `/remove-dir [PATH]` | Add or remove a directory from this project’s `@` suggestions |
+| F2 / F3 | Answer or skip a pending set of questions |
 | `!command`, `!!command` | Run a local command and share its output, or keep it out of model context |
 | `/context`, `/status`, `/skills` | Edit the transcript, inspect usage, list skills |
 | `/diff`, `/diff all`, `/undo` | Review recorded changes or restore files from the last interactive turn |
@@ -193,7 +199,20 @@ Use `V` or `yy` to include the entire line’s indentation. Yanking a blank line
 
 Type `@env.ts` to find matching files anywhere in the project, without typing their
 parent directories. Search respects `.gitignore`, ignores case and falls back to
-matching letters in order if there are no literal matches.
+matching letters in order if there are no literal matches. To include a second
+checkout, run `/add-dir ../FreeHand`. Freehand remembers it for this project and
+inserts absolute paths for external files. This does not load the other project's
+instructions, skills or commands, or extend file undo to cover it. Use `/add-dir`
+without a path to list search directories or `/remove-dir` to pick one to remove.
+
+When the agent asks a question, press **F2**. Choose with ↑ / ↓ or type your own
+answer, then press Enter. **Esc** returns to your draft without losing partial
+answers. **F3** skips the entire set (up to three questions). The agent can keep
+working while you decide, or display **Waiting** if it needs your answer first.
+After a successful turn, you can still answer in the same session. The reply is a
+follow-up, and slash names in it stay literal even if you retry it from history.
+Failed or interrupted turns discard their own unanswered questions. Questions
+don't carry over to a different session or survive a restart.
 
 Copy a screenshot to the clipboard, then press **Ctrl-V** in the prompt. Freehand
 shows `[Image #1]` above the text. Paste up to eight images in the order you want
@@ -244,6 +263,18 @@ turn ends before delivery, unsent messages and images return to the editor for
 review. Send or clear your current draft to see the next one. They stay in memory
 only and are never resent automatically.
 
+The initial undo scan runs alongside the model request. A turn without Bash records
+an empty rewind point without waiting for the scan or running a second one. Before
+its first Bash command, Freehand waits up to two seconds for the scan. If it fails
+or times out, the terminal warns you and continues without file undo for that turn.
+File restoration cannot cross a missing snapshot.
+
+While a question shows **Waiting**, file tracking pauses. Changes made by Bash
+before and after the wait share one undo point. If you edit the same file between
+two Bash writes, Freehand disables undo for that turn rather than overwriting your
+edit. Outside those waits, avoid editing files while Bash is active: snapshots
+compare file contents and cannot tell which process changed them.
+
 File undo checks for later changes before restoring. It leaves the Git index and conversation
 intact. Snapshots skip links, ignored files, nested repositories, common build directories
 and files over 1 MiB. The total snapshot budget is 64 MiB. Keep independent backups.
@@ -264,8 +295,8 @@ freehand sessions rm ID
 freehand gc --dry-run --days 30
 ```
 
-In the terminal, Freehand asks the model to describe each Bash command. In `-p`
-mode, it requests only the command and an optional timeout. This follows the
+In the terminal, Freehand offers `request_user_input` and asks the model to describe
+its Bash commands. In `-p` mode, Bash is the only tool and requires no description. This follows the
 current interface, even when continuing a session started in the other mode.
 
 Plain `-p` writes activity to stderr and the final answer to stdout. `--json` writes
@@ -360,8 +391,12 @@ summary. The original items are archived under the session's `log/outputs` direc
 - Place personal skills in `~/.agents/skills/NAME/SKILL.md`. A trusted project can
   add or override them in `.agents/skills/NAME/SKILL.md` at the Git root, or in the
   working directory outside Git. These are the only two skill locations, regardless
-  of `FREEHAND_HOME`. List skills with `freehand skills` or `/skills`. Use `/NAME` to
-  invoke one.
+  of `FREEHAND_HOME`. List skills with `freehand skills` or `/skills`. Mention one
+  or more by name, e.g. `Use /impeccable and /diagram-design for this dashboard`.
+  Selecting a skill with Tab or Enter inserts it without sending. Each skill is
+  requested once per prompt. You can also mention skills in command arguments,
+  e.g. `/review use /test-audit`. Names from the command template itself don't
+  invoke skills. Use backticks to mention a name without invoking it.
 - Markdown commands in `$FREEHAND_HOME/commands` and trusted `.freehand/commands`
   can reference `$ARGUMENTS`.
 - Global lifecycle hooks support `on_session_start`, `pre_bash`, `post_bash` and

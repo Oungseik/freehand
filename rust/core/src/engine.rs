@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use freehand_openai::{Attempt, Call, Client, Progress, RejectedInput, Request};
-use freehand_shell::{BashArgs, Outcome, Shell};
+use freehand_shell::{BashArgs, Checkpoint, Outcome, Shell, SnapshotSegment, Snapshots};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -19,6 +19,10 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    Ask {
+        #[serde(skip)]
+        request: crate::questions::Questions,
+    },
     CompactionStart {
         reason: &'static str,
     },
@@ -70,6 +74,7 @@ pub enum Event {
     },
     Delivered {
         text: String,
+        literal: bool,
         images: usize,
     },
     Notice {
@@ -113,6 +118,9 @@ impl Status {
 pub struct Prompt {
     pub text: String,
     pub images: Vec<Attachment>,
+    // Question titles and suggestions are supplied by the model. Never expand
+    // slash mentions within an answer as if they were typed commands.
+    pub literal: bool,
 }
 
 impl Prompt {
@@ -126,6 +134,7 @@ impl<T: Into<String>> From<T> for Prompt {
         Self {
             text: text.into(),
             images: Vec::new(),
+            literal: false,
         }
     }
 }
@@ -142,6 +151,99 @@ fn stopped() -> (Status, String) {
     (Status::Interrupted, "interrupted by the user".into())
 }
 
+// The worker only reads. Only the submission holding the session lock can
+// publish a checkpoint, and never one that finished after Bash started.
+enum Scan {
+    Off,
+    Preparing {
+        task: tokio::task::JoinHandle<Result<Checkpoint>>,
+        _cancel_on_drop: tokio_util::sync::DropGuard,
+    },
+    Ready(Checkpoint),
+}
+
+impl Scan {
+    fn start(session: &Session, cancel: &CancellationToken) -> Self {
+        if !session.interactive {
+            return Self::Off;
+        }
+        let snapshots = session.snapshots();
+        let stop = cancel.child_token();
+        Self::Preparing {
+            _cancel_on_drop: stop.clone().drop_guard(),
+            task: tokio::task::spawn_blocking(move || snapshots.checkpoint(&stop)),
+        }
+    }
+
+    async fn before_bash(&mut self, run: &Run<'_>) {
+        let Self::Preparing { task, .. } = self else {
+            return;
+        };
+        let result = tokio::select! {
+            _ = run.cancel.cancelled() => return,
+            result = tokio::time::timeout(Duration::from_secs(2), task) => match result {
+                Ok(Ok(result)) => result,
+                Ok(Err(e)) => Err(e.into()),
+                Err(_) => Err(anyhow::anyhow!("file scan took too long")),
+            }
+        };
+        *self = match result {
+            Ok(cp) => Self::Ready(cp),
+            Err(e) => {
+                (run.emit)(Event::Notice {
+                    text: format!("Undo unavailable for this turn: {e}"),
+                });
+                Self::Off
+            }
+        };
+    }
+}
+
+struct Undo {
+    scan: Scan,
+    segments: Vec<SnapshotSegment>,
+}
+
+impl Undo {
+    // Close the active interval before the question is visible. A speculative
+    // scan that never preceded Bash can just be cancelled, even on interruption.
+    async fn close(&mut self, store: Snapshots) -> Result<()> {
+        if let Scan::Ready(cp) = std::mem::replace(&mut self.scan, Scan::Off) {
+            let segment = tokio::task::spawn_blocking(move || store.capture(cp)).await??;
+            self.segments.push(segment);
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self, store: Snapshots, id: String) -> Result<()> {
+        if matches!(self.scan, Scan::Off) {
+            return store.unavailable();
+        }
+        let result = self
+            .close(store.clone())
+            .await
+            .and_then(|()| store.finish(self.segments, Some(id)));
+        if result.is_err() {
+            store.unavailable()?;
+        }
+        result
+    }
+}
+
+fn image_message(item: &Value) -> bool {
+    item["role"] == "user"
+        && (item["type"].is_null() || item["type"] == "message")
+        && item["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|p| p["type"] == "input_image")
+                && parts.iter().all(|p| {
+                    matches!(
+                        p["type"].as_str(),
+                        Some("input_image" | "input_text" | "text")
+                    )
+                })
+        })
+}
+
 impl Session {
     fn note(&mut self, text: &str) {
         self.items.push(freehand_openai::note(text));
@@ -150,11 +252,13 @@ impl Session {
     pub(crate) fn merge_edit(
         &mut self,
         tail: Vec<Value>,
+        removed_reasoning: &[String],
         run: Option<&mut Run<'_>>,
         trace: &mut Trace,
     ) -> Result<()> {
         let mut notice = None;
         let mut edited = None;
+        let mut views = Vec::new();
         match self.read_edit() {
             Ok(Some(old)) => {
                 let (before, after) = (old.len(), self.items.len());
@@ -170,7 +274,16 @@ impl Session {
                 )?;
                 let n = tail.len();
                 edited = Some((before, after, n));
-                let kept = if n == 0 {
+                // The model appended a view of a file while its tool call was
+                // still in flight. Keep the original prefix, including that call.
+                if n > 0
+                    && after > before
+                    && self.items.starts_with(&old)
+                    && self.items[before..].iter().all(image_message)
+                {
+                    views = self.items.split_off(before);
+                }
+                let kept = if n == 0 || !views.is_empty() {
                     String::new()
                 } else {
                     format!("; the {n} items of the current turn were appended after them")
@@ -186,7 +299,10 @@ impl Session {
             }
             Ok(None) => {}
         }
+        self.prune_reasoning(removed_reasoning)?;
         self.append_work(tail);
+        let appended_view = !views.is_empty();
+        self.items.extend(views);
         if let Some(text) = notice {
             self.note(&text);
         }
@@ -200,7 +316,9 @@ impl Session {
                 .map(|p| compaction::context_tokens(self, &p));
             self.meter.estimated_context_tokens = estimate;
             let Some(run) = run else { return Ok(()) };
-            run.client.invalidate_context();
+            if !appended_view {
+                run.client.invalidate_context();
+            }
             (run.emit)(Event::ContextEdit {
                 before,
                 after,
@@ -221,6 +339,9 @@ impl Session {
                 &self.path.join("transcript.json").to_string_lossy(),
             )
             .replace("{image_part}", "an input_image part");
+        if self.interactive {
+            prompt = prompt.replace("Tool: bash.", "Tools: bash and request_user_input.");
+        }
         if self.config.progress_updates {
             prompt.push_str(include_str!("../data/progress.md"));
         }
@@ -237,8 +358,9 @@ impl Session {
         let first = self.history.is_empty();
         let project = self.project()?;
         let trusted = self.config.project_instructions;
-        let expanded = project
-            .expand(trusted, text)
+        let expanded = (!prompt.literal)
+            .then(|| project.expand(trusted, text))
+            .flatten()
             .unwrap_or_else(|| text.to_owned());
         let message = if first {
             let message = project.context(trusted)? + &expanded;
@@ -255,6 +377,7 @@ impl Session {
         self.append_work(vec![freehand_openai::user_with_images(&message, images)]);
         self.record(Record::User {
             text: prompt.text,
+            literal: prompt.literal,
             images: prompt.images.len(),
         })
     }
@@ -271,11 +394,12 @@ impl Session {
         let queued = run.incoming.as_ref().is_some_and(|r| !r.is_empty());
         let changed = !just_saved || queued || remind;
         if changed {
-            self.merge_edit(vec![], Some(run), trace)?;
+            self.merge_edit(vec![], &[], Some(run), trace)?;
             if let Some(incoming) = &mut run.incoming {
                 while let Ok(prompt) = incoming.try_recv() {
                     let delivered = Event::Delivered {
                         text: prompt.text.clone(),
+                        literal: prompt.literal,
                         images: prompt.images.len(),
                     };
                     self.add_message(prompt, None)?;
@@ -318,7 +442,7 @@ impl Session {
             });
         }
         let mut trace = Trace::open(&self.home, &self.id)?;
-        self.merge_edit(vec![], Some(&mut run), &mut trace)?;
+        self.merge_edit(vec![], &[], Some(&mut run), &mut trace)?;
         let snapshot = run
             .incoming
             .as_ref()
@@ -327,25 +451,13 @@ impl Session {
         self.meter.status = "running".into();
         self.save()?;
         let _ = hooks::invoke(self, "on_session_start", json!({}), run.cancel).await;
-        let snapshots = self.snapshots();
-        let checkpoint = if self.interactive {
-            let store = snapshots.clone();
-            match tokio::task::spawn_blocking(move || store.checkpoint()).await? {
-                Ok(cp) => Some(cp),
-                Err(e) => {
-                    (run.emit)(Event::Notice {
-                        text: format!("Undo unavailable: {e}"),
-                    });
-                    None
-                }
-            }
-        } else {
-            None
+        let mut undo = Undo {
+            scan: Scan::start(self, run.cancel),
+            segments: Vec::new(),
         };
-        let result = self.run_loop(&mut run, &mut trace).await;
-        if let Some(cp) = checkpoint
-            && let Err(e) =
-                tokio::task::spawn_blocking(move || snapshots.finish(cp, snapshot)).await?
+        let result = self.run_loop(&mut run, &mut trace, &mut undo).await;
+        if let Some(id) = snapshot
+            && let Err(e) = undo.finish(self.snapshots(), id).await
         {
             (run.emit)(Event::Notice {
                 text: format!("Could not finish undo snapshot: {e}"),
@@ -370,7 +482,12 @@ impl Session {
         Ok((status, summary))
     }
 
-    async fn run_loop(&mut self, run: &mut Run<'_>, trace: &mut Trace) -> Result<(Status, String)> {
+    async fn run_loop(
+        &mut self,
+        run: &mut Run<'_>,
+        trace: &mut Trace,
+        undo: &mut Undo,
+    ) -> Result<(Status, String)> {
         let tools = context::tools(self.interactive);
         let start = self.meter.turn;
         let mut empty = 0;
@@ -514,6 +631,7 @@ impl Session {
                 display: self.meter.display(&self.config),
             });
             if reply.calls.is_empty() && reply.text.trim().is_empty() && !reply.incomplete {
+                self.prune_reasoning(&reply.removed_reasoning)?;
                 empty += 1;
                 self.save()?;
                 ensure!(
@@ -542,17 +660,21 @@ impl Session {
             }
             let mut tail = reply.items;
             if !reply.calls.is_empty() {
-                let mut journal = self.begin_tools(&tail, accepted_rewrite)?;
+                let mut journal =
+                    self.begin_tools(&tail, &reply.removed_reasoning, accepted_rewrite)?;
                 for (i, call) in reply.calls.iter().enumerate() {
+                    if call.name == "bash" && call.invalid.is_none() {
+                        undo.scan.before_bash(run).await;
+                    }
                     let result = if run.cancel.is_cancelled() {
                         "[harness] cancelled by the user".into()
                     } else {
-                        self.tool(call, i + 1, run, &mut journal).await?
+                        self.tool(call, i + 1, run, &mut journal, undo).await?
                     };
                     tail.push(freehand_openai::tool_result(&call.id, &result));
                 }
             }
-            self.merge_edit(tail, Some(run), trace)?;
+            self.merge_edit(tail, &reply.removed_reasoning, Some(run), trace)?;
             if reply.incomplete {
                 self.note("[harness] the model response was cut off");
             }
@@ -715,7 +837,7 @@ impl Session {
             summary.push_str(reply.text.trim());
         }
         let before = self.meter.transcript_edits;
-        self.merge_edit(vec![], Some(run), trace)?;
+        self.merge_edit(vec![], &[], Some(run), trace)?;
         if before != self.meter.transcript_edits {
             self.save()?;
             (run.emit)(Event::CompactionFailed {
@@ -762,7 +884,47 @@ impl Session {
         index: usize,
         run: &Run<'_>,
         journal: &mut Journal,
+        undo: &mut Undo,
     ) -> Result<String> {
+        if call.name == "request_user_input" && self.interactive {
+            let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+            let description = args["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(3)
+                .filter_map(|q| q["title"].as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            journal.start("", &description)?;
+            self.meter.tool_calls += 1;
+            let result = match &call.invalid {
+                Some(reason) => reason.clone(),
+                None => {
+                    let mut resume = args["wait"] == true && !matches!(undo.scan, Scan::Off);
+                    if resume && let Err(e) = undo.close(self.snapshots()).await {
+                        (run.emit)(Event::Notice {
+                            text: format!("Undo unavailable for this turn: {e}"),
+                        });
+                        resume = false;
+                    }
+                    let answer = crate::questions::ask(run, args).await;
+                    if resume {
+                        undo.scan = Scan::start(self, run.cancel);
+                    }
+                    answer.unwrap_or_else(|e| format!("request_user_input: {e}"))
+                }
+            };
+            journal.complete(&result, self.meter.bash_calls)?;
+            (run.emit)(Event::Notice {
+                text: crate::questions::receipt(&description, &result),
+            });
+            self.record(Record::Questions {
+                description,
+                result: result.clone(),
+            })?;
+            return Ok(result);
+        }
         let name = call.name.clone();
         let parsed = serde_json::from_str::<Value>(&call.arguments);
         let error = parsed
@@ -848,7 +1010,14 @@ impl Session {
             self.reload()?;
             self.read_edit()?;
             let text = format!("I ran this command:\n$ {command}\n{result}");
-            self.add_message(text.into(), None)?;
+            self.add_message(
+                Prompt {
+                    text,
+                    literal: true,
+                    ..Default::default()
+                },
+                None,
+            )?;
             self.save()?;
         }
         Ok(result)

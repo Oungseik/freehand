@@ -1431,3 +1431,66 @@ fn invalid_image_repair_is_selective_durable_and_restarts_the_chain() {
     assert!(req[6]["input"].to_string().contains("try again"));
     s.run(&["trace", events[0]["id"].as_str().unwrap(), "--verify"]);
 }
+
+#[test]
+fn successful_transformations_remove_only_old_reasoning_on_resume() {
+    let s = Sandbox::new();
+    let mut first = reply("before");
+    let mut second = reply("after");
+    for (id, payload) in [("keep", "unrelated"), ("old", "stale"), ("old", "fresh")] {
+        let response = if payload == "fresh" {
+            &mut second
+        } else {
+            &mut first
+        };
+        response.1["output"].as_array_mut().unwrap().insert(
+            0,
+            json!({"type":"reasoning","id":id,"encrypted_content":payload,"summary":[]}),
+        );
+    }
+    second.1["input_transformations"] = json!([
+        {"type":"reasoning","id":"old","action":"removed"},
+        {"type":"reasoning","id":"keep","action":"changed"},
+        {"type":"message","id":"keep","action":"removed"}
+    ]);
+    let (url, worker) = server(vec![first, second, reply("done")]);
+    s.configure(&url, json!({}));
+    s.run(&["-p", "one"]);
+    s.run(&["-c", "-p", "two"]);
+    s.run(&["-c", "-p", "three"]);
+    let requests = worker.join().unwrap();
+    let payloads: Vec<_> = requests[2]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["encrypted_content"].as_str())
+        .collect();
+    assert_eq!(payloads, ["unrelated", "fresh"]);
+}
+
+#[test]
+fn image_append_preserves_the_reasoning_and_tool_prefix() {
+    let s = Sandbox::new();
+    let mut inspect = bash(
+        r#"file="$FREEHAND_SESSION/transcript.json"; data=$(<"$file"); printf '%s,%s]}' "${data%]*}" '{"role":"user","content":[{"type":"input_text","text":"view"},{"type":"input_image","image_url":"https://example.org/chart.png"}]}' > "$file""#,
+    );
+    inspect.1["output"].as_array_mut().unwrap().insert(
+        0,
+        json!({"type":"reasoning","id":"r","encrypted_content":"prefix","summary":[]}),
+    );
+    let (url, worker) = server(vec![inspect, reply("ok")]);
+    s.configure(&url, json!({}));
+    s.run(&["-p", "inspect"]);
+    let requests = worker.join().unwrap();
+    let input = &requests[1]["input"];
+    // Continuation starts at the tool result. A replay must keep the original prefix.
+    let offset = if requests[1].get("previous_response_id").is_some() {
+        0
+    } else {
+        assert_eq!(input[1]["encrypted_content"], "prefix");
+        assert_eq!(input[2]["type"], "function_call");
+        3
+    };
+    assert_eq!(input[offset]["type"], "function_call_output");
+    assert_eq!(input[offset + 1]["content"][1]["type"], "input_image");
+}

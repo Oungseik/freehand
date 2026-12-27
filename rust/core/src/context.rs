@@ -1,6 +1,6 @@
 //! Discover instructions independently of the model. Only explicit project trust enables local files.
 use crate::Home;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +9,90 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("help", "Commands and shortcuts"),
+    ("model", "Choose a supported model"),
+    ("effort", "Set reasoning effort"),
+    ("fast", "Toggle Fast mode (uses more of your plan)"),
+    ("theme", "Choose light, dark or auto"),
+    ("status", "Model, context and credentials"),
+    ("login", "Sign in with ChatGPT"),
+    ("logout", "Sign out of ChatGPT"),
+    ("add-dir", "Add a directory to @ file search"),
+    ("remove-dir", "Remove a directory from @ file search"),
+    ("skills", "List skills in this project"),
+    ("mcp", "List configured MCP servers"),
+    ("context", "Edit transcript in $EDITOR"),
+    ("rewind", "Go back to an earlier prompt · Esc Esc"),
+    ("resume", "Pick a session or enter its ID"),
+    ("new", "Start a new session here"),
+    ("rename", "Name the session"),
+    ("fork", "Continue in a copy"),
+    ("export", "Save Markdown or HTML"),
+    ("copy", "Copy the last reply"),
+    ("diff", "Review the latest changes, all or PATH"),
+    ("undo", "Undo the last file changes"),
+    ("quit", "Save and exit"),
+];
+
+pub struct UserCommand {
+    pub description: String,
+    pub skill: bool,
+    body: String,
+}
+
+// The composer and the model-facing expansion must agree even while a code
+// span is incomplete. A trailing bare slash is a valid completion prefix.
+pub fn skill_mentions(text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut fence = "";
+    let mut ticks = 0;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !fence.is_empty() {
+            if trimmed.starts_with(fence)
+                && trimmed.trim_matches(fence.as_bytes()[0] as char).is_empty()
+            {
+                fence = "";
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = trimmed.as_bytes()[0];
+            fence = &trimmed[..trimmed.bytes().take_while(|&b| b == marker).count()];
+            ticks = 0;
+            continue;
+        }
+        for token in line.split_whitespace() {
+            if ticks == 0
+                && let Some(rest) = token.strip_prefix('/')
+            {
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                    .unwrap_or(rest.len());
+                let name = &rest[..end];
+                if (name.is_empty() && rest.is_empty()
+                    || name.starts_with(|c: char| c.is_ascii_alphanumeric()))
+                    && rest[end..].chars().all(|c| ".,;:!?)]}。၊။".contains(c))
+                {
+                    names.push(name);
+                }
+            }
+            let mut rest = token;
+            while let Some((_, tail)) = rest.split_once('`') {
+                rest = tail.trim_start_matches('`');
+                let count = tail.len() - rest.len() + 1;
+                if ticks == 0 {
+                    ticks = count;
+                } else if ticks == count {
+                    ticks = 0;
+                }
+            }
+        }
+    }
+    names
+}
 
 #[derive(Clone)]
 pub struct Project {
@@ -200,16 +284,36 @@ impl Project {
         found.into_values().collect()
     }
 
-    pub fn commands(&self, trusted: bool) -> BTreeMap<String, (String, String)> {
-        let mut cmds: BTreeMap<String, (String, String)> =
+    pub fn commands(&self, trusted: bool) -> BTreeMap<String, UserCommand> {
+        let builtins: BTreeMap<String, (String, String)> =
             serde_json::from_str(include_str!("../data/commands.json")).expect("embedded commands");
+        let mut cmds: BTreeMap<_, _> = builtins
+            .into_iter()
+            .map(|(name, (description, body))| {
+                (
+                    name,
+                    UserCommand {
+                        description,
+                        body,
+                        skill: false,
+                    },
+                )
+            })
+            .collect();
         for skill in self.skills(trusted) {
             let name = skill.name.to_lowercase();
             let body = format!(
-                "Use the `{name}` skill: read {} first and follow it.\n\n$ARGUMENTS",
+                "Use the `{name}` skill: read {} first and follow it.",
                 skill.path.display()
             );
-            cmds.insert(name, (skill.description, body));
+            cmds.insert(
+                name,
+                UserCommand {
+                    description: skill.description,
+                    body,
+                    skill: true,
+                },
+            );
         }
         let mut dirs = vec![self.home.0.join("commands")];
         if trusted {
@@ -236,25 +340,114 @@ impl Project {
                     .chars()
                     .take(200)
                     .collect();
-                cmds.insert(name, (description, body.into()));
+                cmds.insert(
+                    name,
+                    UserCommand {
+                        description,
+                        body: body.into(),
+                        skill: false,
+                    },
+                );
             }
+        }
+        for (reserved, _) in COMMANDS {
+            cmds.remove(*reserved);
         }
         cmds
     }
 
     pub fn expand(&self, trusted: bool, text: &str) -> Option<String> {
-        let cmd = text.strip_prefix('/')?;
-        let (name, args) = cmd.split_once(' ').unwrap_or((cmd, ""));
-        let (_, body) = self.commands(trusted).remove(&name.to_lowercase())?;
-        Some(
-            if body.contains("$ARGUMENTS") {
-                body.replace("$ARGUMENTS", args.trim())
+        if !text.contains('/') {
+            return None;
+        }
+        let names = skill_mentions(text);
+        if names.is_empty() && !text.starts_with('/') {
+            return None;
+        }
+        let mut commands = self.commands(trusted);
+        let mut expanded = text.to_owned();
+        if let Some(cmd) = text.strip_prefix('/') {
+            let (name, args) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+            let command = commands.remove(&name.to_lowercase())?;
+            let body = command.body;
+            expanded = if !command.skill && body.contains("$ARGUMENTS") {
+                body.replace("$ARGUMENTS", args.trim()).trim().to_owned()
             } else {
-                format!("{}\n\n{}", body.trim_end(), args)
+                format!("{}\n\n{}", body.trim_end(), args.trim())
+                    .trim()
+                    .to_owned()
+            };
+        }
+        // Only expand mentions from the original prompt, never from a command template.
+        for name in names {
+            if let Some(command) = commands.remove(&name.to_lowercase()).filter(|c| c.skill) {
+                expanded.push_str("\n\n");
+                expanded.push_str(&command.body);
             }
-            .trim()
-            .to_owned(),
-        )
+        }
+        Some(expanded)
+    }
+
+    // These roots are for completion only. Never extend instruction discovery,
+    // project trust, the Bash working directory or the undo boundary with them.
+    pub fn file_roots(&self, settings: &Value) -> Vec<PathBuf> {
+        settings["file_roots"][self.root.to_string_lossy().as_ref()]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect()
+    }
+
+    pub fn change_file_root(&self, arg: &str, add: bool) -> Result<PathBuf> {
+        ensure!(
+            !arg.is_empty() && !arg.chars().any(char::is_control),
+            "Provide a directory path"
+        );
+        let path = if arg == "~" || arg.starts_with("~/") {
+            env::home_dir()
+                .context("Set HOME")?
+                .join(arg.strip_prefix("~/").unwrap_or(""))
+        } else {
+            self.cwd.join(arg)
+        };
+        let path = path
+            .canonicalize()
+            .or_else(|err| if add { Err(err) } else { Ok(path) })?;
+        if add {
+            ensure!(path.is_dir(), "Not a directory: {}", path.display());
+            ensure!(
+                !path.starts_with(&self.cwd),
+                "Already searched under {}",
+                self.cwd.display()
+            );
+        }
+        self.home.update(|data| {
+            ensure!(
+                data["file_roots"].is_object() || data["file_roots"].is_null(),
+                "Invalid file_roots setting"
+            );
+            let mut roots = self.file_roots(data);
+            if add {
+                ensure!(
+                    !roots.contains(&path),
+                    "Already searching {}",
+                    path.display()
+                );
+                roots.push(path.clone());
+            } else {
+                let pos = roots
+                    .iter()
+                    .position(|p| p == &path)
+                    .context("Not an added directory")?;
+                roots.remove(pos);
+            }
+            data["file_roots"][self.root.to_string_lossy().as_ref()] = json!(roots);
+            Ok(())
+        })?;
+        Ok(path)
     }
 
     pub fn context(&self, trusted: bool) -> Result<String> {
@@ -332,7 +525,12 @@ pub fn tools(interactive: bool) -> Vec<Value> {
             .expect("bash description")
             .replace("{user}", &user)
     );
-    if !interactive {
+    if interactive {
+        tools.push(
+            serde_json::from_str(include_str!("../data/questions.json"))
+                .expect("embedded question schema"),
+        );
+    } else {
         let parameters = &mut tools[0]["parameters"];
         parameters["properties"]
             .as_object_mut()

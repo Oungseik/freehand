@@ -8,6 +8,7 @@ const MAX_SUGGESTIONS: usize = 200;
 #[derive(Default, PartialEq)]
 struct Scope {
     root: PathBuf,
+    extra: Vec<PathBuf>,
     recursive: bool,
     hidden: bool,
 }
@@ -21,36 +22,54 @@ pub(crate) struct FileIndex {
 
 impl FileIndex {
     fn scan(scope: Scope) -> Self {
-        let paths = WalkBuilder::new(&scope.root)
-            .require_git(false)
-            .ignore(false)
-            .hidden(!scope.hidden)
-            .max_depth((!scope.recursive).then_some(1))
-            .filter_entry(|entry| entry.file_name() != ".git")
-            .build()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.depth() > 0)
-            .filter_map(|entry| {
-                let rel = entry.path().strip_prefix(&scope.root).ok()?.to_str()?;
-                if rel.chars().any(char::is_control) {
-                    return None;
-                }
-                let mut path = rel.to_owned();
-                if entry.file_type()?.is_dir() {
-                    path.push('/');
-                }
-                let folded = path.to_lowercase();
-                Some((path, folded))
-            })
-            .collect();
+        let mut paths = Vec::new();
+        for root in std::iter::once(&scope.root).chain(&scope.extra) {
+            paths.extend(
+                WalkBuilder::new(root)
+                    .require_git(false)
+                    .ignore(false)
+                    .hidden(!scope.hidden)
+                    .max_depth((!scope.recursive).then_some(1))
+                    .filter_entry(|entry| entry.file_name() != ".git")
+                    .build()
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.depth() > 0)
+                    .filter_map(|entry| {
+                        let rel = entry.path().strip_prefix(root).ok()?.to_str()?;
+                        if rel.chars().any(char::is_control) {
+                            return None;
+                        }
+                        let mut path = if root == &scope.root {
+                            rel.to_owned()
+                        } else {
+                            entry.path().to_str()?.to_owned()
+                        };
+                        if entry.file_type()?.is_dir() {
+                            path.push('/');
+                        }
+                        let folded = rel.to_lowercase();
+                        Some((path, folded))
+                    }),
+            );
+        }
         Self { scope, paths }
     }
 
-    pub fn matches(&mut self, cwd: &str, prefix: &str) -> Option<Vec<(String, String)>> {
+    pub fn matches(
+        &mut self,
+        cwd: &str,
+        extra: &[PathBuf],
+        prefix: &str,
+    ) -> Option<Vec<(String, String)>> {
         // Keep project searches rooted at cwd so even an explicitly typed path
         // can't bypass an ignored parent directory. Elsewhere, only list siblings.
+        let root = extra
+            .iter()
+            .filter_map(|r| r.to_str())
+            .find(|r| prefix.strip_prefix(r).is_some_and(|s| s.starts_with('/')))
+            .unwrap_or(cwd);
         let relative = prefix
-            .strip_prefix(cwd)
+            .strip_prefix(root)
             .and_then(|p| p.strip_prefix('/'))
             .or_else(|| prefix.strip_prefix("./"))
             .unwrap_or(prefix);
@@ -65,7 +84,12 @@ impl FileIndex {
             root: if external {
                 Path::new(cwd).join(base)
             } else {
-                cwd.into()
+                root.into()
+            },
+            extra: if base.is_empty() {
+                extra.to_vec()
+            } else {
+                Vec::new()
             },
             recursive: !external && !matches!(query, "" | "." | ".."),
             hidden: query.starts_with('.') || query.contains("/."),

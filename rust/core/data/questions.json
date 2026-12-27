@@ -1,0 +1,23 @@
+{
+  "type": "function",
+  "name": "request_user_input",
+  "description": "Ask one to three questions. Continue independent work by default: answers arrive as a user message with the request ID. Set wait to true only when blocked; answers then come back as this tool's result. Options are suggestions; the person may type an answer or skip. Silence is not consent.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "wait": {"type": "boolean", "description": "Wait for answers instead of continuing. Default false."},
+      "questions": {
+        "type": "array", "minItems": 1, "maxItems": 3,
+        "items": {
+          "type": "object",
+          "properties": {
+            "title": {"type": "string", "description": "The complete question on one line, up to 500 characters."},
+            "options": {"type": "array", "items": {"type": "string"}, "maxItems": 6}
+          },
+          "required": ["title"], "additionalProperties": false
+        }
+      }
+    },
+    "required": ["questions"], "additionalProperties": false
+  }
+}

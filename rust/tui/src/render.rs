@@ -335,7 +335,7 @@ fn message<'a>(
     tools: &HashSet<ToolId>,
 ) -> Message<'a> {
     let text = match entry {
-        Entry::User(text, images) => {
+        Entry::User { text, images, .. } => {
             let mut text = Text::raw(text.as_str());
             if *images > 0 {
                 let labels = image_labels(*images, width.saturating_sub(2).into());
@@ -520,6 +520,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
         .min(options.len().saturating_sub(room));
     let title = match &m.kind {
         Kind::Commands => "Commands",
+        Kind::Skills(_) => "Skills",
         Kind::Files(_) => "Files",
         Kind::Pick(cmd) if cmd == "rewind" => "Rewind to prompt",
         Kind::Pick(cmd) => cmd,
@@ -550,11 +551,11 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
     }
     let label_width = options
         .iter()
-        .map(|(name, _)| name.width())
+        .map(|(_, (name, _))| name.width())
         .max()
         .unwrap_or(0)
         .min(28);
-    for (i, (name, detail)) in options.into_iter().skip(start).take(room).enumerate() {
+    for (i, (_, (name, detail))) in options.into_iter().skip(start).take(room).enumerate() {
         let active = m.selected == start + i;
         let prompt = if active { "› " } else { "  " };
         let mut line = Line::from(vec![prompt.fg(p.accent), name.replace('\n', " ").into()]);
@@ -571,6 +572,71 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
         frame.render_widget(line, row(area, i as u16 + 1));
     }
     cursor
+}
+
+fn questions(frame: &mut Frame, area: Rect, q: &mut crate::questions::Pending, p: Palette) {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let progress = format!(
+        "Question {} of {}",
+        q.answers.len() + 1,
+        q.request.questions.len()
+    );
+    let label = if q.request.blocking() {
+        "Waiting for you"
+    } else {
+        "Answer when ready"
+    };
+    pair(
+        frame,
+        header,
+        Line::from(progress).fg(p.accent).bold(),
+        Line::from(label).fg(p.dim),
+    );
+    let question = q.current();
+    let mut lines = vec![Line::from(question.title.as_str()).bold(), Line::default()];
+    let mut end = 0;
+    for (i, option) in question
+        .options
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(if q.custom.is_empty() {
+            "Type an answer…"
+        } else {
+            &q.custom
+        }))
+        .enumerate()
+    {
+        let line = if q.selected == i {
+            Line::from(format!("› {option}")).fg(p.accent).bold()
+        } else {
+            Line::from(format!("  {option}"))
+        };
+        lines.push(line);
+        if q.selected == i {
+            end = wrapped(Text::from(lines.clone())).line_count(body.width);
+        }
+    }
+    let widget = wrapped(Text::from(lines));
+    let max = (widget.line_count(body.width) as u16).saturating_sub(body.height);
+    let top = q
+        .top
+        .unwrap_or_else(|| (end as u16).saturating_sub(body.height))
+        .min(max);
+    frame.render_widget(widget.scroll((top, 0)), body);
+    q.top = Some(top);
+    let hint = if footer.width >= 66 {
+        "↑↓ choose or type   Enter answer   F3 skip all   Esc back"
+    } else if footer.width >= 32 {
+        "Enter answer · F3 skip · Esc back"
+    } else {
+        "Enter · F3 · Esc"
+    };
+    frame.render_widget(Line::from(hint).fg(p.dim), footer);
 }
 
 fn shortcuts(in_tmux: bool) -> [&'static str; 16] {
@@ -624,6 +690,10 @@ impl State {
             return None;
         }
         let canvas = inset(area, if area.width > 50 { 2 } else { 1 });
+        if let Some(q) = self.questions.front_mut().filter(|q| q.open) {
+            questions(frame, canvas, q, p);
+            return None;
+        }
         let top = row(canvas, 0);
         let cwd = compact(&self.view.cwd, top.width.saturating_sub(14));
         let head = Line::from(vec![
@@ -738,7 +808,23 @@ impl State {
         if self.scroll.output.is_none() && self.menu.as_ref().is_none_or(Menu::completing) {
             cursor = caret;
         }
-        if let Some(start) = self.busy {
+        if let Some(q) = self.questions.front() {
+            let hint = if activity.width >= 42 {
+                "F2 answer · F3 skip"
+            } else {
+                "F2 · F3"
+            };
+            let title = if q.request.blocking() && activity.width >= 60 {
+                "Waiting · "
+            } else {
+                ""
+            };
+            let line = Line::from(vec![
+                hint.bold().fg(p.accent),
+                format!("   {title}{}", q.current().title).into(),
+            ]);
+            frame.render_widget(line, activity);
+        } else if let Some(start) = self.busy {
             let elapsed = start.elapsed();
             let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let glyph = spinner[(elapsed.as_millis() / 90) as usize % spinner.len()];

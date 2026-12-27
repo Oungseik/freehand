@@ -189,7 +189,11 @@ fn screenshots_stay_out_of_text_and_backspace_only_removes_the_last_at_the_start
 #[test]
 fn rewind_respects_drafts_and_cancel_and_forgets_discarded_input() {
     let mut app = demo();
-    app.update(Update::Append(Entry::User("previous".into(), 0)));
+    app.update(Update::Append(Entry::User {
+        text: "previous".into(),
+        images: 0,
+        literal: false,
+    }));
     app.paste("unsent");
     assert_eq!(press(&mut app, Esc), Effect::None);
     assert_eq!(app.draft(), "unsent");
@@ -351,7 +355,11 @@ fn fuzzy_directory_mentions_open_their_nonignored_children() {
 #[test]
 fn tool_state_stream_interrupt_and_finish() {
     let mut app = demo();
-    app.update(Update::Append(Entry::User("Check the build".into(), 0)));
+    app.update(Update::Append(Entry::User {
+        text: "Check the build".into(),
+        images: 0,
+        literal: false,
+    }));
     app.update(Update::Busy(true));
     app.update(Update::Delta("Unfinished".into()));
     app.update(Update::Reconnect {
@@ -549,7 +557,11 @@ fn wheel_keeps_position_while_streaming_and_follows_again_at_bottom() {
 fn focused_output_follows_streaming_only_from_the_last_screen_row() {
     let mut app = demo();
     app.update(Update::Busy(true));
-    app.update(Update::Append(Entry::User("question".into(), 0)));
+    app.update(Update::Append(Entry::User {
+        text: "question".into(),
+        images: 0,
+        literal: false,
+    }));
     press(&mut app, BackTab);
     screen(&mut app, 30, 10);
 
@@ -816,7 +828,11 @@ fn dragging_backwards_across_wrapped_output_leaves_a_keyboard_selection() {
 #[test]
 fn yanks_keep_real_line_breaks_and_ignore_wraps_and_tool_gutters() {
     let mut app = demo();
-    app.update(Update::Append(Entry::User("question".into(), 0)));
+    app.update(Update::Append(Entry::User {
+        text: "question".into(),
+        images: 0,
+        literal: false,
+    }));
     let command = "cargo build --release --target x86_64-unknown-linux-gnu";
     app.update(Update::Append(Entry::Shell {
         description: String::new(),
@@ -942,12 +958,20 @@ fn output_starts_on_the_last_visible_row_not_the_end_of_scrollback() {
 #[test]
 fn output_brackets_jump_between_user_prompts_without_wrapping() {
     let mut app = demo();
-    app.update(Update::Append(Entry::User("First [topic]".into(), 0)));
+    app.update(Update::Append(Entry::User {
+        text: "First [topic]".into(),
+        images: 0,
+        literal: false,
+    }));
     app.update(Update::Append(Entry::Assistant(
         "long reply\n\n".repeat(20),
     )));
     app.update(Update::Append(Entry::Notice("› not a prompt".into())));
-    app.update(Update::Append(Entry::User("Second\nmore detail".into(), 0)));
+    app.update(Update::Append(Entry::User {
+        text: "Second\nmore detail".into(),
+        images: 0,
+        literal: false,
+    }));
     app.update(Update::Append(Entry::Assistant(
         "latest reply\n\n".repeat(20),
     )));

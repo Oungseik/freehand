@@ -65,7 +65,7 @@ impl Responses {
         Ok(())
     }
 
-    async fn complete(&mut self, items: Value) -> Result<()> {
+    pub async fn complete(&mut self, items: Value) -> Result<()> {
         for (i, item) in items.as_array().unwrap().iter().enumerate() {
             self.send(json!({"type":"response.output_item.done", "item":item, "output_index":i}))
                 .await?;
@@ -86,6 +86,13 @@ impl Responses {
             "content":[{"type":"output_text","text":text}]}]),
         )
         .await
+    }
+
+    pub async fn ask(&mut self, id: &str, wait: bool, questions: Value) -> Result<()> {
+        self.complete(json!([{
+            "type":"function_call", "namespace":"freehand", "name":"request_user_input", "call_id":id,
+            "arguments":json!({"wait":wait,"questions":questions}).to_string()
+        }])).await
     }
 
     pub async fn bash(&mut self, command: &str) -> Result<()> {

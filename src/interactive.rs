@@ -1,5 +1,6 @@
 use crate::{commands, model_catalog};
 use anyhow::{Context, Result, bail, ensure};
+use freehand_core::context::COMMANDS;
 use freehand_core::{Config, Event, Prompt, Record, Run, Session, Status, auth};
 use freehand_openai::Client;
 use freehand_tui::{Action, Entry, Update, View};
@@ -8,36 +9,17 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path, time::Duration};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
-const COMMANDS: &[(&str, &str)] = &[
-    ("help", "Commands and shortcuts"),
-    ("model", "Choose a supported model"),
-    ("effort", "Set reasoning effort"),
-    ("fast", "Toggle Fast mode (uses more of your plan)"),
-    ("theme", "Choose light, dark or auto"),
-    ("status", "Model, context and credentials"),
-    ("login", "Sign in with ChatGPT"),
-    ("logout", "Sign out of ChatGPT"),
-    ("skills", "List skills in this project"),
-    ("mcp", "List configured MCP servers"),
-    ("context", "Edit transcript in $EDITOR"),
-    ("rewind", "Go back to an earlier prompt · Esc Esc"),
-    ("resume", "Pick a session or enter its ID"),
-    ("new", "Start a new session here"),
-    ("rename", "Name the session"),
-    ("fork", "Continue in a copy"),
-    ("export", "Save Markdown or HTML"),
-    ("copy", "Copy the last reply"),
-    ("diff", "Review the latest changes, all or PATH"),
-    ("undo", "Undo the last file changes"),
-    ("quit", "Save and exit"),
-];
-
 fn view(s: &Session, ask: bool) -> Result<View> {
     let project = s.project()?;
-    let mut cmds: BTreeMap<_, _> = project
-        .commands(s.config.project_instructions)
+    let commands = project.commands(s.config.project_instructions);
+    let skills = commands
+        .iter()
+        .filter(|(_, c)| c.skill)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut cmds: BTreeMap<_, _> = commands
         .into_iter()
-        .map(|(k, (d, _))| (k, d))
+        .map(|(k, c)| (k, c.description))
         .collect();
     for &(k, d) in COMMANDS {
         cmds.insert(k.into(), d.into());
@@ -46,7 +28,19 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         .history
         .iter()
         .map(|entry| match entry {
-            Record::User { text, images } => Entry::User(text.clone(), *images),
+            Record::Questions {
+                description,
+                result,
+            } => Entry::Notice(freehand_core::questions::receipt(description, result)),
+            Record::User {
+                text,
+                images,
+                literal,
+            } => Entry::User {
+                text: text.clone(),
+                images: *images,
+                literal: *literal,
+            },
             Record::Assistant { text } => Entry::Assistant(text.clone()),
             Record::Tool {
                 command,
@@ -70,6 +64,8 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         meter: s.meter.display(&s.config),
         history,
         commands: cmds.into_iter().collect(),
+        skills,
+        file_roots: project.file_roots(&settings),
         theme: settings["theme"].as_str().unwrap_or("auto").to_owned(),
         warning: auth::problem(&s.home)?.map(|_| "Type /login to sign in with ChatGPT.".into()),
         trust: (ask && project.trust.is_none()).then(|| project.root.display().to_string()),
@@ -123,6 +119,7 @@ async fn copy(s: &Session, arg: &str) -> Result<String> {
 
 fn event(tx: &UnboundedSender<Update>, e: Event) {
     let update = match e {
+        Event::Ask { request } => Update::Ask(request),
         Event::CompactionStart { .. } => Update::Notice("Summarizing earlier context…".into()),
         Event::CompactionFailed { error } => {
             Update::Notice(format!("Summary unavailable · {error}"))
@@ -144,7 +141,15 @@ fn event(tx: &UnboundedSender<Update>, e: Event) {
         },
         Event::ToolEnd { result, .. } => Update::ToolEnd(result),
         Event::Meter { display } => Update::Meter(display),
-        Event::Delivered { text, images } => Update::Append(Entry::User(text, images)),
+        Event::Delivered {
+            text,
+            images,
+            literal,
+        } => Update::Append(Entry::User {
+            text,
+            images,
+            literal,
+        }),
         Event::Notice { text } => Update::Notice(text),
         Event::Retry { reason } => Update::Notice(format!("Retrying · {reason}")),
         Event::Reconnected => Update::Reconnected,
@@ -167,7 +172,7 @@ fn submit_while_busy(
     queue: &UnboundedSender<Prompt>,
     updates: &UnboundedSender<Update>,
 ) {
-    if !can_queue || message.text.starts_with(['!', '/']) {
+    if !can_queue || (!message.literal && message.text.starts_with(['!', '/'])) {
         let _ = updates.send(Update::Notice(
             "Wait for the running turn to finish, or press Esc to stop.".into(),
         ));
@@ -246,6 +251,11 @@ impl Controller {
         let prompt = match action {
             Action::Quit => return Ok(true),
             Action::Submit(prompt) => prompt,
+            Action::Answer { session, text } if session == self.session.id => Prompt {
+                text,
+                literal: true,
+                ..Default::default()
+            },
             Action::Rewind {
                 number,
                 conversation,
@@ -296,7 +306,9 @@ impl Controller {
             _ => return Ok(false),
         };
         let text = prompt.text.as_str();
-        if let Some(input) = text.strip_prefix('/') {
+        if !prompt.literal
+            && let Some(input) = text.strip_prefix('/')
+        {
             let (cmd, args) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
             if matches!(cmd, "quit" | "exit") {
                 return Ok(true);
@@ -317,7 +329,7 @@ impl Controller {
                 return Ok(false);
             }
         }
-        if !text.starts_with('!')
+        if (prompt.literal || !text.starts_with('!'))
             && let Some(problem) = auth::problem(&self.session.home)?
         {
             self.notice(problem);
@@ -335,10 +347,12 @@ impl Controller {
         let (queue, mut incoming) = unbounded_channel();
         let tx = &self.updates;
         let s = &mut self.session;
+        let id = s.id.clone();
         let mut closing = false;
-        let shell = prompt.text.starts_with('!');
+        let shell = !prompt.literal && prompt.text.starts_with('!');
         let future = async {
-            if let Some(line) = prompt.text.strip_prefix('!') {
+            if shell {
+                let line = &prompt.text[1..];
                 let share = !line.starts_with('!');
                 let cmd = line.strip_prefix('!').unwrap_or(line).trim();
                 ensure!(!cmd.is_empty(), "Add a command after !");
@@ -355,10 +369,11 @@ impl Controller {
                 let output = s.local_shell(cmd, share, &cancel).await?;
                 let _ = tx.send(Update::ToolEnd(output));
             } else {
-                let _ = tx.send(Update::Append(Entry::User(
-                    prompt.text.clone(),
-                    prompt.images.len(),
-                )));
+                let _ = tx.send(Update::Append(Entry::User {
+                    text: prompt.text.clone(),
+                    images: prompt.images.len(),
+                    literal: prompt.literal,
+                }));
                 let emit = |e| event(tx, e);
                 let (status, summary) = s
                     .submit(
@@ -374,9 +389,10 @@ impl Controller {
                     .await?;
                 if !matches!(status, Status::Done | Status::Replied) {
                     let _ = tx.send(Update::Notice(summary));
+                    return Ok(false);
                 }
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(true)
         };
         let result = {
             tokio::pin!(future);
@@ -389,6 +405,9 @@ impl Controller {
                             cancel.cancel();
                         }
                         Some(Action::Cancel) => cancel.cancel(),
+                        Some(Action::Answer {session, text}) if session == id => {
+                            submit_while_busy(Prompt {text, literal:true, ..Default::default()}, !shell && !cancel.is_cancelled(), &queue, tx);
+                        }
                         Some(Action::Submit(message)) => {
                             submit_while_busy(message, !shell && !cancel.is_cancelled(), &queue, tx);
                         }
@@ -397,6 +416,9 @@ impl Controller {
                 }
             }
         };
+        if cancel.is_cancelled() || !matches!(result, Ok(true)) {
+            self.update(Update::DiscardTurnQuestions);
+        }
         // Esc, errors and turn limits can all end work before the next model call.
         while let Ok(prompt) = incoming.try_recv() {
             self.update(Update::Unsent(prompt));
@@ -411,6 +433,7 @@ impl Controller {
         match cmd {
             "help" => self.notice(concat!(
                 "Freehand  ·  Enter to send, Alt-Enter for a newline, Esc to interrupt\n",
+                "F2 answer questions  ·  F3 skip  ·  Esc return to draft\n",
                 "Ctrl-V attaches an image  ·  Backspace at start removes the last one\n",
                 "Ctrl-U deletes back to line start  ·  In menus: Ctrl-J/N next, Ctrl-K/P previous\n",
                 "Ctrl-K output  ·  Ctrl-J input  ·  Shift-Tab toggle panes\n",
@@ -420,6 +443,7 @@ impl Controller {
                 "Tab/Enter on a tool title toggles its output  ·  Ctrl-R history\n",
                 "Esc Esc rewind with an empty draft\n",
                 "!command shares output  ·  !!command keeps it private  ·  @ completes paths\n",
+                "/add-dir PATH  /remove-dir [PATH]  ·  /skill anywhere in a prompt\n",
                 "/model  /effort  /fast  /theme  /login  /logout  /skills  /status  /mcp\n",
                 "/init  /review  /context  /diff [all|PATH]  /undo  /copy [N|code]\n",
                 "/new  /resume  /rewind  /rename NAME  /fork  /export [PATH]  /quit"
@@ -433,6 +457,25 @@ impl Controller {
                 s.path.display(),
                 auth::status(&s.home)?.0
             )),
+            "add-dir" | "remove-dir" => {
+                let project = s.project()?;
+                if arg.is_empty() {
+                    let roots = project.file_roots(&s.home.settings()?);
+                    if cmd == "remove-dir" {
+                        let options = roots.iter().map(|p| (p.display().to_string(), String::new()));
+                        self.picker(cmd, options.collect());
+                    } else {
+                        let paths = std::iter::once(&project.cwd).chain(&roots)
+                            .map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+                        self.notice(format!("/add-dir PATH  ·  @ search directories:\n{paths}"));
+                    }
+                } else {
+                    let add = cmd == "add-dir";
+                    let path = project.change_file_root(arg, add)?;
+                    self.update(Update::FileRoots(project.file_roots(&s.home.settings()?)));
+                    self.notice(format!("{} {}", if add { "Added" } else { "Removed" }, path.display()));
+                }
+            }
             "skills" => self.notice(commands::skills(&s.project()?, cfg.project_instructions)),
             "mcp" => {
                 let settings = s.home.settings()?;

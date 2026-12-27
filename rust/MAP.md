@@ -24,6 +24,11 @@ encrypted reasoning, session locks and counter recovery, and Bash descriptions.
 The current interface determines the Bash schema and context estimate on every
 submission, including after a resume.
 
+Selected changes from [v0.2.0 (`51617ce`)](https://github.com/microsoft/FreeHand/releases/tag/v0.2.0)
+are also implemented: background checkpoints, inline skill mentions, additional
+`@` search directories, reasoning continuity and interactive questions. The terminal
+offers `request_user_input` alongside Bash; scripts keep the Bash-only schema.
+
 To review new features, run these commands in the Microsoft FreeHand checkout.
 Fetching updates `origin/main` without changing the working tree.
 

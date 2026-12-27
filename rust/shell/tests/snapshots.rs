@@ -17,12 +17,12 @@ fn undo_only_the_recorded_regular_file_edits() -> Result<()> {
     fs::set_permissions(root.join("dir/script"), fs::Permissions::from_mode(0o755))?;
     fs::write(root.join("old"), "before\n")?;
     let snapshots = Snapshots::new(session.path(), root);
-    let start = snapshots.checkpoint()?;
+    let start = snapshots.checkpoint(&Default::default())?;
     fs::remove_file(root.join("dir/script"))?;
     fs::remove_dir(root.join("dir"))?;
     fs::write(root.join("new"), b"b\0inary")?;
     fs::write(root.join("old"), "after\n")?;
-    snapshots.finish(start, None)?;
+    snapshots.finish(vec![snapshots.capture(start)?], None)?;
     let snapshots = Snapshots::new(session.path(), root);
     let patch = snapshots.diff(false, None)?;
     assert!(patch.contains("Binary files differ"), "{patch}");
@@ -50,10 +50,10 @@ fn subsequent_edits_block_the_entire_restore_until_resolved() -> Result<()> {
     let session = tempdir()?;
     let root = work.path();
     let snapshots = Snapshots::new(session.path(), root);
-    let start = snapshots.checkpoint()?;
+    let start = snapshots.checkpoint(&Default::default())?;
     fs::write(root.join("first"), "agent")?;
     fs::write(root.join("last"), "agent")?;
-    snapshots.finish(start, None)?;
+    snapshots.finish(vec![snapshots.capture(start)?], None)?;
     fs::write(root.join("last"), "manual")?;
     assert!(snapshots.undo().unwrap_err().to_string().contains("last"));
     assert_eq!(fs::read_to_string(root.join("first"))?, "agent");
@@ -70,9 +70,9 @@ fn undo_stack_and_diff_across_turns() -> Result<()> {
     let snaps = Snapshots::new(session.path(), work.path());
     let path = work.path().join("art");
     for content in ["one\n", "two\n"] {
-        let checkpoint = snaps.checkpoint()?;
+        let checkpoint = snaps.checkpoint(&Default::default())?;
         fs::write(&path, content)?;
-        snaps.finish(checkpoint, None)?;
+        snaps.finish(vec![snaps.capture(checkpoint)?], None)?;
     }
     assert!(snaps.diff(false, None)?.contains("-one"));
     assert!(!snaps.diff(true, None)?.contains("-one"));
@@ -98,13 +98,13 @@ fn skip_ignored_oversized_and_nested_paths_even_after_rules_change() -> Result<(
         fs::write(root.join(path), "original")?;
     }
     fs::write(root.join("large"), vec![b'x'; 1_048_577])?;
-    let start = snaps.checkpoint()?;
+    let start = snaps.checkpoint(&Default::default())?;
     for path in skip {
         fs::write(root.join(path), "changed")?;
     }
     fs::write(root.join("large"), "small")?;
     fs::write(root.join(".gitignore"), "")?;
-    snaps.finish(start, None)?;
+    snaps.finish(vec![snaps.capture(start)?], None)?;
     let changes = snaps.undo()?;
     assert_eq!(changes, [Path::new(".gitignore")]);
     for path in skip {
@@ -123,9 +123,9 @@ fn replaced_parent_cannot_redirect_undo_to_another_directory() -> Result<()> {
     let snaps = Snapshots::new(session.path(), root);
     fs::create_dir(root.join("real"))?;
     fs::write(root.join("real/file"), "old")?;
-    let checkpoint = snaps.checkpoint()?;
+    let checkpoint = snaps.checkpoint(&Default::default())?;
     fs::remove_file(root.join("real/file"))?;
-    snaps.finish(checkpoint, None)?;
+    snaps.finish(vec![snaps.capture(checkpoint)?], None)?;
     fs::remove_dir(root.join("real"))?;
     symlink(other.path(), root.join("real"))?;
     assert!(snaps.undo().is_err());
@@ -141,15 +141,15 @@ fn multi_turn_restore_validates_the_whole_chain_before_writing() -> Result<()> {
     let file = work.path().join("choice");
     let extra = work.path().join("extra");
     for (prompt, content) in [("keep", "old"), ("target", "one"), ("later", "two")] {
-        let checkpoint = snaps.checkpoint()?;
+        let checkpoint = snaps.checkpoint(&Default::default())?;
         fs::write(&file, content)?;
-        snaps.finish(checkpoint, Some(prompt.into()))?;
+        snaps.finish(vec![snaps.capture(checkpoint)?], Some(prompt.into()))?;
     }
     fs::write(&file, "manual")?;
-    let checkpoint = snaps.checkpoint()?;
+    let checkpoint = snaps.checkpoint(&Default::default())?;
     fs::write(&file, "three")?;
     fs::write(&extra, "later")?;
-    snaps.finish(checkpoint, None)?;
+    snaps.finish(vec![snaps.capture(checkpoint)?], None)?;
     assert!(
         snaps
             .undo_from("target")
@@ -174,5 +174,27 @@ fn multi_turn_restore_validates_the_whole_chain_before_writing() -> Result<()> {
     assert!(snaps.undo_from("target").is_err());
     snaps.undo()?;
     assert!(!file.exists());
+    Ok(())
+}
+
+#[test]
+fn missing_checkpoint_blocks_undo_without_disabling_new_turns() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let snaps = Snapshots::new(session.path(), work.path());
+    let file = work.path().join("example");
+    let first = snaps.checkpoint(&Default::default())?;
+    fs::write(&file, "keep")?;
+    snaps.finish(vec![snaps.capture(first)?], Some("first".into()))?;
+    snaps.unavailable()?;
+    let later = snaps.checkpoint(&Default::default())?;
+    fs::write(&file, "later")?;
+    snaps.finish(vec![snaps.capture(later)?], Some("later".into()))?;
+    assert!(!snaps.has_prompt("first")?);
+    assert!(snaps.undo_from("first").is_err());
+    assert_eq!(fs::read_to_string(&file)?, "later");
+    snaps.undo()?;
+    assert!(snaps.undo().is_err());
+    assert_eq!(fs::read_to_string(file)?, "keep");
     Ok(())
 }

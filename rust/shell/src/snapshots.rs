@@ -1,5 +1,5 @@
 //! File-only undo. Never consult or mutate the project's Git index.
-//! Store just the files that changed between the two ends of a turn.
+//! Store only changes made during active portions of a turn.
 use anyhow::{Context, Result, bail, ensure};
 use ignore::WalkBuilder;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat, unlinkat};
@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 use tempfile::NamedTempFile;
+use tokio_util::sync::CancellationToken;
 
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_TREE: usize = 64 * 1024 * 1024;
@@ -60,7 +61,9 @@ struct Change {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Turn {
+pub struct Turn {
+    #[serde(default)]
+    unavailable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
     root: PathBuf,
@@ -128,6 +131,7 @@ impl Tree {
     fn scan(
         root: &Path,
         session: &Path,
+        cancel: &CancellationToken,
         mut keep: impl FnMut(&Path, &Contents) -> bool,
     ) -> Result<Self> {
         let mut tree = Self::default();
@@ -177,6 +181,7 @@ impl Tree {
             .build();
         let mut contents = Contents::default();
         for entry in walk {
+            ensure!(!cancel.is_cancelled(), "Snapshot cancelled");
             let entry = entry?;
             let rel = entry.path().strip_prefix(root)?;
             let kind = entry.file_type().context("Unknown snapshot file type")?;
@@ -185,6 +190,7 @@ impl Tree {
                 // unignored during this turn must never be considered newly created.
                 tree.excluded.remove(rel);
                 for child in entry.path().read_dir()? {
+                    ensure!(!cancel.is_cancelled(), "Snapshot cancelled");
                     tree.excluded.insert(rel.join(child?.file_name()));
                 }
             } else if kind.is_file() {
@@ -252,13 +258,40 @@ impl Snapshots {
         Ok(path)
     }
 
-    pub fn checkpoint(&self) -> Result<Checkpoint> {
+    pub fn checkpoint(&self, cancel: &CancellationToken) -> Result<Checkpoint> {
         let root = self.root()?;
-        let before = Tree::scan(&root, &self.session, |_, _| true)?;
+        let before = Tree::scan(&root, &self.session, cancel, |_, _| true)?;
         Ok(Checkpoint { root, before })
     }
 
-    pub fn finish(&self, checkpoint: Checkpoint, prompt: Option<String>) -> Result<()> {
+    // A timed-out or failed scan is a gap, not an empty change set. Neither
+    // /undo nor a rewind across it may silently restore an earlier submission.
+    pub fn unavailable(&self) -> Result<()> {
+        self.record(None, true, Vec::new())
+    }
+
+    /// Publish one undo point even when a blocking question split the turn.
+    /// As with a multi-turn rewind, never join edits across a manual change.
+    pub fn finish(&self, segments: Vec<Turn>, prompt: Option<String>) -> Result<()> {
+        self.record(prompt, false, segments)
+    }
+
+    fn record(&self, prompt: Option<String>, unavailable: bool, segments: Vec<Turn>) -> Result<()> {
+        let root = self.root()?;
+        let changes = changes(segments.into_iter(), Some(&root))?;
+        let store = self.store()?;
+        let mut turns = history(&store)?;
+        turns.push(Turn {
+            root,
+            unavailable,
+            prompt,
+            changes,
+        });
+        save_history(&store, &turns)
+    }
+
+    /// Save changed contents, but don't publish a partial turn to history.
+    pub fn capture(&self, checkpoint: Checkpoint) -> Result<Turn> {
         let Checkpoint { root, mut before } = checkpoint;
         ensure!(
             self.root()? == root,
@@ -266,15 +299,19 @@ impl Snapshots {
         );
         // Drop matching pairs as we walk. Still finish the scan (including the
         // size and exclusion checks) before writing any changed file to disk.
-        let after = Tree::scan(&root, &self.session, |path, new| {
-            if before.files.get(path) == Some(new) {
-                before.files.remove(path);
-                return false;
-            }
-            true
-        })?;
+        let after = Tree::scan(
+            &root,
+            &self.session,
+            &CancellationToken::new(),
+            |path, new| {
+                if before.files.get(path) == Some(new) {
+                    before.files.remove(path);
+                    return false;
+                }
+                true
+            },
+        )?;
         let store = self.store()?;
-        let mut turns = history(&store)?;
         let mut changes = BTreeMap::new();
         for path in before.files.keys().chain(after.files.keys()) {
             if changes.contains_key(path) || before.omitted(path) || after.omitted(path) {
@@ -289,12 +326,12 @@ impl Snapshots {
                 },
             );
         }
-        turns.push(Turn {
+        Ok(Turn {
             root,
+            unavailable: false,
             changes,
-            prompt,
-        });
-        save_history(&store, &turns)
+            prompt: None,
+        })
     }
 
     /// Compare recorded start and end versions. Later manual edits are excluded.
@@ -359,6 +396,8 @@ impl Snapshots {
     pub fn has_prompt(&self, prompt: &str) -> Result<bool> {
         Ok(history(&self.store()?)?
             .iter()
+            .rev()
+            .take_while(|t| !t.unavailable)
             .any(|t| t.prompt.as_deref() == Some(prompt)))
     }
 
@@ -384,7 +423,16 @@ impl Snapshots {
         };
         let root = self.root()?;
         let changes = changes(turns.drain(start..), Some(&root))?;
-        let current = Tree::scan(&root, &self.session, |path, _| changes.contains_key(path))?;
+        if changes.is_empty() {
+            save_history(&store, &turns)?;
+            return Ok(vec![]);
+        }
+        let current = Tree::scan(
+            &root,
+            &self.session,
+            &CancellationToken::new(),
+            |path, _| changes.contains_key(path),
+        )?;
         let mut plan = Vec::new();
         for (path, change) in &changes {
             ensure!(
@@ -427,6 +475,10 @@ fn changes(
 ) -> Result<BTreeMap<PathBuf, Change>> {
     let mut files = BTreeMap::<PathBuf, Change>::new();
     for turn in turns {
+        ensure!(
+            !turn.unavailable,
+            "Missing file snapshot. Cannot compare or restore across this turn."
+        );
         ensure!(
             restore.is_none_or(|r| r == turn.root),
             "Undo belongs to another working directory"
