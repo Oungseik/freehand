@@ -215,22 +215,32 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
                 cfg.api.model, reply.text
             );
         }
+        Command::Search { query } => {
+            let results = home.search(&cwd, &query)?;
+            if results.is_empty() {
+                println!("No matching messages in this directory.");
+            }
+            for (row, preview) in results {
+                println!("{}  {}\n  {preview}", row.id, row.title);
+            }
+        }
         Command::Sessions {
             action: SessionAction::List,
             all,
+            bookmarked,
             limit,
             ..
         } => {
-            let rows = home.list((!all).then_some(&cwd))?;
+            let folder = (!all).then_some(cwd.as_path());
+            let rows = if bookmarked {
+                home.bookmarks(folder, "")?
+            } else {
+                home.list(folder)?
+            };
             if rows.is_empty() {
-                println!(
-                    "{}",
-                    if all {
-                        "No sessions yet."
-                    } else {
-                        "No sessions here yet."
-                    }
-                );
+                let what = if bookmarked { "bookmarks" } else { "sessions" };
+                let scope = if all { "" } else { " here" };
+                println!("No {what}{scope} yet.");
             }
             for r in rows.iter().take(limit) {
                 let when = DateTime::from_timestamp(r.updated as i64, 0)
@@ -241,8 +251,9 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
                 } else {
                     String::new()
                 };
+                let mark = if r.bookmark.is_some() { "★ " } else { "" };
                 println!(
-                    "{}  {}  {:>4} calls  {:>6.2}M in  {}{}",
+                    "{}  {}  {:>4} calls  {:>6.2}M in  {mark}{}{}",
                     r.id,
                     when.format("%Y-%m-%d %H:%M"),
                     r.meter.model_calls,
@@ -250,6 +261,12 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
                     r.title.chars().take(60).collect::<String>(),
                     folder
                 );
+                if bookmarked
+                    && let Some(note) = &r.bookmark
+                    && !note.is_empty()
+                {
+                    println!("  {note}");
+                }
             }
         }
         Command::Sessions {

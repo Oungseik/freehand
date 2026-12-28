@@ -148,7 +148,14 @@ pub(crate) enum Kind {
     Skills(usize),
     Files(String),
     Pick(String),
-    Confirm { title: String, actions: Vec<Action> },
+    Sessions {
+        title: &'static str,
+        ids: Vec<String>,
+    },
+    Confirm {
+        title: String,
+        actions: Vec<Action>,
+    },
     History,
     Find,
 }
@@ -175,10 +182,11 @@ impl Menu {
         self.options
             .iter()
             .enumerate()
-            .filter(|(_, (name, about))| {
+            .filter(|(i, (name, about))| {
                 query.is_empty()
                     || name.to_lowercase().contains(&query)
                     || about.to_lowercase().contains(&query)
+                    || matches!(&self.kind, Kind::Sessions { ids, .. } if ids[*i].contains(&query))
             })
             .collect()
     }
@@ -384,6 +392,13 @@ impl State {
                     "Kept unsent message. Send or clear your draft to review it."
                 };
                 self.view.history.push(Entry::Notice(notice.into()));
+            }
+            Update::Sessions { title, choices } => {
+                let (ids, options) = choices
+                    .into_iter()
+                    .map(|s| (s.id, (s.label, s.detail)))
+                    .unzip();
+                self.menu = Some(Menu::new(Kind::Sessions { title, ids }, options));
             }
             Update::Pick { command, options } => {
                 self.menu = Some(Menu::new(
@@ -631,7 +646,7 @@ impl State {
             (Kind::Commands, Some(name)) => {
                 self.replace_text(&name);
                 if self.view.skills.contains(&name[1..])
-                    || matches!(name.as_str(), "/rename" | "/add-dir")
+                    || matches!(name.as_str(), "/rename" | "/add-dir" | "/search")
                 {
                     self.editor.insert_char(' ');
                 } else if !tab {
@@ -655,6 +670,10 @@ impl State {
                 } else {
                     self.editor.insert_char(' ');
                 }
+            }
+            (Kind::Sessions { ids, .. }, Some(_)) => {
+                let id = &ids[matches[menu.selected].0];
+                return Effect::Send(Action::Submit(format!("/resume {id}").into()));
             }
             (Kind::Pick(command), Some(name)) => {
                 return Effect::Send(Action::Submit(format!("/{command} {name}").into()));

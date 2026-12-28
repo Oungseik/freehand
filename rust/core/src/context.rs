@@ -26,6 +26,13 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("context", "Edit transcript in $EDITOR"),
     ("rewind", "Go back to an earlier prompt · Esc Esc"),
     ("resume", "Pick a session or enter its ID"),
+    ("bookmark", "Bookmark this session with an optional note"),
+    ("unbookmark", "Remove this session’s bookmark and note"),
+    (
+        "bookmarks",
+        "Find bookmarks here by title or note, or use --all",
+    ),
+    ("search", "Search messages in this directory’s sessions"),
     ("new", "Start a new session here"),
     ("rename", "Name the session"),
     ("fork", "Continue in a copy"),

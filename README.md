@@ -157,7 +157,23 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | `/context`, `/status`, `/skills` | Edit the transcript, inspect usage, list skills |
 | `/diff`, `/diff all`, `/undo` | Review recorded changes or restore files from the last interactive turn |
 | `/new`, `/resume`, `/rename`, `/fork` | Manage conversations |
+| `/bookmark [NOTE]`, `/unbookmark` | Save this session with an optional note, or remove its bookmark and note |
+| `/bookmarks [--all] [TEXT]` | Find bookmarked sessions by title or note, in this directory unless you use `--all` |
+| `/search TEXT` | Find sessions by message text in this directory |
 | `/export [PATH]`, `/copy [N\|code]` | Save the conversation or copy a reply via wl-copy or xclip |
+
+For example, run `/bookmark Check the retry tests` before leaving a chat. Next time
+in the **same working directory**, use `/bookmarks` or `/bookmarks retry`. Type to
+narrow the list, then press **Enter** to resume from the latest turn. Parent and child
+directories have separate lists. `/resume` marks bookmarked chats with `★`.
+A new note replaces the previous one; plain `/bookmark` keeps it. Notes live in
+`session.json`, not the conversation or the model’s context.
+
+`/search retry` searches user messages and assistant replies, including chats you
+haven’t bookmarked. It reads `messages.jsonl` only for sessions in this directory
+and shows the first match per session. If an older chat has no message log, search
+uses the same transcript recovery as `/resume`. Unreadable or malformed logs are
+skipped. Searches match literal text without regard to case. Neither command needs a database or an external search program.
 
 To copy a line, click anywhere on it and press `yy` or `Vy`. To copy part of a reply,
 drag across the text, release the mouse, then press `y`. You can adjust the selection
@@ -286,6 +302,9 @@ freehand -p "Explain the build failure"
 git diff | freehand -p -
 freehand -c -p "Run the relevant tests" --json
 freehand sessions --all
+freehand sessions --bookmarked
+freehand sessions --bookmarked --all
+freehand search "retry tests"
 freehand --resume ID --fork
 freehand sessions export ID -o conversation.html
 freehand trace ID --verify

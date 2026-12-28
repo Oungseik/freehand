@@ -1,4 +1,5 @@
 pub(crate) mod rewind;
+mod search;
 mod tools;
 pub(crate) use tools::Journal;
 
@@ -25,8 +26,17 @@ pub struct Summary {
     pub id: String,
     pub cwd: PathBuf,
     pub title: String,
+    /// None for an unmarked session, an empty string for a bookmark without a note.
+    pub bookmark: Option<String>,
     pub updated: f64,
     pub meter: Meter,
+}
+
+impl Summary {
+    // A shared shell command can create a conversation before the first model turn.
+    pub fn can_resume(&self) -> bool {
+        self.meter.turn > 0 || self.title != "(untitled)" || self.bookmark.is_some()
+    }
 }
 
 fn no_images(count: &usize) -> bool {
@@ -131,6 +141,46 @@ fn parse_items(bytes: &[u8]) -> Result<Vec<Value>> {
     Ok(items)
 }
 
+struct TranscriptSnapshot {
+    items: Vec<Value>,
+    sha: String,
+    restored: bool,
+}
+
+// Unvalidated edits must not replace the last known good context, including
+// when reconstructing a legacy chat for a read-only search.
+fn transcript_snapshot(
+    path: &Path,
+    expected: &str,
+    read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<Option<TranscriptSnapshot>> {
+    let transcript = path.join("transcript.json");
+    let active = transcript
+        .try_exists()?
+        .then(|| read(&transcript))
+        .transpose()?;
+    let sha = active.as_deref().map(digest);
+    if sha.as_deref() != Some(expected) {
+        let good = path.join(".state/transcript.last_good.json");
+        if good.try_exists()? {
+            let bytes = read(&good)?;
+            return Ok(Some(TranscriptSnapshot {
+                items: parse_items(&bytes)?,
+                sha: digest(&bytes),
+                restored: true,
+            }));
+        }
+    }
+    let Some((bytes, sha)) = active.zip(sha) else {
+        return Ok(None);
+    };
+    Ok(Some(TranscriptSnapshot {
+        items: parse_items(&bytes)?,
+        sha,
+        restored: false,
+    }))
+}
+
 // Read-only lookups must neither discard sessions with broken metadata nor
 // modify their files. Preserve the original bytes before a locked writer
 // replaces them. An I/O failure is not evidence of malformed counters.
@@ -192,12 +242,19 @@ fn get_meter(home: &Home, id: &str, path: &Path, preserve: bool) -> Result<(Mete
 
 impl Home {
     pub fn list(&self, cwd: Option<&Path>) -> Result<Vec<Summary>> {
-        let mut rows = self.summaries(cwd, "")?;
-        rows.sort_by(|a, b| b.updated.total_cmp(&a.updated));
-        Ok(rows)
+        self.summaries(cwd, "", None)
     }
 
-    fn summaries(&self, cwd: Option<&Path>, prefix: &str) -> Result<Vec<Summary>> {
+    pub fn bookmarks(&self, cwd: Option<&Path>, query: &str) -> Result<Vec<Summary>> {
+        self.summaries(cwd, "", Some(&query.to_lowercase()))
+    }
+
+    fn summaries(
+        &self,
+        cwd: Option<&Path>,
+        prefix: &str,
+        bookmark_query: Option<&str>,
+    ) -> Result<Vec<Summary>> {
         let mut rows = vec![];
         for dir in fs::read_dir(self.0.join("sessions"))? {
             let entry = dir?;
@@ -222,6 +279,19 @@ impl Home {
             if cwd.is_some_and(|c| c != folder) {
                 continue;
             }
+            let title = data["title"].as_str().unwrap_or("(untitled)");
+            let bookmark = (data["bookmarked"] == true)
+                .then(|| data["bookmark_note"].as_str().unwrap_or_default());
+            // Filter on session.json before opening usage metadata or recovery logs.
+            if let Some(query) = bookmark_query {
+                let Some(note) = bookmark else { continue };
+                if !query.is_empty()
+                    && !title.to_lowercase().contains(query)
+                    && !note.to_lowercase().contains(query)
+                {
+                    continue;
+                }
+            }
             let modified = fs::metadata(path.join(".state/meta.json"))
                 .or_else(|_| info.metadata())?
                 .modified()?;
@@ -229,7 +299,6 @@ impl Home {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs_f64();
-            let title = data["title"].as_str().unwrap_or("(untitled)").to_string();
             let Ok((meter, _)) = get_meter(self, id, &path, false) else {
                 continue;
             };
@@ -240,7 +309,8 @@ impl Home {
             rows.push(Summary {
                 id: id.to_owned(),
                 cwd: folder,
-                title,
+                title: title.to_owned(),
+                bookmark: bookmark.map(str::to_owned),
                 updated,
                 meter,
             });
@@ -249,6 +319,9 @@ impl Home {
                 break;
             }
         }
+        if prefix.is_empty() {
+            rows.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+        }
         Ok(rows)
     }
 
@@ -256,7 +329,7 @@ impl Home {
         if !valid_id(prefix) {
             return Ok(None);
         }
-        let mut choices = self.summaries(None, prefix)?;
+        let mut choices = self.summaries(None, prefix, None)?;
         Ok(if choices.len() == 1 {
             choices.pop()
         } else {
@@ -369,28 +442,19 @@ impl Session {
     fn load_snapshot(&mut self, preserve: bool) -> Result<bool> {
         let recovered;
         (self.meter, recovered) = get_meter(&self.home, &self.id, &self.path, preserve)?;
-        let transcript = self.path.join("transcript.json");
         let history = self.path.join("messages.jsonl");
         let good = self.path.join(".state/transcript.last_good.json");
-        let active = transcript
-            .try_exists()?
-            .then(|| fs::read(&transcript))
-            .transpose()?;
-        self.items = match active {
-            Some(bytes) if digest(&bytes) == self.meter.transcript_sha => parse_items(&bytes)?,
-            _ if good.try_exists()? => {
-                // Use the saved prefix for comparison, even if metadata was lost.
-                // read_edit will validate any difference in the editable file.
-                let bytes = fs::read(&good)?;
-                // The restored prefix is not a pending edit or a summary. In
-                // particular, a summary's tail offset doesn't apply to it.
-                self.accept_context();
-                self.meter.transcript_sha = digest(&bytes);
-                parse_items(&bytes)?
-            }
-            Some(bytes) => {
-                self.meter.transcript_sha = digest(&bytes);
-                parse_items(&bytes)?
+        let snapshot =
+            transcript_snapshot(&self.path, &self.meter.transcript_sha, |p| fs::read(p))?;
+        self.items = match snapshot {
+            Some(snapshot) => {
+                if snapshot.restored {
+                    // The restored prefix is not a pending edit or summary, so a
+                    // summary's tail offset doesn't apply to it.
+                    self.accept_context();
+                }
+                self.meter.transcript_sha = snapshot.sha;
+                snapshot.items
             }
             None => {
                 ensure!(
@@ -499,6 +563,31 @@ impl Session {
         let path = self.path.join("session.json");
         let mut data = read_json(&path)?;
         data["title"] = json!(Self::title(name));
+        save(&path, &data)
+    }
+
+    pub fn set_bookmark(&self, note: Option<&str>) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = self.path.join("session.json");
+        let mut data = read_json(&path)?;
+        let fields = data.as_object_mut().context("Invalid session metadata")?;
+        if let Some(note) = note {
+            ensure!(
+                !self.history.is_empty(),
+                "Send a message before bookmarking this session."
+            );
+            fields.insert("bookmarked".into(), json!(true));
+            // Repeating /bookmark without a note should not erase an existing one.
+            if !note.trim().is_empty() {
+                fields.insert(
+                    "bookmark_note".into(),
+                    json!(note.split_whitespace().collect::<Vec<_>>().join(" ")),
+                );
+            }
+        } else {
+            fields.remove("bookmarked");
+            fields.remove("bookmark_note");
+        }
         save(&path, &data)
     }
 

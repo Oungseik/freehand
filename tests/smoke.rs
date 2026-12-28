@@ -1093,3 +1093,124 @@ async fn failed_turn_dismisses_its_pending_questions() -> Result<()> {
     tty.send("\x15")?;
     tty.quit().await
 }
+
+#[tokio::test]
+async fn bookmark_note_survives_rename_and_resumes_the_original_chat() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("Plan changes\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    socket.request().await?;
+    socket.answer("Add a validator").await?;
+    tty.expect(&["Add a validator", "Ask anything"])?;
+    let path = fs::read_dir(sandbox.home.join("sessions"))?
+        .next()
+        .unwrap()?
+        .path();
+    let before = fs::read(path.join("transcript.json"))?;
+    tty.send("/bookmark Check edge cases\r")?;
+    tty.expect(&["Session bookmarked"])?;
+    tty.send("/bookmark\r/rename Input checks\r")?;
+    tty.expect(&["Renamed to Input checks"])?;
+    tty.quit().await?;
+    assert_eq!(before, fs::read(path.join("transcript.json"))?);
+    assert!(!fs::read_to_string(path.join("messages.jsonl"))?.contains("edge cases"));
+
+    // A nested directory is a different scope, even under the same project.
+    let nested = sandbox.project.join("nested");
+    fs::create_dir(&nested)?;
+    let mut cmd = issuer.cli(&sandbox);
+    cmd.current_dir(nested);
+    let mut tty = terminal::Terminal::start(cmd, 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("/bookmarks\r")?;
+    tty.expect(&["No bookmarks here"])?;
+    tty.send("/search validator\r")?;
+    tty.expect(&["No matching messages in this directory"])?;
+    tty.send("/bookmarks --all Input\r")?;
+    tty.expect(&["All bookmarks", "★ Input checks", "Check edge cases"])?;
+    tty.send("\r")?;
+    tty.expect(&["Plan changes", "Add a validator"])?;
+
+    // Resuming restores the original working directory for subsequent pickers.
+    tty.send("/new\r")?;
+    tty.expect(&["Give the model a freehand!"])?;
+    tty.send("/bookmarks validator\r")?;
+    tty.expect(&["No matching bookmarks"])?;
+    tty.send("/bookmarks EDGE cases\r")?;
+    tty.expect(&[
+        "Bookmarks",
+        "★ Input checks",
+        "Check edge cases",
+        "Enter resume",
+    ])?;
+    tty.send("\r")?;
+    tty.expect(&["Plan changes", "Add a validator"])?;
+    tty.send("/unbookmark\r")?;
+    tty.expect(&["Bookmark removed"])?;
+    tty.send("/bookmarks\r")?;
+    tty.expect(&["No bookmarks here"])?;
+    let meta = read_json(&path.join("session.json"))?;
+    assert!(meta["bookmarked"].is_null() && meta["bookmark_note"].is_null());
+    tty.send("/new\r")?;
+    tty.expect(&["Give the model a freehand!"])?;
+    tty.send("/search VALIDATOR\r")?;
+    tty.expect(&["Search results", "Input checks", "Add a validator"])?;
+    tty.send("\r")?;
+    tty.expect(&["Plan changes", "Add a validator"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn missing_bookmarked_project_does_not_replace_the_active_session() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut tty = terminal::Terminal::start(command(&sandbox), 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("!echo shell-only\r")?;
+    tty.expect(&["shell-only", "Ask anything"])?;
+    tty.send("/bookmark Saved shell\r")?;
+    tty.expect(&["Session bookmarked"])?;
+    tty.send("/resume\r")?;
+    tty.expect(&["Enter resume", "Saved shell"])?;
+    tty.send("\r")?;
+    tty.expect(&["I ran this command", "shell-only"])?;
+    tty.quit().await?;
+
+    let sessions = sandbox.home.join("sessions");
+    let saved = fs::read_dir(&sessions)?.next().unwrap()?.path();
+    let original = fs::read(saved.join("session.json"))?;
+    let moved = sandbox.dir.path().join("moved");
+    fs::rename(&sandbox.project, &moved)?;
+    let mut cmd = command(&sandbox);
+    cmd.current_dir(&moved);
+    let mut tty = terminal::Terminal::start(cmd, 90, 24)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("/bookmarks --all\r")?;
+    tty.expect(&["All bookmarks", "Saved shell"])?;
+    tty.send("\r")?;
+    tty.expect(&["Cannot open session"])?;
+    tty.send("/rename Still here\r")?;
+    tty.expect(&["Renamed to Still here"])?;
+    tty.quit().await?;
+    assert_eq!(fs::read(saved.join("session.json"))?, original);
+    let current = fs::read_dir(sessions)?
+        .map(|e| e.unwrap().path())
+        .find(|path| path != &saved)
+        .unwrap();
+    assert_eq!(
+        read_json(&current.join("session.json"))?["title"],
+        "Still here"
+    );
+    Ok(())
+}

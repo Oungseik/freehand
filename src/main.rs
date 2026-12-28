@@ -107,6 +107,9 @@ enum Command {
         id: Option<String>,
         #[arg(long)]
         all: bool,
+        /// Only list bookmarked conversations, including their notes
+        #[arg(long, conflicts_with = "id")]
+        bookmarked: bool,
         #[arg(long, default_value_t = 30)]
         limit: usize,
         #[arg(short, long)]
@@ -116,6 +119,8 @@ enum Command {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Find sessions containing this text in the current directory
+    Search { query: String },
     /// Inspect recorded model requests or verify their hashes
     Trace {
         id: Option<String>,
@@ -229,7 +234,7 @@ async fn run(args: Cli) -> Result<u8> {
         let row = home
             .list(Some(&cwd))?
             .into_iter()
-            .find(|r| r.meter.turn > 0 || r.title != "(untitled)");
+            .find(freehand_core::Summary::can_resume);
         if row.is_none() {
             eprintln!("No earlier session in this directory; starting a new one.");
         }

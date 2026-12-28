@@ -1215,3 +1215,42 @@ fn kitty_keeps_a_spacing_vowel_with_its_base_at_a_soft_wrap() {
     let text = screen(&mut app, 15, 12);
     assert!(text.contains("မြန်မာစာမင်္ဂလာပါ\n X"), "{text}");
 }
+
+#[test]
+fn session_picker_filters_notes_and_resumes_by_id_even_with_duplicate_titles() {
+    let mut app = demo();
+    app.update(Update::Sessions {
+        title: "Bookmarks",
+        choices: ["Refactor", "Review tests"]
+            .into_iter()
+            .enumerate()
+            .map(|(n, note)| SessionChoice {
+                id: format!("20261228-12000{n}-abc123"),
+                label: "★ Update validation".into(),
+                detail: note.into(),
+            })
+            .collect(),
+    });
+    for width in [38, 90] {
+        let view = screen(&mut app, width, 14);
+        assert!(
+            view.contains("Bookmarks") && view.contains("Review tests"),
+            "{view}"
+        );
+    }
+    let narrow = screen(&mut app, 38, 14);
+    assert!(
+        narrow.contains("120000-abc123") && narrow.contains("120001-abc123"),
+        "{narrow}"
+    );
+    app.paste("TESTS");
+    let view = screen(&mut app, 60, 14);
+    assert!(
+        !view.contains("Refactor") && view.contains("Review tests"),
+        "{view}"
+    );
+    assert_eq!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Submit("/resume 20261228-120001-abc123".into()))
+    );
+}

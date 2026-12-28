@@ -1,9 +1,9 @@
 use crate::{commands, model_catalog};
 use anyhow::{Context, Result, bail, ensure};
 use freehand_core::context::COMMANDS;
-use freehand_core::{Config, Event, Prompt, Record, Run, Session, Status, auth};
+use freehand_core::{Config, Event, Prompt, Record, Run, Session, Status, Summary, auth};
 use freehand_openai::Client;
-use freehand_tui::{Action, Entry, Update, View};
+use freehand_tui::{Action, Entry, SessionChoice, Update, View};
 use serde_json::json;
 use std::{collections::BTreeMap, fs, io::Write, path::Path, time::Duration};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -70,6 +70,26 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         warning: auth::problem(&s.home)?.map(|_| "Type /login to sign in with ChatGPT.".into()),
         trust: (ask && project.trust.is_none()).then(|| project.root.display().to_string()),
     })
+}
+
+fn session_choice(row: Summary, preview: Option<String>, all: bool) -> SessionChoice {
+    let label = if row.bookmark.is_some() {
+        format!("★ {}", row.title)
+    } else {
+        row.title
+    };
+    let mut detail = preview.or(row.bookmark).unwrap_or_default();
+    if all {
+        if !detail.is_empty() {
+            detail.push_str("  ·  ");
+        }
+        detail.push_str(&row.cwd.display().to_string());
+    }
+    SessionChoice {
+        id: row.id,
+        label,
+        detail,
+    }
 }
 
 fn restored(count: usize) -> String {
@@ -203,6 +223,21 @@ impl Controller {
     }
     fn refresh(&self) -> Result<()> {
         self.update(Update::Reset(view(&self.session, false)?));
+        Ok(())
+    }
+    fn switch_session(&mut self, next: Session) -> Result<()> {
+        // A saved project can have moved or been deleted. Never leave the
+        // controller pointing at a different chat than the one on screen.
+        let next_view = view(&next, false).with_context(|| {
+            format!(
+                "Cannot open session {} in {}",
+                next.id,
+                next.config.workdir.display()
+            )
+        })?;
+        self.session = next;
+        self.client.reset();
+        self.update(Update::Reset(next_view));
         Ok(())
     }
     fn picker(&self, command: &str, options: Vec<(String, String)>) {
@@ -446,6 +481,7 @@ impl Controller {
                 "/add-dir PATH  /remove-dir [PATH]  ·  /skill anywhere in a prompt\n",
                 "/model  /effort  /fast  /theme  /login  /logout  /skills  /status  /mcp\n",
                 "/init  /review  /context  /diff [all|PATH]  /undo  /copy [N|code]\n",
+                "/bookmark [NOTE]  /unbookmark  /bookmarks [--all] [TEXT]  /search TEXT\n",
                 "/new  /resume  /rewind  /rename NAME  /fork  /export [PATH]  /quit"
             )),
             "status" | "usage" => self.notice(format!(
@@ -523,36 +559,76 @@ impl Controller {
                 ensure!(path.is_file(), "Send a message to start the transcript");
                 self.update(Update::Edit { path });
             }
+            "bookmark" => {
+                s.set_bookmark(Some(arg))?;
+                self.notice("★ Session bookmarked. Find it in /bookmarks.");
+            }
+            "unbookmark" => {
+                ensure!(arg.is_empty(), "Usage: /unbookmark");
+                s.set_bookmark(None)?;
+                self.notice("Bookmark removed.");
+            }
+            "bookmarks" => {
+                let (first, rest) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+                let all = first == "--all";
+                let query = if all { rest.trim() } else { arg };
+                let rows = s.home.bookmarks((!all).then_some(&cfg.workdir), query)?;
+                if rows.is_empty() {
+                    self.notice(if !query.is_empty() {
+                        "No matching bookmarks."
+                    } else if all {
+                        "No bookmarks yet. Use /bookmark to save a session."
+                    } else {
+                        "No bookmarks here. Use /bookmark to save a session."
+                    });
+                } else {
+                    self.update(Update::Sessions {
+                        title: if all { "All bookmarks" } else { "Bookmarks" },
+                        choices: rows.into_iter().map(|r| session_choice(r, None, all)).collect(),
+                    });
+                }
+            }
+            "search" => {
+                let home = s.home.clone();
+                let cwd = cfg.workdir.clone();
+                let query = arg.to_owned();
+                let results = tokio::task::spawn_blocking(move || home.search(&cwd, &query)).await??;
+                if results.is_empty() {
+                    self.notice("No matching messages in this directory.");
+                } else {
+                    self.update(Update::Sessions {
+                        title: "Search results",
+                        choices: results.into_iter().map(|(r, preview)| session_choice(r, Some(preview), false)).collect(),
+                    });
+                }
+            }
             "resume" if arg.is_empty() => {
-                let choices = s
-                    .home
-                    .list(Some(&cfg.workdir))?
-                    .into_iter()
-                    .filter(|v| v.meter.turn > 0)
-                    .map(|r| (r.id, r.title))
-                    .collect();
-                self.picker("resume", choices);
+                let choices: Vec<_> = s.home.list(Some(&cfg.workdir))?.into_iter()
+                    .filter(Summary::can_resume)
+                    .map(|r| session_choice(r, None, false)).collect();
+                if choices.is_empty() {
+                    self.notice("No sessions here yet.");
+                } else {
+                    self.update(Update::Sessions { title: "Resume", choices });
+                }
             }
             "resume" => {
                 let row = s
                     .home
                     .find(arg)?
                     .context("No single session matches that ID")?;
-                self.session = Session::open(&s.home, &row.id)?;
-                self.client.reset();
-                self.refresh()?;
+                self.switch_session(Session::open(&s.home, &row.id)?)?;
             }
             "new" | "clear" => {
-                self.session = Session::create(&s.home, s.config.clone(), true)?;
-                self.refresh()?;
+                self.switch_session(Session::create(&s.home, s.config.clone(), true)?)?;
             }
             "rename" => {
+                let _guard = s.lock()?;
                 s.rename(arg)?;
                 self.notice(format!("Renamed to {arg}"));
             }
             "fork" | "branch" => {
-                self.session = s.fork()?;
-                self.refresh()?;
+                self.switch_session(s.fork()?)?;
             }
             "export" => {
                 let path = if arg.is_empty() {

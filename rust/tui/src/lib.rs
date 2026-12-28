@@ -71,6 +71,13 @@ pub enum Entry {
 }
 
 #[derive(Debug)]
+pub struct SessionChoice {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Debug)]
 pub enum Update {
     Ask(freehand_core::questions::Questions),
     DiscardTurnQuestions,
@@ -96,6 +103,10 @@ pub enum Update {
     Pick {
         command: String,
         options: Vec<(String, String)>,
+    },
+    Sessions {
+        title: &'static str,
+        choices: Vec<SessionChoice>,
     },
     Confirm {
         title: String,

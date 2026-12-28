@@ -511,9 +511,24 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) ->
     cursor
 }
 
+fn menu_row_height(m: &Menu) -> usize {
+    if matches!(m.kind, Kind::Sessions { .. })
+        && m.options.iter().any(|(_, detail)| !detail.is_empty())
+    {
+        2
+    } else {
+        1
+    }
+}
+
 fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position> {
     let options = m.matches();
-    let room = usize::from(area.height.saturating_sub(1));
+    let height = if area.height >= 3 {
+        menu_row_height(m)
+    } else {
+        1
+    };
+    let room = usize::from(area.height.saturating_sub(1)) / height;
     let start = m
         .selected
         .saturating_sub(room / 2)
@@ -524,12 +539,15 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
         Kind::Files(_) => "Files",
         Kind::Pick(cmd) if cmd == "rewind" => "Rewind to prompt",
         Kind::Pick(cmd) => cmd,
+        Kind::Sessions { title, .. } => title,
         Kind::Confirm { title, .. } => title,
         Kind::Find => "Find in conversation",
         Kind::History => "Input history",
     };
     let hint = if matches!(m.kind, Kind::Confirm { .. }) {
         "↑↓ select   Enter confirm   Esc cancel"
+    } else if matches!(m.kind, Kind::Sessions { .. }) {
+        "↑↓ select   Enter resume   Esc close"
     } else if m.completing() {
         "↑↓ select   Tab complete   Esc close"
     } else {
@@ -555,10 +573,33 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
         .max()
         .unwrap_or(0)
         .min(28);
-    for (i, (_, (name, detail))) in options.into_iter().skip(start).take(room).enumerate() {
+    for (i, (index, (name, detail))) in options.into_iter().skip(start).take(room).enumerate() {
         let active = m.selected == start + i;
         let prompt = if active { "› " } else { "  " };
         let mut line = Line::from(vec![prompt.fg(p.accent), name.replace('\n', " ").into()]);
+        if let Kind::Sessions { ids, .. } = &m.kind {
+            let y = (i * height + 1) as u16;
+            if active {
+                line = line.fg(p.accent).bold();
+            }
+            // Reserve space for the ID even when duplicate titles fill the row.
+            // On narrow terminals keep the time and random suffix when possible.
+            let slot = row(area, y);
+            let id = compact(
+                &ids[index],
+                slot.width.saturating_sub(18).max(7).min(slot.width),
+            );
+            let width = slot.width.saturating_sub(id.width() as u16 + 1);
+            frame.render_widget(line, Rect { width, ..slot });
+            frame.render_widget(Line::from(id).right_aligned().fg(p.dim), slot);
+            if height > 1 {
+                frame.render_widget(
+                    Line::from(format!("  {detail}")).fg(p.dim),
+                    row(area, y + 1),
+                );
+            }
+            continue;
+        }
         if !detail.is_empty()
             && (!matches!(m.kind, Kind::Confirm { .. })
                 || label_width + detail.width() + 5 <= usize::from(area.width))
@@ -736,7 +777,7 @@ impl State {
             .menu
             .as_ref()
             .map_or(if self.shortcuts { shortcuts.len() } else { 0 }, |m| {
-                m.matches().len().clamp(1, 6) + 1
+                (m.matches().len() * menu_row_height(m)).clamp(1, 6) + 1
             });
         let popup_height = (pop as u16).min(area.height.saturating_sub(input_height + 3));
         let [_, body, activity, popup, input, _] = Layout::vertical([

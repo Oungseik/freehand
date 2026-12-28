@@ -1494,3 +1494,96 @@ fn image_append_preserves_the_reasoning_and_tool_prefix() {
     assert_eq!(input[offset]["type"], "function_call_output");
     assert_eq!(input[offset + 1]["content"][1]["type"], "input_image");
 }
+
+#[test]
+fn bookmark_listing_and_message_search_are_scoped_to_the_exact_directory() {
+    let s = Sandbox::new();
+    let nested = s.project.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for (id, cwd, note) in [
+        ("local", &s.project, Some("Pick up here")),
+        ("legacy", &s.project, None),
+        ("other", &nested, Some("Another project")),
+    ] {
+        let path = s.home.join("sessions").join(id);
+        fs::create_dir_all(&path).unwrap();
+        let mut data = json!({"cwd": cwd, "title": id});
+        if let Some(note) = note {
+            data["bookmarked"] = json!(true);
+            data["bookmark_note"] = json!(note);
+        }
+        fs::write(path.join("session.json"), data.to_string()).unwrap();
+        let history = [
+            json!({"type":"tool", "command":"ls", "description":"list", "result":"tool only"}),
+            json!({"type":"user", "text":"use [v2]"}),
+            json!({"type":"assistant", "text":"reply about [v2]"}),
+        ];
+        fs::write(
+            path.join("messages.jsonl"),
+            history.map(|r| r.to_string()).join("\n"),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| String::from_utf8(s.run(args).stdout).unwrap();
+    let local = run(&["sessions", "--bookmarked"]);
+    assert!(local.contains("★ local") && local.contains("Pick up here"));
+    assert!(!local.contains("other") && !local.contains("legacy"));
+    let global = run(&["sessions", "--bookmarked", "--all"]);
+    assert!(global.contains("local") && global.contains("Another project"));
+    assert!(!global.contains("legacy"));
+    let hits = run(&["search", "[V2]"]);
+    assert!(hits.contains("local") && hits.contains("legacy") && !hits.contains("other"));
+    assert_eq!(hits.matches("use [v2]").count(), 2);
+    assert!(!hits.contains("reply"));
+    for query in ["tool only", "Pick up here"] {
+        assert!(run(&["search", query]).contains("No matching messages"));
+    }
+    let nested_hits = s
+        .cmd()
+        .current_dir(nested)
+        .args(["search", "reply"])
+        .output()
+        .unwrap();
+    assert!(nested_hits.status.success());
+    let nested_hits = String::from_utf8(nested_hits.stdout).unwrap();
+    assert!(nested_hits.contains("other") && !nested_hits.contains("local"));
+}
+
+#[test]
+fn search_recovers_missing_logs_but_never_replaces_a_present_log() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![reply("Saved answer")]);
+    s.configure(&url, json!({}));
+    s.run(&["-p", "Original request"]);
+    worker.join().unwrap();
+    let path = fs::read_dir(s.home.join("sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let log = path.join("messages.jsonl");
+    let transcript = path.join("transcript.json");
+    let good = path.join(".state/transcript.last_good.json");
+    let search = |query: &str| String::from_utf8(s.run(&["search", query]).stdout).unwrap();
+    fs::remove_file(&log).unwrap();
+    assert!(search("saved ANSWER").contains("Saved answer"));
+    fs::copy(&transcript, &good).unwrap();
+    let edit = r#"[{"role":"user","content":"unvalidated edit"}]"#;
+    fs::write(&transcript, edit).unwrap();
+    assert!(search("original request").contains("Original request"));
+    assert!(search("unvalidated").contains("No matching messages"));
+    assert!(!log.exists());
+    assert_eq!(fs::read_to_string(&transcript).unwrap(), edit);
+
+    fs::write(&log, "").unwrap();
+    assert!(search("original request").contains("No matching messages"));
+    let text = format!("{} match here", "İ".repeat(40));
+    let line = json!({"type":"assistant", "text":text}).to_string();
+    fs::write(&log, &line).unwrap();
+    assert!(search("MATCH").contains("match here"));
+    for tail in ["{", "{}", r#"{"type":"user"}"#] {
+        fs::write(&log, format!("{line}\n{tail}\n")).unwrap();
+        assert!(search("match here").contains("No matching messages"));
+    }
+}
