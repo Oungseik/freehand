@@ -38,7 +38,7 @@ impl Fingerprint {
         settings: Value,
         reply: &Reply,
     ) -> Option<Baseline> {
-        if reply.incomplete {
+        if reply.incomplete.is_some() {
             return None;
         }
         let id = id.filter(|s| !s.is_empty())?;

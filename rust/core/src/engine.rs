@@ -4,7 +4,7 @@ use crate::{
     trace::Trace, write,
 };
 use anyhow::{Result, ensure};
-use freehand_openai::{Attempt, Call, Client, Progress, RejectedInput, Request};
+use freehand_openai::{Attempt, Call, Client, Incomplete, Progress, RejectedInput, Request};
 use freehand_shell::{BashArgs, Checkpoint, Outcome, Shell, SnapshotSegment, Snapshots};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ pub enum Event {
     Text {
         delta: String,
     },
+    DiscardText,
     Assistant {
         text: String,
     },
@@ -496,6 +497,9 @@ impl Session {
         let mut last_update = Instant::now();
         let mut refresh = false;
         let mut repaired = false;
+        // An input rejection and a cutoff while generating share one recovery
+        // budget, even across successful tool rounds in this submission.
+        let mut recovered_overflow = false;
         let mut just_saved = false;
         loop {
             if run.cancel.is_cancelled() {
@@ -550,6 +554,8 @@ impl Session {
                     recorder(trace, self.meter.turn),
                 ) => Some(reply),
             };
+            let summarized = self.meter.pending_compaction.is_some();
+            let can_recover = !summarized && !recovered_overflow;
             let reply = match response {
                 None => {
                     if !partial.is_empty() {
@@ -570,10 +576,14 @@ impl Session {
                     continue;
                 }
                 Some(Err(e)) if compaction::overflow(&e) => {
-                    if self.meter.pending_compaction.is_some() {
+                    if !partial.is_empty() {
+                        (run.emit)(Event::DiscardText);
+                    }
+                    if summarized {
                         self.restore_compaction()?;
                         self.save()?;
-                    } else if self.compact(true, &access, run, trace).await? {
+                    } else if can_recover && self.compact(true, &access, run, trace).await? {
+                        recovered_overflow = true;
                         continue;
                     }
                     if run.cancel.is_cancelled() {
@@ -585,8 +595,7 @@ impl Session {
                     ));
                 }
                 Some(Err(e))
-                    if self.meter.pending_compaction.is_some()
-                        && (e.rejects_input() || e.rejected_input().is_some()) =>
+                    if summarized && (e.rejects_input() || e.rejected_input().is_some()) =>
                 {
                     self.restore_compaction()?;
                     self.save()?;
@@ -622,15 +631,35 @@ impl Session {
             };
             refresh = false;
             repaired = false;
-            let accepted_rewrite =
-                self.meter.transcript_edit_pending || self.meter.pending_compaction.is_some();
+            let accepted_rewrite = self.meter.transcript_edit_pending || summarized;
             self.accept_context();
             self.meter.account(reply.usage);
             compaction::checkpoint(self, &prompt);
             (run.emit)(Event::Meter {
                 display: self.meter.display(&self.config),
             });
-            if reply.calls.is_empty() && reply.text.trim().is_empty() && !reply.incomplete {
+            if reply.incomplete == Some(Incomplete::ContextExhausted) {
+                // The service accepted the input, unlike a rejected request. Keep it
+                // (even a summary) and its usage, but never commit a partial answer.
+                if !partial.is_empty() {
+                    (run.emit)(Event::DiscardText);
+                }
+                self.merge_edit(vec![], &reply.removed_reasoning, Some(run), trace)?;
+                self.save()?;
+                if can_recover && self.compact(true, &access, run, trace).await? {
+                    recovered_overflow = true;
+                    continue;
+                }
+                if run.cancel.is_cancelled() {
+                    return Ok(stopped());
+                }
+                return Ok((
+                    Status::ContextFull,
+                    "The model ran out of context before finishing its reply. Start a new conversation or shorten the history.".into(),
+                ));
+            }
+            if reply.calls.is_empty() && reply.text.trim().is_empty() && reply.incomplete.is_none()
+            {
                 self.prune_reasoning(&reply.removed_reasoning)?;
                 empty += 1;
                 self.save()?;
@@ -675,7 +704,7 @@ impl Session {
                 }
             }
             self.merge_edit(tail, &reply.removed_reasoning, Some(run), trace)?;
-            if reply.incomplete {
+            if reply.incomplete.is_some() {
                 self.note("[harness] the model response was cut off");
             }
             if self.config.option("status_line") != false {
@@ -690,7 +719,7 @@ impl Session {
             if run.cancel.is_cancelled() {
                 return Ok(stopped());
             }
-            if reply.calls.is_empty() && !reply.incomplete {
+            if reply.calls.is_empty() && reply.incomplete.is_none() {
                 if run.incoming.as_ref().is_some_and(|r| !r.is_empty()) {
                     continue;
                 }
@@ -825,7 +854,8 @@ impl Session {
             self.meter.account(reply.usage);
             self.meter.last_context_tokens = context;
             self.save_meta()?;
-            if reply.incomplete || !reply.calls.is_empty() || reply.text.trim().is_empty() {
+            if reply.incomplete.is_some() || !reply.calls.is_empty() || reply.text.trim().is_empty()
+            {
                 (run.emit)(Event::CompactionFailed {
                     error: "the summary was empty, incomplete or contained tool calls".into(),
                 });

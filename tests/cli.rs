@@ -99,14 +99,23 @@ fn server(replies: Vec<(u16, Value)>) -> (String, JoinHandle<Vec<Value>>) {
             }
             requests.push(frame);
             if status == 0 {
-                for event in body.as_array().unwrap() {
+                let events = body.as_array().unwrap();
+                for event in events {
                     socket
                         .as_mut()
                         .unwrap()
                         .send(Message::text(event.to_string()))
                         .unwrap();
                 }
-                socket = None;
+                // A terminal incomplete event ends the response, not the connection.
+                if events
+                    .last()
+                    .is_some_and(|e| e["type"] == "response.incomplete")
+                {
+                    previous = None;
+                } else {
+                    socket = None;
+                }
                 continue;
             }
             let msg = if status == 200 {
@@ -597,6 +606,253 @@ fn configuration_failure_leaves_an_edit_pending_across_resume() {
             .unwrap()
             .starts_with("recorded")
     );
+}
+
+fn exhausted() -> (u16, Value) {
+    (
+        0,
+        json!([
+            {"type":"response.output_text.delta","delta":"discard-this-text"},
+            {"type":"response.incomplete","response":{
+                "id":"cut", "incomplete_details":{"reason":"model_context_window_exceeded"},
+                "usage":{"input_tokens":400,"output_tokens":22,"input_tokens_details":{"cached_tokens":200}},
+                "output":[reply("discard-this-text").1["output"][0],
+                    {"type":"reasoning","id":"partial","encrypted_content":"discard-this-reasoning"},
+                    bash("touch discard-this-file").1["output"][0]]
+            }}
+        ]),
+    )
+}
+
+#[test]
+fn exhausted_context_without_a_summary_preserves_completed_work_on_resume() {
+    let s = Sandbox::new();
+    let mut first = bash("echo completed >> runs");
+    for id in ["keep", "drop"] {
+        first.1["output"].as_array_mut().unwrap().insert(
+            0,
+            json!({"type":"reasoning","id":id,"encrypted_content":id}),
+        );
+    }
+    let mut cut = exhausted();
+    cut.1[1]["response"]["input_transformations"] =
+        json!([{"type":"reasoning","action":"removed","id":"drop"}]);
+    let (url, worker) = server(vec![first, cut, reply("resumed")]);
+    s.configure(
+        &url,
+        json!({"max_turns":2,"unbounded_connection_retries":false}),
+    );
+    let out = s
+        .cmd()
+        .args(["-p", "initial task", "--json"])
+        .output()
+        .unwrap();
+    let events = json_lines(&out);
+    let result = events.last().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(result["status"], "context_full");
+    assert_eq!(
+        result["usage"],
+        json!({"model_calls":2,"tool_calls":1,"input_tokens":400,"cached_tokens":200,"output_tokens":22})
+    );
+    assert!(
+        events
+            .windows(2)
+            .any(|pair| pair[0]["type"] == "text" && pair[1]["type"] == "discard_text")
+    );
+    let dir = PathBuf::from(events[0]["path"].as_str().unwrap());
+    for file in [
+        "messages.jsonl",
+        "transcript.json",
+        ".state/transcript.last_good.json",
+    ] {
+        assert!(
+            !fs::read_to_string(dir.join(file))
+                .unwrap()
+                .contains("discard-this")
+        );
+    }
+    s.run(&["-c", "-p", "continue work"]);
+    let requests = worker.join().unwrap();
+    let input = requests[2]["input"].as_array().unwrap();
+    assert!(
+        input
+            .iter()
+            .any(|item| item["type"] == "function_call_output")
+    );
+    assert!(input.iter().any(|item| item["encrypted_content"] == "keep"));
+    assert!(!input.iter().any(|item| item["encrypted_content"] == "drop"));
+    assert!(!requests[2].to_string().contains("discard-this"));
+    assert_eq!(
+        fs::read_to_string(s.project.join("runs")).unwrap(),
+        "completed\n"
+    );
+    assert!(!s.project.join("discard-this-file").exists());
+}
+
+#[test]
+fn exhausted_context_recovers_once_and_rolls_back_only_rejected_input() {
+    let failed = (
+        0,
+        json!([
+            {"type":"response.output_text.delta","delta":"discard-this-text"},
+            {"type":"response.failed","response":{"error":{"code":"context_length_exceeded"}}}
+        ]),
+    );
+    for (next, status, rejected, discards) in [
+        (reply("finished"), "replied", false, 1),
+        (exhausted(), "context_full", false, 2),
+        (failed, "context_full", true, 2),
+        (
+            (400, json!({"error":{"code":"context_length_exceeded"}})),
+            "context_full",
+            true,
+            1,
+        ),
+    ] {
+        let s = Sandbox::new();
+        let (url, worker) = server(vec![
+            reply("earlier answer"),
+            exhausted(),
+            reply("checkpoint"),
+            next,
+        ]);
+        s.configure(&url, json!({
+            "max_turns":2, "unbounded_connection_retries":false, "compaction":{"keep_recent_tokens":0}
+        }));
+        s.run(&["-p", &"prior task ".repeat(70)]);
+        let out = s
+            .cmd()
+            .args(["-c", "-p", "latest instruction", "--json"])
+            .output()
+            .unwrap();
+        let events = json_lines(&out);
+        let result = events.last().unwrap();
+        let requests = worker.join().unwrap();
+        assert_eq!(result["status"], status);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "discard_text")
+                .count(),
+            discards
+        );
+        assert_eq!(result["usage"]["tool_calls"], 0);
+        assert_eq!(result["usage"]["model_calls"], if rejected { 3 } else { 4 });
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "compaction_start")
+                .count(),
+            1
+        );
+        assert!(requests[2]["input"].to_string().contains("earlier answer"));
+        assert!(requests[3]["input"].to_string().contains("<summary>"));
+        for request in &requests[2..] {
+            assert!(request.get("previous_response_id").is_none());
+            assert!(!request.to_string().contains("discard-this"));
+        }
+        let dir = PathBuf::from(events[0]["path"].as_str().unwrap());
+        let transcript = fs::read_to_string(dir.join("transcript.json")).unwrap();
+        assert_eq!(transcript.contains("earlier answer"), rejected);
+        assert_eq!(transcript.contains("<summary>"), !rejected);
+        assert_eq!(transcript.matches("latest instruction").count(), 1);
+        assert!(!transcript.contains("discard-this"));
+        assert!(!s.project.join("discard-this-file").exists());
+    }
+}
+
+#[test]
+fn exhausted_context_shares_one_recovery_attempt_with_rejected_requests() {
+    let overflow = || (400, json!({"error":{"code":"context_length_exceeded"}}));
+    for (first, last, calls) in [
+        (exhausted(), exhausted(), 5),
+        (exhausted(), overflow(), 4),
+        (overflow(), exhausted(), 4),
+        (overflow(), overflow(), 3),
+    ] {
+        let s = Sandbox::new();
+        let (url, worker) = server(vec![
+            reply("earlier answer"),
+            first,
+            reply("checkpoint"),
+            bash("printf complete"),
+            last,
+        ]);
+        s.configure(&url, json!({
+            "max_turns":3, "unbounded_connection_retries":false, "compaction":{"keep_recent_tokens":0}
+        }));
+        s.run(&["-p", &"prior task ".repeat(70)]);
+        // The successful tool round has accepted the summary and created a fresh
+        // compaction boundary. The same submission still gets only one recovery.
+        let out = s
+            .cmd()
+            .args(["-c", "-p", &"new task ".repeat(70), "--json"])
+            .output()
+            .unwrap();
+        let events = json_lines(&out);
+        assert_eq!(worker.join().unwrap().len(), 5);
+        let result = events.last().unwrap();
+        assert_eq!(result["status"], "context_full");
+        assert_eq!(result["usage"]["tool_calls"], 1);
+        assert_eq!(result["usage"]["model_calls"], calls);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "compaction_start")
+                .count(),
+            1,
+            "one recovery even when a tool separates exhaustion and overflow"
+        );
+    }
+}
+
+#[test]
+fn exhausted_context_during_summary_keeps_prior_history_and_charges_usage() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![reply("earlier answer"), exhausted(), exhausted()]);
+    s.configure(
+        &url,
+        json!({"unbounded_connection_retries":false,"compaction":{"keep_recent_tokens":0}}),
+    );
+    s.run(&["-p", &"prior task ".repeat(70)]);
+    let out = s
+        .cmd()
+        .args(["-c", "-p", "latest instruction", "--json"])
+        .output()
+        .unwrap();
+    let events = json_lines(&out);
+    let requests = worker.join().unwrap();
+    assert_eq!(requests[2]["tools"], json!([]));
+    let result = events.last().unwrap();
+    assert_eq!(result["status"], "context_full");
+    assert_eq!(result["usage"]["output_tokens"], 11 + 22 + 22);
+    assert_eq!(result["usage"]["model_calls"], 3);
+    assert_eq!(result["usage"]["tool_calls"], 0);
+    assert!(events.iter().any(|e| e["type"] == "compaction_failed"));
+    assert_eq!(events.iter().filter(|e| e["type"] == "text").count(), 1);
+    let dir = PathBuf::from(events[0]["path"].as_str().unwrap());
+    let saved = freehand_core::read_json(&dir.join("transcript.json")).unwrap();
+    assert_eq!(saved["items"], requests[1]["input"]);
+}
+
+#[test]
+fn output_limit_still_continues_with_the_partial_answer() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![
+        (
+            0,
+            json!([{"type":"response.incomplete","response":{
+                "incomplete_details":{"reason":"max_output_tokens"}, "output":reply("first part").1["output"]
+            }}]),
+        ),
+        reply("last part"),
+    ]);
+    s.configure(&url, json!({"unbounded_connection_retries":false}));
+    let events = json_lines(&s.run(&["-p", "write", "--json"]));
+    let requests = worker.join().unwrap();
+    assert!(requests[1]["input"].to_string().contains("first part"));
+    assert_eq!(events.last().unwrap()["summary"], "last part");
 }
 
 #[test]

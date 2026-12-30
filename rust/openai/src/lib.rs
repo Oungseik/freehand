@@ -117,6 +117,12 @@ pub struct Usage {
     pub output_tokens: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Incomplete {
+    ContextExhausted,
+    Other,
+}
+
 #[derive(Debug, Default)]
 pub struct Reply {
     /// IDs of reasoning in the request that the service discarded.
@@ -125,7 +131,7 @@ pub struct Reply {
     pub text: String,
     pub calls: Vec<Call>,
     pub usage: Usage,
-    pub incomplete: bool,
+    pub incomplete: Option<Incomplete>,
 }
 
 #[cfg(test)]

@@ -405,6 +405,14 @@ Proactive summaries are off by default. Set `compaction.enabled` within a `compa
 object to enable them. At the context limit the agent can still request a recovery
 summary. The original items are archived under the session's `log/outputs` directory.
 
+If the model fills its context window while replying, Freehand discards that partial
+reply and its tool calls. It keeps completed work and counts the reported usage.
+When earlier history can be shortened, Freehand tries one recovery summary per
+submission. If recovery is unavailable or the window fills again, it stops with
+`context_full`. An ordinary output-token limit still allows continuation.
+In `--json` mode, `discard_text` tells readers to clear provisional `text` events
+from the current request only.
+
 - Personal instructions live in `$FREEHAND_HOME/AGENTS.md`. Trusted projects also load
   `AGENTS.md` or `CLAUDE.md` along the path from the Git root to the working directory.
 - Place personal skills in `~/.agents/skills/NAME/SKILL.md`. A trusted project can

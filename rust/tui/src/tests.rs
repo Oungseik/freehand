@@ -353,6 +353,20 @@ fn fuzzy_directory_mentions_open_their_nonignored_children() {
 }
 
 #[test]
+fn discarded_text_clears_only_the_provisional_reply() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::Assistant("Prior answer".into())));
+    app.update(Update::Busy(true));
+    app.update(Update::Delta("Cut off".into()));
+    assert!(screen(&mut app, 72, 18).contains("Cut off"));
+    app.update(Update::DiscardText);
+    app.update(Update::Delta("Replacement".into()));
+    let visible = screen(&mut app, 72, 18);
+    assert!(visible.contains("Prior answer") && visible.contains("Replacement"));
+    assert!(!visible.contains("Cut off"));
+}
+
+#[test]
 fn tool_state_stream_interrupt_and_finish() {
     let mut app = demo();
     app.update(Update::Append(Entry::User {

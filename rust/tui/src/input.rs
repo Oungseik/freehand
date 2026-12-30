@@ -317,6 +317,7 @@ impl State {
                 }
                 self.reconnect = Some((Instant::now(), wait, attempt));
             }
+            Update::DiscardText => self.stream.clear(),
             Update::Delta(text) => {
                 self.reconnect = None;
                 self.stream.push_str(&text);

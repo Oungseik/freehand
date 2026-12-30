@@ -1,5 +1,11 @@
 # Freehand for Linux changelog
 
+## Unreleased
+
+- When a reply fills the context window, discard partial text and tool calls
+  instead of replaying them. Try one recovery summary when possible, otherwise
+  stop with `context_full`. A `discard_text` event clears provisional `--json` text.
+
 ## 0.2.0
 
 ### Terminal

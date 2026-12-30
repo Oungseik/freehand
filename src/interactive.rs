@@ -153,6 +153,7 @@ fn event(tx: &UnboundedSender<Update>, e: Event) {
         )),
         Event::ModelCall { .. } => return,
         Event::Text { delta } => Update::Delta(delta),
+        Event::DiscardText => Update::DiscardText,
         Event::Assistant { text } => Update::Append(Entry::Assistant(text)),
         Event::ToolStart { args, output, .. } => Update::ToolStart {
             command: args["command"].as_str().unwrap_or("").into(),

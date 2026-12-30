@@ -136,6 +136,40 @@ fn indexed_output_is_ordered_and_requires_a_terminal_event() {
 }
 
 #[test]
+fn exhausted_context_discards_even_buffered_items_before_output_validation() {
+    // Missing output and a call without an ID would normally be stream errors.
+    let call = json!({"type":"function_call","name":"request_user_input"});
+    for (reason, buffered) in [
+        ("model_context_window_exceeded", Some(call)),
+        ("context_window_exceeded", Some(output("partial"))),
+        ("context_length_exceeded", None),
+    ] {
+        let mut stream = Stream::default();
+        let mut push = |event: Value| {
+            stream
+                .push(event.to_string().as_bytes(), &mut |_| {})
+                .unwrap()
+        };
+        if let Some(item) = buffered {
+            let event = json!({"type":"response.output_item.done","output_index":0,"item":item});
+            assert!(push(event).is_none());
+        }
+        let (id, reply) = push(json!({"type":"response.incomplete","response":{
+            "id":"cut", "incomplete_details":{"reason":reason}, "usage":{"output_tokens":17},
+            "input_transformations":[{"type":"reasoning","action":"removed","id":"old"}]
+        }}))
+        .unwrap();
+        assert_eq!(reply.incomplete, Some(Incomplete::ContextExhausted));
+        assert_eq!(reply.usage.output_tokens, 17);
+        assert_eq!(reply.removed_reasoning, ["old"]);
+        assert!(reply.items.is_empty() && reply.calls.is_empty() && reply.text.is_empty());
+        let (_, input) =
+            request(&api(), &Access::chatgpt("secret".into()), &[]).body(&json!({}), None);
+        assert!(input.unwrap().completed(id, json!({}), &reply).is_none());
+    }
+}
+
+#[test]
 fn incomplete_call_is_never_executable_or_a_continuation() {
     let data = json!({"type":"response.incomplete","response":{"id":"cut","output":[
         {"type":"function_call","call_id":"a","name":"bash","arguments":"{}"}]}});
@@ -143,7 +177,8 @@ fn incomplete_call_is_never_executable_or_a_continuation() {
         .push(data.to_string().as_bytes(), &mut |_| {})
         .unwrap()
         .unwrap();
-    assert!(reply.incomplete && reply.calls[0].invalid.is_some());
+    assert_eq!(reply.incomplete, Some(Incomplete::Other));
+    assert!(reply.calls[0].invalid.is_some());
     let (_, input) = request(&api(), &Access::chatgpt("secret".into()), &[]).body(&json!({}), None);
     assert!(input.unwrap().completed(id, json!({}), &reply).is_none());
 }

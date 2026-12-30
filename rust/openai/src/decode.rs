@@ -1,8 +1,24 @@
-use crate::{Call, Error, Reply, Usage};
+use crate::{Call, Error, Incomplete, Reply, Usage};
 use serde_json::{Value, json};
 
 impl Reply {
     pub(crate) fn decode(mut data: Value) -> Result<Self, Error> {
+        let incomplete = match data["status"].as_str() {
+            Some("completed") => None,
+            Some("incomplete") => Some(match data["incomplete_details"]["reason"].as_str() {
+                Some(
+                    "model_context_window_exceeded"
+                    | "context_window_exceeded"
+                    | "context_length_exceeded",
+                ) => Incomplete::ContextExhausted,
+                _ => Incomplete::Other,
+            }),
+            _ => {
+                return Err(Error::Interrupted(
+                    "missing completed or incomplete response",
+                ));
+            }
+        };
         let usage = &data["usage"];
         let removed_reasoning = data["input_transformations"]
             .as_array()
@@ -17,6 +33,7 @@ impl Reply {
             })
             .collect();
         let mut reply = Self {
+            incomplete,
             removed_reasoning,
             usage: Usage {
                 input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
@@ -27,19 +44,15 @@ impl Reply {
             },
             ..Self::default()
         };
-        reply.responses(&mut data)?;
+        // An exhausted window leaves no usable output. Even a call ID or the
+        // entire output array can be missing; still return usage and removals.
+        if incomplete != Some(Incomplete::ContextExhausted) {
+            reply.decode_output(&mut data)?;
+        }
         Ok(reply)
     }
-    fn responses(&mut self, data: &mut Value) -> Result<(), Error> {
-        self.incomplete = match data["status"].as_str() {
-            Some("completed") => false,
-            Some("incomplete") => true,
-            _ => {
-                return Err(Error::Interrupted(
-                    "missing completed or incomplete response",
-                ));
-            }
-        };
+
+    fn decode_output(&mut self, data: &mut Value) -> Result<(), Error> {
         let output = data
             .get_mut("output")
             .and_then(Value::as_array_mut)
@@ -89,7 +102,7 @@ impl Reply {
                 Value::Null => "{}".to_owned(),
                 other => other.to_string(),
             },
-            invalid: self.incomplete.then(|| {
+            invalid: self.incomplete.is_some().then(|| {
                 "the response was cut off before this call was complete; it was not run".to_owned()
             }),
         });
