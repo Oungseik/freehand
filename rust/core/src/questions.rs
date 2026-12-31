@@ -97,7 +97,36 @@ struct Group {
 
 // Shared by the two branches of the controller's select. Never lock across an await.
 #[derive(Default)]
-pub struct Pending(Mutex<Vec<Group>>);
+pub struct Pending(Mutex<Requests>);
+
+#[derive(Default)]
+struct Requests {
+    groups: Vec<Group>,
+    // Only the controller can reopen these, once delivery can no longer race it.
+    unsent: Vec<Reply>,
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub form: Questions,
+    pub answers: Option<Vec<Answer>>,
+}
+
+// Preserve how an answer was entered: typed text may equal a numbered option.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    Choice(usize),
+    Text(String),
+}
+
+impl Answer {
+    pub fn value<'a>(&'a self, question: &'a Question) -> &'a str {
+        match self {
+            Self::Choice(i) => question.options.get(*i).map_or("", |s| s.trim()),
+            Self::Text(s) => s.trim(),
+        }
+    }
+}
 
 pub(crate) struct Prepared {
     existing: bool,
@@ -109,7 +138,7 @@ impl Pending {
     pub(crate) fn prepare(&self, args: Value) -> Result<Prepared, String> {
         let request = Request::parse(args).map_err(|e| format!("request_user_input: {e}"))?;
         let existing = matches!(request, Request::Existing { .. });
-        let mut groups = self.0.lock().unwrap();
+        let Requests { groups, unsent } = &mut *self.0.lock().unwrap();
         let group = match request {
             Request::Existing { request_id, .. } => {
                 let Some(group) = groups.iter_mut().find(|g| g.form.id == request_id) else {
@@ -126,6 +155,15 @@ impl Pending {
             } => {
                 let overlaps =
                     |p: &Question| questions.iter().any(|q| q.title.trim() == p.title.trim());
+                // A model call can finish with a new ask while the user's reply
+                // is queued for the very next call. Do not ask for it twice.
+                if let Some(r) = unsent
+                    .iter()
+                    .find(|r| r.form.questions.iter().any(overlaps))
+                {
+                    return Err(json!({"status":"not_pending", "request_id":r.form.id,
+                        "message":"A reply to this question is queued. Check for it before asking again."}).to_string());
+                }
                 if !groups.is_empty()
                     && (!append || groups.iter().any(|g| g.form.questions.iter().any(overlaps)))
                 {
@@ -162,7 +200,7 @@ impl Pending {
     }
 
     pub fn finish_turn(&mut self, success: bool) {
-        self.0.get_mut().unwrap().retain_mut(|g| {
+        self.0.get_mut().unwrap().groups.retain_mut(|g| {
             if !success && !g.prior {
                 return false;
             }
@@ -172,18 +210,22 @@ impl Pending {
         });
     }
 
-    pub fn respond(&self, id: &str, answers: Option<Vec<String>>) -> Option<Prompt> {
-        let mut groups = self.0.lock().unwrap();
+    pub fn respond(&self, id: &str, answers: Option<Vec<Answer>>) -> Option<Prompt> {
+        let Requests { groups, unsent } = &mut *self.0.lock().unwrap();
         let index = groups.iter().position(|g| g.form.id == id)?;
         let Group { form, reply, .. } = groups.remove(index);
-        drop(groups);
         let mut result = json!({"request_id":form.id, "status":"skipped"});
         let mut text = format!("Reply to {}:", form.id);
-        if let Some(answers) = answers
-            .filter(|a| a.len() == form.questions.len() && a.iter().all(|s| !s.trim().is_empty()))
-        {
+        let answers = answers.filter(|a| {
+            a.len() == form.questions.len()
+                && a.iter()
+                    .zip(&*form.questions)
+                    .all(|(a, q)| !a.value(q).is_empty())
+        });
+        if let Some(answers) = &answers {
             let mut pairs = Vec::new();
             for (question, answer) in form.questions.iter().zip(answers) {
+                let answer = answer.value(question);
                 text.push_str(&format!("\n{}\n{answer}", question.title));
                 pairs.push(json!({"question":question.title, "answer":answer}));
             }
@@ -197,12 +239,32 @@ impl Pending {
         {
             return None;
         }
-        // If cancellation closed the receiver, keep the answer as unsent input.
+        let id = form.id.clone();
+        unsent.push(Reply { form, answers });
         Some(Prompt {
             text,
             literal: true,
+            reply_id: Some(id),
             ..Default::default()
         })
+    }
+
+    pub(crate) fn delivered(&self, id: &str) {
+        self.0.lock().unwrap().unsent.retain(|r| r.form.id != id);
+    }
+
+    pub fn reopen_unsent(&mut self) -> Vec<Reply> {
+        let Requests { groups, unsent } = self.0.get_mut().unwrap();
+        let mut replies = std::mem::take(unsent);
+        for reply in &mut replies {
+            reply.form.blocking = false;
+            groups.push(Group {
+                form: reply.form.clone(),
+                reply: None,
+                prior: true,
+            });
+        }
+        replies
     }
 }
 
@@ -270,6 +332,40 @@ pub fn receipt(description: &str, result: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unrecorded_replies_reopen_in_order_and_without_a_waiter() {
+        let mut pending = Pending::default();
+        let mut ids = vec![];
+        for title in ["First?", "Second?", "Third?"] {
+            let request = pending
+                .prepare(json!({"append":true, "questions":[{"title":title}]}))
+                .unwrap();
+            ids.push(request.form.id);
+        }
+        for (i, id) in ids.iter().enumerate() {
+            let answer = (i != 0).then(|| vec![Answer::Text(format!("answer {i}"))]);
+            let prompt = pending.respond(id, answer).unwrap();
+            assert_eq!(prompt.reply_id.as_ref(), Some(id));
+        }
+        pending.delivered(&ids[1]);
+        pending.finish_turn(false);
+        let replies = pending.reopen_unsent();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0].form.id, ids[0]);
+        assert!(replies[0].answers.is_none());
+        assert_eq!(replies[1].form.id, ids[2]);
+        assert_eq!(
+            replies[1].answers.as_ref().unwrap(),
+            &[Answer::Text("answer 2".into())]
+        );
+        assert!(pending.reopen_unsent().is_empty());
+        pending.finish_turn(false);
+        for (i, id) in ids.iter().enumerate() {
+            let wait = pending.prepare(json!({"wait":true, "request_id":id}));
+            assert_eq!(wait.is_ok(), i != 1);
+        }
+    }
 
     #[test]
     fn new_questions_and_waits_are_mutually_exclusive() {

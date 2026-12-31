@@ -1210,6 +1210,8 @@ async fn pending_questions_reuse_the_original_draft_and_deliver_once() -> Result
     socket.wait_for("wait", id).await?;
     tty.expect(&["Waiting for you", "Name?", "rep"])?;
     tty.send("ort.csv\r")?;
+    tty.expect(&["Review answers", "Waiting for you", "CSV", "report.csv"])?;
+    tty.send("\r")?;
     let request = socket.request().await?;
     let result = question_result(&request)?;
     assert_eq!(result["status"], "answered");
@@ -1259,6 +1261,29 @@ async fn early_question_reply_is_only_a_literal_message() -> Result<()> {
         reply["content"][0]["text"],
         format!("Reply to {}:\nDestination?\n/output", id.as_str().unwrap())
     );
+    socket.answer("Received").await?;
+    tty.expect(&["Received", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn queued_question_reply_cannot_be_asked_again_before_delivery() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    let questions = json!([{"title":"Which folder?"}]);
+    socket.ask("first", false, questions.clone()).await?;
+    let id = question_result(&socket.request().await?)?["request_id"].clone();
+    tty.expect(&["F2", "Which folder?"])?;
+    tty.send("\x1bOQlocal\r")?;
+    tty.expect(&["Queued for the next model call"])?;
+    socket.ask("duplicate", false, questions).await?;
+    let request = socket.request().await?;
+    let result = question_result(&request)?;
+    assert_eq!(result["status"], "not_pending");
+    assert_eq!(result["request_id"], id);
+    assert_eq!(request["input"].to_string().matches("Reply to ").count(), 1);
     socket.answer("Received").await?;
     tty.expect(&["Received", "Ask anything"])?;
     tty.quit().await
@@ -1374,9 +1399,15 @@ async fn questions_return_once_without_displacing_a_draft() -> Result<()> {
     tty.send("Not\x1b")?;
     tty.expect(&["Unsent draft", "Name?"])?;
     tty.send("\x1bOQes\r")?;
+    tty.expect(&["Review answers", "Cloud", "Notes", "Enter send"])?;
+    tty.send("1")?;
+    tty.expect(&["Storage?", "1. Local", "2. Cloud"])?;
+    tty.send("1\t")?;
+    tty.expect(&["Review answers", "Local", "Notes"])?;
+    tty.send("\r")?;
     let answers = socket.request().await?;
     let receipt = question_result(&answers)?;
-    assert_eq!(receipt["answers"][0]["answer"], "Cloud");
+    assert_eq!(receipt["answers"][0]["answer"], "Local");
     assert_eq!(receipt["answers"][1]["answer"], "Notes");
     socket.ask("later", false, questions.clone()).await?;
     let pending = socket.request().await?;
@@ -1515,17 +1546,20 @@ async fn interrupted_question_reply_stays_literal_on_retry_and_recall() -> Resul
     socket
         .ask("permission", false, json!([{"title":"Can I use /alpha?"}]))
         .await?;
-    socket.request().await?;
+    let id = question_result(&socket.request().await?)?["request_id"].clone();
     tty.expect(&["F2", "Can I use /alpha?"])?;
     tty.send("\x1bOQno\r")?;
     tty.expect(&["Queued for the next model call"])?;
     tty.send("\x1b")?;
     tty.expect(&[
         "interrupted by the user",
-        "Restored unsent message",
-        "› Reply to",
+        "Reply not sent",
+        "Ask anything",
+        "F2",
     ])?;
-    tty.send("\r")?;
+    tty.send("\x1bOQ")?;
+    tty.expect(&["Can I use /alpha?", "› no"])?;
+    tty.send(" thanks\r")?;
     let mut socket = Responses::connect(&issuer).await?;
     for (keys, response) in [
         ("", "Retried"),
@@ -1542,10 +1576,154 @@ async fn interrupted_question_reply_stays_literal_on_retry_and_recall() -> Resul
             .find(|v| v["role"] == "user")
             .unwrap();
         let text = user["content"][0]["text"].as_str().unwrap();
-        assert!(text.ends_with("Can I use /alpha?\nno"), "{text}");
+        assert_eq!(
+            text,
+            format!(
+                "Reply to {}:\nCan I use /alpha?\nno thanks",
+                id.as_str().unwrap()
+            )
+        );
         socket.answer(response).await?;
         tty.expect(&[response, "Ask anything"])?;
     }
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn interrupted_question_review_can_be_edited_and_promoted_without_sending_twice() -> Result<()>
+{
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask(
+            "export",
+            false,
+            json!([
+                {"title":"Format?", "options":["CSV", "JSON"]}, {"title":"Rows?"}
+            ]),
+        )
+        .await?;
+    let id = question_result(&socket.request().await?)?["request_id"].clone();
+    tty.expect(&["F2", "Format?"])?;
+    tty.send("Continue later\x1bOQ2123\r")?;
+    tty.expect(&["Review answers", "JSON", "123"])?;
+    tty.send("\r")?;
+    tty.expect(&["Queued for the next model call", "Continue later"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["Reply not sent", "F2", "Continue later"])?;
+    tty.send("\x1bOQ")?;
+    tty.expect(&["Review answers", "JSON", "123"])?;
+    tty.send("1")?;
+    tty.expect(&["Format?", "2. JSON ✓"])?;
+    tty.send("1\t\x1b")?;
+    tty.expect(&["Continue later", "F2", "Review answers"])?;
+    tty.send("\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let request = socket.request().await?;
+    assert!(!request["input"].to_string().contains("Reply to "));
+    socket.wait_for("wait", &id).await?;
+    tty.expect(&["Waiting · Review answers"])?;
+    tty.send("\x1bOQ\r")?;
+    let result = question_result(&socket.request().await?)?;
+    assert_eq!(result["request_id"], id);
+    assert_eq!(
+        result["answers"],
+        json!([
+            {"question":"Format?","answer":"CSV"}, {"question":"Rows?","answer":"123"}
+        ])
+    );
+    socket.answer("Export complete").await?;
+    tty.expect(&["Export complete", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn rejected_question_submission_reopens_but_a_recorded_reply_does_not() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask("query", false, json!([{"title":"Which folder?"}]))
+        .await?;
+    socket.request().await?;
+    socket.answer("Ready for folder").await?;
+    tty.expect(&["Ready for folder", "F2", "Ask anything"])?;
+    let path = fs::read_dir(sandbox.home.join("sessions"))?
+        .next()
+        .unwrap()?
+        .path();
+    let lock = fs::File::open(path.join(".state/session.lock"))?;
+    lock.lock()?;
+    tty.send("keep draft\x1bOQlocal\r")?;
+    tty.expect(&["Session busy", "Reply not sent", "keep draft", "F2"])?;
+    drop(lock);
+    tty.send("\x1bOQ")?;
+    tty.expect(&["Which folder?", "› local"])?;
+    tty.send("\r")?;
+    let request = socket.request().await?;
+    assert_eq!(request["input"].to_string().matches("Reply to ").count(), 1);
+    tty.send("\x1b")?;
+    tty.expect(&["interrupted by the user", "keep draft"])?;
+    tty.send("\x1bOQ!")?;
+    tty.expect(&["› keep draft!"])?;
+    tty.send("\x15")?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn failed_transcript_save_keeps_the_question_editable() -> Result<()> {
+    // Root bypasses the directory permissions used to inject the failure.
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask(
+            "where",
+            false,
+            json!([{"title":"Location?", "options":["local", "cloud"]}]),
+        )
+        .await?;
+    socket.request().await?;
+    socket.answer("Waiting for location").await?;
+    tty.expect(&["Waiting for location", "F2", "Ask anything"])?;
+    let path = fs::read_dir(sandbox.home.join("sessions"))?
+        .next()
+        .unwrap()?
+        .path();
+    let transcript = path.join("transcript.json");
+    let history = path.join("messages.jsonl");
+    let before = (fs::read(&transcript)?, fs::read(&history)?);
+    // Appending to the existing message log still works. Replacing the transcript fails.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o500))?;
+    tty.send("draft\x1bOQlocal\r")?;
+    let failed = tty.expect(&["Permission denied", "draft", "Reply not sent", "F2"]);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    failed?;
+    assert_eq!(before.0, fs::read(&transcript)?);
+    assert!(
+        before.1 == fs::read(&history)?,
+        "unsaved reply appeared in history"
+    );
+    tty.send("\x1bOQ2\r")?;
+    let request = socket.request().await?;
+    let input = request["input"].to_string();
+    assert_eq!(input.matches("Reply to ").count(), 1);
+    assert!(input.contains("local2"));
+    socket.answer("Location accepted").await?;
+    tty.expect(&["Location accepted", "draft"])?;
+    assert_eq!(
+        fs::read_to_string(&history)?.matches("Reply to ").count(),
+        1
+    );
+    tty.send("\x15")?;
+    tty.expect(&["Location accepted", "Ask anything"])?;
     tty.quit().await
 }
 

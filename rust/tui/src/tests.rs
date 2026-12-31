@@ -8,6 +8,7 @@ use crossterm::event::{
 use ratatui::{Terminal, backend::TestBackend};
 
 use super::*;
+use freehand_core::questions::Answer::{self, Choice, Text};
 
 fn demo() -> State {
     let view = View {
@@ -1271,22 +1272,227 @@ fn session_picker_filters_notes_and_resumes_by_id_even_with_duplicate_titles() {
 
 #[test]
 fn late_wait_update_cannot_reopen_a_submitted_question() {
-    use freehand_core::questions::{Question, Questions};
-    let mut app = demo();
-    app.update(Update::Ask(Questions {
-        id: "first".into(),
-        questions: [Question {
-            title: "Where?".into(),
-            options: vec!["Local".into()],
-        }]
-        .into(),
-        blocking: false,
-    }));
-    press(&mut app, F(2));
+    let mut app = answering(&[&["Local"]]);
     assert!(matches!(
         press(&mut app, Enter),
         Effect::Send(Action::Answer { .. })
     ));
-    app.update(Update::WaitForInput("first".into()));
+    app.update(Update::WaitForInput("form".into()));
     assert!(app.questions.is_empty());
+}
+
+fn answering(options: &[&[&str]]) -> State {
+    use freehand_core::questions::{Question, Questions};
+    let mut app = demo();
+    app.paste("keep this draft");
+    app.update(Update::Ask(Questions {
+        id: "form".into(),
+        questions: options
+            .iter()
+            .enumerate()
+            .map(|(i, choices)| Question {
+                title: format!("Pick {}?", i + 1),
+                options: choices.iter().map(|&s| s.to_owned()).collect(),
+            })
+            .collect(),
+        blocking: false,
+    }));
+    press(&mut app, F(2));
+    app
+}
+
+fn answered(app: &State, answers: Vec<Answer>) -> Effect {
+    Effect::Send(Action::Answer {
+        session: app.view.id.clone(),
+        id: "form".into(),
+        answers: Some(answers),
+    })
+}
+
+#[test]
+fn review_is_required_and_only_confirmed_choices_count() {
+    let mut app = answering(&[&["CSV", "JSON"], &[], &["Yes", "No"]]);
+    for key in [
+        Down,
+        Right,
+        Char('a'),
+        BackTab,
+        Tab,
+        Char('2'),
+        Tab,
+        Char('1'),
+    ] {
+        assert_eq!(press(&mut app, key), Effect::None);
+    }
+    let review = screen(&mut app, 80, 14);
+    for text in ["Review answers", "Not answered", "a2", "Yes"] {
+        assert!(review.contains(text), "{review}");
+    }
+    app.paste("not an answer");
+    assert_eq!(press(&mut app, Enter), Effect::None);
+    assert!(screen(&mut app, 52, 9).contains("Pick 1?"));
+    for key in [Enter, Left, Up, Right, Tab, Right, Esc] {
+        assert_eq!(press(&mut app, key), Effect::None);
+    }
+    assert_eq!(app.draft(), "keep this draft");
+    press(&mut app, F(2));
+    let review = screen(&mut app, 64, 12);
+    assert!(
+        review.contains("JSON") && !review.contains("CSV"),
+        "{review}"
+    );
+    // Jump back to the second answer and edit it without touching the others.
+    for key in [Char('2'), Backspace, Char('3'), Enter, Right] {
+        assert_eq!(press(&mut app, key), Effect::None);
+    }
+    assert_eq!(
+        press(&mut app, Enter),
+        answered(&app, vec![Choice(1), Text("a3".into()), Choice(0)])
+    );
+    assert_eq!(app.draft(), "keep this draft");
+}
+
+#[test]
+fn number_shortcuts_only_pick_options_outside_the_typing_row() {
+    let mut app = answering(&[&["Yes", "No"]]);
+    assert_eq!(press(&mut app, Char('2')), answered(&app, vec![Choice(1)]));
+    let mut app = answering(&[&["Yes", "No"]]);
+    for key in [Char('3'), Char('1'), Char('2')] {
+        assert_eq!(press(&mut app, key), Effect::None);
+    }
+    assert_eq!(
+        press(&mut app, Enter),
+        answered(&app, vec![Text("12".into())])
+    );
+    let mut app = answering(&[&["Yes", "No"]]);
+    app.paste("1\n2");
+    assert_eq!(
+        press(&mut app, Enter),
+        answered(&app, vec![Text("1 2".into())])
+    );
+}
+
+#[test]
+fn compact_review_can_scroll_and_skip_without_mutating_the_prompt() {
+    let mut app = answering(&[&["JSON", "CSV"], &[], &[]]);
+    assert!(screen(&mut app, 14, 5).contains("PgDn"));
+    press(&mut app, Char('1'));
+    app.paste("long custom answer with unicode: café 形式");
+    press(&mut app, Enter);
+    app.paste("End of review");
+    press(&mut app, Enter);
+    assert!(screen(&mut app, 36, 7).contains("PgDn"));
+    assert!(!screen(&mut app, 80, 11).contains("PgDn"));
+    let first = screen(&mut app, 27, 6);
+    assert!(
+        first.contains("Pick 1?") && first.contains("JSON"),
+        "{first}"
+    );
+    for _ in 0..3 {
+        press(&mut app, PageDown);
+    }
+    let last = screen(&mut app, 27, 6);
+    assert!(
+        last.contains("Pick 3?") && last.contains("End of review"),
+        "{last}"
+    );
+    press(&mut app, PageUp);
+    assert_ne!(screen(&mut app, 27, 6), last);
+    assert_eq!(
+        press(&mut app, F(3)),
+        Effect::Send(Action::Answer {
+            session: app.view.id.clone(),
+            id: "form".into(),
+            answers: None,
+        })
+    );
+    assert!(app.questions.is_empty());
+    assert_eq!(app.draft(), "keep this draft");
+}
+
+#[test]
+fn delivered_answer_does_not_shift_an_open_history_search() {
+    let mut app = demo();
+    app.paste("first prompt");
+    press(&mut app, Enter);
+    ctrl(&mut app, 'r');
+    app.update(Update::Append(Entry::User {
+        text: "Reply to form:\nWhere?\n/alpha".into(),
+        literal: true,
+        images: 0,
+    }));
+    press(&mut app, Enter);
+    assert_eq!(app.draft(), "first prompt");
+}
+
+#[test]
+fn delivered_answer_does_not_replace_a_draft_during_history_navigation() {
+    let mut app = demo();
+    app.paste("previous");
+    press(&mut app, Enter);
+    app.paste("keep this draft");
+    press(&mut app, Up);
+    assert_eq!(app.draft(), "previous");
+    app.update(Update::Append(Entry::User {
+        text: "Reply to form:\nWhere?\n/alpha".into(),
+        literal: true,
+        images: 0,
+    }));
+    press(&mut app, Down);
+    assert_eq!(app.draft(), "keep this draft");
+}
+
+#[test]
+fn reopened_custom_answer_that_matches_an_option_still_accepts_digits() {
+    let mut app = answering(&[&["local", "cloud"]]);
+    let form = app.questions.front().unwrap().request.clone();
+    app.paste("local");
+    let Effect::Send(Action::Answer { answers, .. }) = press(&mut app, Enter) else {
+        panic!()
+    };
+    app.update(Update::Reopen(freehand_core::questions::Reply {
+        form,
+        answers,
+    }));
+    press(&mut app, F(2));
+    assert_eq!(press(&mut app, Char('2')), Effect::None);
+    assert_eq!(
+        press(&mut app, Enter),
+        answered(&app, vec![Text("local2".into())])
+    );
+}
+
+#[test]
+fn reopened_choice_remains_visible_when_the_terminal_shrinks() {
+    let mut app = answering(&[&["A", "B", "C", "D", "E", "F"]]);
+    let form = app.questions.front().unwrap().request.clone();
+    let Effect::Send(Action::Answer { answers, .. }) = press(&mut app, Char('6')) else {
+        panic!()
+    };
+    app.update(Update::Reopen(freehand_core::questions::Reply {
+        form,
+        answers,
+    }));
+    press(&mut app, F(2));
+    assert!(screen(&mut app, 80, 20).contains("› 6. F"));
+    let narrow = screen(&mut app, 24, 5);
+    assert!(narrow.contains("› 6. F"), "{narrow}");
+}
+
+#[test]
+fn held_shortcuts_cannot_confirm_the_next_answer_or_submit_review() {
+    use crossterm::event::KeyEventKind::Repeat;
+    let mut app = answering(&[&["A", "B"], &["C", "D"]]);
+    assert_eq!(press(&mut app, Char('2')), Effect::None);
+    let repeated = |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, Repeat);
+    assert_eq!(app.key(repeated(Char('2'))), Effect::None);
+    let page = screen(&mut app, 50, 10);
+    assert!(page.contains("Question 2 of 2"), "{page}");
+    assert_eq!(press(&mut app, Enter), Effect::None);
+    assert_eq!(app.key(repeated(Enter)), Effect::None);
+    assert!(screen(&mut app, 50, 10).contains("Review answers"));
+    assert_eq!(
+        press(&mut app, Enter),
+        answered(&app, vec![Choice(1), Choice(0)])
+    );
 }

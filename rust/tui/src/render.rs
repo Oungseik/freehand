@@ -651,11 +651,20 @@ fn questions(frame: &mut Frame, area: Rect, q: &mut crate::questions::Pending, p
         Constraint::Length(1),
     ])
     .areas(area);
-    let progress = format!(
-        "Question {} of {}",
-        q.answers.len() + 1,
-        q.request.questions.len()
-    );
+    let count = q.drafts.len();
+    let review = q.current().is_none();
+    let progress = if review {
+        if header.width >= 14 {
+            "Review answers"
+        } else {
+            "Review"
+        }
+        .into()
+    } else if header.width < 15 {
+        format!("Question {}/{}", q.at + 1, count)
+    } else {
+        format!("Question {} of {}", q.at + 1, count)
+    };
     let label = if q.request.blocking {
         "Waiting for you"
     } else {
@@ -667,45 +676,105 @@ fn questions(frame: &mut Frame, area: Rect, q: &mut crate::questions::Pending, p
         Line::from(progress).fg(p.accent).bold(),
         Line::from(label).fg(p.dim),
     );
-    let question = q.current();
-    let mut lines = vec![Line::from(question.title.as_str()).bold(), Line::default()];
+    let mut lines = Vec::new();
     let mut end = 0;
-    for (i, option) in question
-        .options
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(if q.custom.is_empty() {
+    let mut missing = None;
+    if let Some(question) = q.current() {
+        let draft = &q.drafts[q.at];
+        lines.push(Line::from(question.title.as_str()).bold());
+        lines.push(Line::default());
+        let typed = if draft.custom().is_empty() {
             "Type an answer…"
         } else {
-            &q.custom
-        }))
-        .enumerate()
-    {
-        let line = if q.selected == i {
-            Line::from(format!("› {option}")).fg(p.accent).bold()
-        } else {
-            Line::from(format!("  {option}"))
+            draft.custom()
         };
-        lines.push(line);
-        if q.selected == i {
-            end = wrapped(Text::from(lines.clone())).line_count(body.width);
+        for (i, option) in question
+            .options
+            .iter()
+            .map(String::as_str)
+            .chain([typed])
+            .enumerate()
+        {
+            let number = if question.options.is_empty() {
+                String::new()
+            } else {
+                format!("{}. ", i + 1)
+            };
+            let chosen = if draft.answer == freehand_core::questions::Answer::Choice(i) {
+                " ✓"
+            } else {
+                ""
+            };
+            let line = if draft.selected == i {
+                Line::from(format!("› {number}{option}{chosen}"))
+                    .fg(p.accent)
+                    .bold()
+            } else {
+                Line::from(format!("  {number}{option}{chosen}"))
+            };
+            lines.push(line);
+            if draft.selected == i {
+                end = wrapped(Text::from(lines.clone())).line_count(body.width);
+            }
+        }
+    } else {
+        for (i, (question, answer)) in q.answers().enumerate() {
+            if i > 0 && body.height >= (count * 3 - 1) as u16 {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(format!("{}. {}", i + 1, question.title)).bold());
+            lines.push(if answer.is_empty() {
+                missing.get_or_insert(i + 1);
+                Line::from("   Not answered").fg(p.warning)
+            } else {
+                Line::from(format!("   → {answer}")).fg(p.accent)
+            });
         }
     }
     let widget = wrapped(Text::from(lines));
     let max = (widget.line_count(body.width) as u16).saturating_sub(body.height);
-    let top = q
-        .top
-        .unwrap_or_else(|| (end as u16).saturating_sub(body.height))
-        .min(max);
-    frame.render_widget(widget.scroll((top, 0)), body);
-    q.top = Some(top);
-    let hint = if footer.width >= 66 {
-        "↑↓ choose or type   Enter answer   F3 skip all   Esc back"
-    } else if footer.width >= 32 {
-        "Enter answer · F3 skip · Esc back"
+    let top = if q.follow {
+        (end as u16).saturating_sub(body.height)
     } else {
-        "Enter · F3 · Esc"
+        q.top
+    }
+    .min(max);
+    frame.render_widget(widget.scroll((top, 0)), body);
+    q.top = top;
+    let mut hint = if let Some(i) = missing {
+        format!("Enter to #{i}")
+    } else if review || count == 1 {
+        "Enter send".into()
+    } else if q.at + 1 == count {
+        "Enter review".into()
+    } else {
+        "Enter next".into()
     };
+    let navigate = if review {
+        "← or # edit"
+    } else if count > 1 {
+        "←→ questions"
+    } else if q.current().is_some_and(|q| !q.options.is_empty()) {
+        "↑↓ choose or type"
+    } else {
+        "Ctrl-U clear"
+    };
+    let paging = match (top, max) {
+        (_, 0) => "",
+        (0, _) => "PgDn",
+        _ if top == max => "PgUp",
+        _ => "PgUp/Dn",
+    };
+    if max > 0 && footer.width < 19 {
+        hint = format!("Enter {paging}");
+    } else {
+        for item in [paging, navigate, "F3 skip all", "Esc back"] {
+            if !item.is_empty() && hint.width() + item.width() + 3 <= usize::from(footer.width) {
+                hint.push_str(" · ");
+                hint.push_str(item);
+            }
+        }
+    }
     frame.render_widget(Line::from(hint).fg(p.dim), footer);
 }
 
@@ -900,7 +969,11 @@ impl State {
             };
             let line = Line::from(vec![
                 hint.bold().fg(p.accent),
-                format!("   {title}{}", q.current().title).into(),
+                format!(
+                    "   {title}{}",
+                    q.current().map_or("Review answers", |item| &item.title)
+                )
+                .into(),
             ]);
             frame.render_widget(line, activity);
         } else if let Some(start) = self.busy {

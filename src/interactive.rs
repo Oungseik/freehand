@@ -188,6 +188,13 @@ fn event(tx: &UnboundedSender<Update>, e: Event) {
     let _ = tx.send(update);
 }
 
+fn unsent(updates: &UnboundedSender<Update>, prompt: Prompt) {
+    // The controller reopens unrecorded question forms separately, by ID.
+    if prompt.reply_id.is_none() {
+        let _ = updates.send(Update::Unsent(prompt));
+    }
+}
+
 fn submit_while_busy(
     message: Prompt,
     can_queue: bool,
@@ -198,12 +205,12 @@ fn submit_while_busy(
         let _ = updates.send(Update::Notice(
             "Wait for the running turn to finish, or press Esc to stop.".into(),
         ));
-        let _ = updates.send(Update::Unsent(message));
+        unsent(updates, message);
         return;
     }
     // The receiver stays with the controller until the work future is dropped.
     if let Err(e) = queue.send(message) {
-        let _ = updates.send(Update::Unsent(e.0));
+        unsent(updates, e.0);
     } else {
         let _ = updates.send(Update::Notice("Queued for the next model call".into()));
     }
@@ -284,7 +291,11 @@ impl Controller {
                 };
                 action
             };
-            match self.handle(action).await {
+            let result = self.handle(action).await;
+            for reply in self.questions.reopen_unsent() {
+                self.update(Update::Reopen(reply));
+            }
+            match result {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => self.notice(format!("{e:#}")),
@@ -419,7 +430,9 @@ impl Controller {
             && let Some(problem) = auth::problem(&self.session.home)?
         {
             self.notice(problem);
-            self.update(Update::Prefill(prompt));
+            if prompt.reply_id.is_none() {
+                self.update(Update::Prefill(prompt));
+            }
             return Ok(false);
         }
         self.update(Update::Busy(true));
@@ -455,11 +468,6 @@ impl Controller {
                 let output = s.local_shell(cmd, share, &cancel).await?;
                 let _ = tx.send(Update::ToolEnd(output));
             } else {
-                let _ = tx.send(Update::Append(Entry::User {
-                    text: prompt.text.clone(),
-                    images: prompt.images.len(),
-                    literal: prompt.literal,
-                }));
                 let emit = |e| event(tx, e);
                 let (status, summary) = s
                     .submit(
@@ -514,7 +522,7 @@ impl Controller {
         }
         // Esc, errors and turn limits can all end work before the next model call.
         while let Ok(prompt) = incoming.try_recv() {
-            self.update(Update::Unsent(prompt));
+            unsent(&self.updates, prompt);
         }
         result?;
         Ok(closing)
@@ -527,6 +535,7 @@ impl Controller {
             "help" => self.notice(concat!(
                 "Freehand  ·  Enter to send, Alt-Enter for a newline, Esc to interrupt\n",
                 "F2 answer questions  ·  F3 skip  ·  Esc return to draft\n",
+                "In questions: ↑↓ or number to choose  ·  ←→ to move  ·  Enter to confirm\n",
                 "Ctrl-V attaches an image  ·  Backspace at start removes the last one\n",
                 "Ctrl-U deletes back to line start  ·  In menus: Ctrl-J/N next, Ctrl-K/P previous\n",
                 "Ctrl-K output  ·  Ctrl-J input  ·  Shift-Tab toggle panes\n",

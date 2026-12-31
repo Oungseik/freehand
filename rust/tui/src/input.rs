@@ -231,7 +231,8 @@ pub(crate) struct State {
     unsent: VecDeque<Prompt>,
     literal: bool,
     previous: Vec<(String, bool)>,
-    recall: Option<(usize, Prompt)>,
+    // A delivered answer can append to history while browsing. Keep the original end.
+    recall: Option<(usize, usize, Prompt)>,
 }
 
 impl State {
@@ -275,7 +276,13 @@ impl State {
 
     pub fn update(&mut self, update: Update) -> Effect {
         match update {
-            Update::Ask(request) => self.ask(request),
+            Update::Ask(request) => self.ask(request, None),
+            Update::Reopen(reply) => {
+                self.ask(reply.form, reply.answers);
+                self.view.history.push(Entry::Notice(
+                    "Reply not sent. Press F2 to review your answers.".into(),
+                ));
+            }
             Update::WaitForInput(id) => self.wait_for_input(&id),
             Update::DiscardTurnQuestions => self.questions.retain(|q| q.from_prior_turn),
             Update::FileRoots(roots) => {
@@ -305,6 +312,14 @@ impl State {
                 self.menu = Some(Menu::new(Kind::Confirm { title, actions }, options));
             }
             Update::Append(item) => {
+                if let Entry::User {
+                    text,
+                    literal: true,
+                    ..
+                } = &item
+                {
+                    self.remember(text, true);
+                }
                 if matches!(item, Entry::Assistant(_)) {
                     self.stream.clear();
                 }
@@ -498,6 +513,7 @@ impl State {
             text: self.draft(),
             literal: self.literal,
             images: std::mem::take(&mut self.images),
+            ..Default::default()
         }
     }
 
@@ -578,10 +594,10 @@ impl State {
         if self.recall.is_none() && (!older || count == 0) {
             return;
         }
-        let (pos, draft) = self
+        let (pos, count, draft) = self
             .recall
             .take()
-            .unwrap_or_else(|| (count, self.take_prompt()));
+            .unwrap_or_else(|| (count, count, self.take_prompt()));
         let next = if older {
             pos.saturating_sub(1)
         } else {
@@ -589,7 +605,7 @@ impl State {
         };
         if next < count {
             self.recall_prompt(next);
-            self.recall = Some((next, draft));
+            self.recall = Some((next, count, draft));
         } else {
             self.prefill(draft);
         }
@@ -598,6 +614,15 @@ impl State {
     fn next_draft(&mut self) {
         let next = self.unsent.pop_front().unwrap_or_default();
         self.prefill(next);
+    }
+
+    fn remember(&mut self, text: &str, literal: bool) {
+        if !text.trim().is_empty() {
+            let entry = (text.to_owned(), literal);
+            if self.previous.last() != Some(&entry) {
+                self.previous.push(entry);
+            }
+        }
     }
 
     fn submit(&mut self) -> Effect {
@@ -616,12 +641,7 @@ impl State {
         if prompt.is_empty() {
             return Effect::None;
         }
-        if !prompt.text.trim().is_empty() {
-            let entry = (prompt.text.clone(), prompt.literal);
-            if self.previous.last() != Some(&entry) {
-                self.previous.push(entry);
-            }
-        }
+        self.remember(&prompt.text, prompt.literal);
         self.next_draft();
         self.scroll.top = None;
         self.scroll.saved = None;
@@ -642,7 +662,8 @@ impl State {
             .map(|(_, (name, _))| name.clone());
         match (&menu.kind, selected) {
             (Kind::History, Some(_)) => {
-                self.recall_prompt(self.previous.len() - 1 - matches[menu.selected].0)
+                // A queued answer can enter history while this menu is open.
+                self.recall_prompt(menu.options.len() - 1 - matches[menu.selected].0)
             }
             (Kind::Find, Some(index)) => {
                 self.scroll.saved = None;

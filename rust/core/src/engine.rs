@@ -127,6 +127,8 @@ pub struct Prompt {
     // Question titles and suggestions are supplied by the model. Never expand
     // slash mentions within an answer as if they were typed commands.
     pub literal: bool,
+    // In-memory delivery receipt only. Never infer a question from prompt text.
+    pub reply_id: Option<String>,
 }
 
 impl Prompt {
@@ -139,8 +141,7 @@ impl<T: Into<String>> From<T> for Prompt {
     fn from(text: T) -> Self {
         Self {
             text: text.into(),
-            images: Vec::new(),
-            literal: false,
+            ..Default::default()
         }
     }
 }
@@ -380,6 +381,7 @@ impl Session {
         prompt: Prompt,
         snapshot: Option<String>,
         settings: &Value,
+        run: Option<&Run<'_>>,
     ) -> Result<()> {
         let text = &prompt.text;
         let images = prompt
@@ -407,11 +409,36 @@ impl Session {
         };
         self.mark_prompt(snapshot);
         self.append_work(vec![freehand_openai::user_with_images(&message, images)]);
-        self.record(Record::User {
-            text: prompt.text,
+        let record = Record::User {
+            text: prompt.text.clone(),
             literal: prompt.literal,
             images: prompt.images.len(),
-        })
+        };
+        let Some(Run {
+            incoming: Some(incoming),
+            emit,
+            ..
+        }) = run
+        else {
+            return self.record(record);
+        };
+        let delivered = || {
+            emit(Event::Delivered {
+                text: prompt.text,
+                literal: prompt.literal,
+                images: prompt.images.len(),
+            })
+        };
+        if let Some(id) = prompt.reply_id {
+            self.record_reply(record, || {
+                incoming.questions.delivered(&id);
+                delivered();
+            })
+        } else {
+            self.record(record)?;
+            delivered();
+            Ok(())
+        }
     }
 
     fn begin_turn(
@@ -427,16 +454,12 @@ impl Session {
         let changed = !just_saved || queued || remind;
         if changed {
             self.merge_edit(vec![], &[], Some(run), trace)?;
-            if let Some(incoming) = &mut run.incoming {
-                while let Ok(prompt) = incoming.prompts.try_recv() {
-                    let delivered = Event::Delivered {
-                        text: prompt.text.clone(),
-                        literal: prompt.literal,
-                        images: prompt.images.len(),
-                    };
-                    self.add_message(prompt, None, &Value::Null)?;
-                    (run.emit)(delivered);
-                }
+            while let Some(prompt) = run
+                .incoming
+                .as_mut()
+                .and_then(|i| i.prompts.try_recv().ok())
+            {
+                self.add_message(prompt, None, &Value::Null, Some(run))?;
             }
             if remind {
                 self.note(include_str!("../data/reminder.md"));
@@ -496,9 +519,12 @@ impl Session {
             .incoming
             .as_ref()
             .map(|_| uuid::Uuid::new_v4().simple().to_string());
-        self.add_message(prompt, snapshot.clone(), &settings)?;
+        let reply = prompt.reply_id.is_some() && self.interactive;
         self.meter.status = "running".into();
-        self.save()?;
+        self.add_message(prompt, snapshot.clone(), &settings, Some(&run))?;
+        if !reply {
+            self.save()?;
+        }
         let _ = hooks::invoke(self, "on_session_start", json!({}), run.cancel).await;
         let mut undo = Undo {
             scan: Scan::start(self, run.cancel),
@@ -1111,6 +1137,7 @@ impl Session {
                 },
                 None,
                 &self.home.settings()?,
+                None,
             )?;
             self.save()?;
         }

@@ -221,18 +221,29 @@ inserts absolute paths for external files. This does not load the other project'
 instructions, skills or commands, or extend file undo to cover it. Use `/add-dir`
 without a path to list search directories or `/remove-dir` to pick one to remove.
 
-When the agent asks a question, press **F2**. Choose with ↑ / ↓ or type your own
-answer, then press Enter. **Esc** returns to your draft without losing partial
-answers. **F3** skips the entire set (up to three questions). The agent can keep
-working while you decide, or display **Waiting** if it needs your answer first.
+When the agent asks a question, press **F2**. Press an option's number to choose
+it, or highlight it with ↑ / ↓ and press Enter. You can also type your own
+answer. To start with a digit, first select **Type an answer** or paste the text.
+A single answer is sent immediately when you choose it or press Enter.
+
+For two or three questions, use **← / →** or **Shift-Tab / Tab** to move between
+questions. Moving the highlight doesn't confirm a choice. Review the answers
+after the last question: press a question's number to edit it, or Enter to send
+all answers. If any are missing, Enter takes you to the first unanswered question.
+Use PgUp / PgDn to scroll. **Esc** returns to your draft without losing partial
+answers. **F3** skips the entire set.
+
+The agent can keep working while you decide, or display **Waiting** if blocked.
 If the agent needs an answer later, the same question switches to **Waiting**
 without losing your draft. If you're answering another set, finish it or press
 **Esc** to see the waiting one. Your answer is sent once, either to the waiting
 agent or as a follow-up. Slash names in a follow-up stay literal even on retry.
 
 After a successful turn, you can still answer in the same session. Failed or
-interrupted turns discard only their own unanswered questions. Questions
-don't carry over to a different session or survive a restart.
+interrupted turns discard only their own unanswered questions. If a follow-up
+reply is interrupted before it's recorded, press **F2** to edit and resend it.
+This leaves your message draft alone. Questions don't carry over to a different
+session or survive a restart.
 
 Copy a screenshot to the clipboard, then press **Ctrl-V** in the prompt. Freehand
 shows `[Image #1]` above the text. Paste up to eight images in the order you want

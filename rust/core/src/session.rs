@@ -662,23 +662,75 @@ impl Session {
         write(&self.path.join("messages.jsonl"), &messages)
     }
 
-    pub(crate) fn record(&mut self, record: Record) -> Result<()> {
+    fn append_record(&self, record: &Record) -> Result<(File, u64)> {
         let mut f = File::options()
             .append(true)
             .create(true)
             .mode(0o600)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
             .open(self.path.join("messages.jsonl"))?;
-        if f.metadata()?.len() == 0 {
-            for item in &self.history {
-                writeln!(f, "{}", serde_json::to_string(item)?)?;
-            }
+        let meta = f.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "Invalid session history"
+        );
+        // Never leave a partial JSON line on disk if an append runs out of space.
+        let mut append = |item| -> Result<()> {
+            writeln!(f, "{}", serde_json::to_string(item)?)?;
+            Ok(())
+        };
+        let result = if meta.len() == 0 {
+            self.history
+                .iter()
+                .try_for_each(&mut append)
+                .and_then(|_| append(record))
+        } else {
+            append(record)
+        };
+        if let Err(e) = result {
+            f.set_len(meta.len())?;
+            return Err(e);
         }
-        writeln!(f, "{}", serde_json::to_string(&record)?)?;
+        Ok((f, meta.len()))
+    }
+
+    pub(crate) fn record(&mut self, record: Record) -> Result<()> {
+        self.append_record(&record)?;
         self.history.push(record);
         Ok(())
     }
 
+    // The session lock covers the append and publication. A failed primary write
+    // must not leave an answer in history that the controller will offer again.
+    pub(crate) fn record_reply(&mut self, record: Record, delivered: impl FnOnce()) -> Result<()> {
+        let mut published = false;
+        let result = self.append_record(&record).and_then(|(log, offset)| {
+            let result = self.save_notifying(|| published = true);
+            if !published {
+                log.set_len(offset)?;
+            }
+            result
+        });
+        if published {
+            self.history.push(record);
+            delivered();
+        } else {
+            self.items.pop();
+            if let Some(backup) = &mut self.edit_backup {
+                backup.pop();
+            }
+            self.meter.rewind.pop();
+        }
+        result
+    }
+
     pub(crate) fn save(&mut self) -> Result<()> {
+        self.save_notifying(|| {})
+    }
+
+    fn save_notifying(&mut self, published: impl FnOnce()) -> Result<()> {
         let data = encode(&Transcript { items: &self.items })?;
         let sha = digest(&data);
         let persist = |name: &str| {
@@ -689,6 +741,8 @@ impl Session {
             write(&path, &data)
         };
         persist("transcript.json")?;
+        // A later backup or metadata error must not resubmit this input.
+        published();
         if let Some(items) = &self.edit_backup {
             save(
                 &self.path.join(".state/transcript.last_good.json"),
@@ -876,6 +930,54 @@ fn item_record(item: &Value) -> Option<Record> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_primary_publication_commits_a_queued_reply() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = Home(dir.path().into());
+        fs::create_dir(home.0.join("sessions"))?;
+        let cfg = Config::new(
+            dir.path(),
+            &serde_json::json!({}),
+            &crate::Overrides::default(),
+            false,
+        )?;
+        let mut session = Session::create(&home, cfg, true)?;
+        let log = session.path.join("messages.jsonl");
+        let transcript = session.path.join("transcript.json");
+        let meta = session.path.join(".state/meta.json");
+        session.record(Record::Assistant {
+            text: "Ready".into(),
+        })?;
+        let before = fs::read(&log)?;
+        let mut delivered = 0;
+        // A directory in place of a file breaks rename even for privileged test users.
+        for (target, expected) in [(&transcript, 0), (&meta, 1)] {
+            if target.exists() {
+                fs::remove_file(target)?;
+            }
+            fs::create_dir(target)?;
+            session.mark_prompt(None);
+            session.append_work(vec![freehand_openai::user("answer")]);
+            let record = Record::User {
+                text: "answer".into(),
+                literal: true,
+                images: 0,
+            };
+            assert!(session.record_reply(record, || delivered += 1).is_err());
+            assert_eq!(delivered, expected);
+            assert_eq!(session.items.len(), expected);
+            assert_eq!(session.meter.rewind.len(), expected);
+            assert_eq!(session.history.len(), 1 + expected);
+            if expected == 0 {
+                assert_eq!(before, fs::read(&log)?);
+            }
+            fs::remove_dir(target)?;
+        }
+        assert_eq!(fs::read_to_string(log)?.matches("answer").count(), 1);
+        assert_eq!(fs::read_to_string(transcript)?.matches("answer").count(), 1);
+        Ok(())
+    }
+
     #[test]
     fn edited_transcript_accepts_both_shapes() {
         assert_eq!(
