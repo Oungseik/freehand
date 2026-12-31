@@ -180,7 +180,15 @@ A new note replaces the previous one; plain `/bookmark` keeps it. Notes live in
 haven’t bookmarked. It reads `messages.jsonl` only for sessions in this directory
 and shows the first match per session. If an older chat has no message log, search
 uses the same transcript recovery as `/resume`. Unreadable or malformed logs are
-skipped. Searches match literal text without regard to case. Neither command needs a database or an external search program.
+skipped. Searches match literal text without regard to case. Press **←** or **→**
+to read a long match or bookmark note without changing the selected session.
+
+Session lists, bookmarks, search results and `-c` use the time of your last prompt,
+not the time an assistant finished replying. Older chats fall back to the message
+log, transcript or metadata modification time. `stats --days` still uses metadata
+updates. Repeated `/search` calls reuse up to 16 MiB of message text and associated
+entries in memory. Search still checks changed and uncached logs. No database or
+on-disk index is created.
 
 To copy a line, click anywhere on it and press `yy` or `Vy`. To copy part of a reply,
 drag across the text, release the mouse, then press `y`. You can adjust the selection

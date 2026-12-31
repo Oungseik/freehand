@@ -236,6 +236,7 @@ struct Controller {
     actions: UnboundedReceiver<Action>,
     questions: freehand_core::questions::Pending,
     client: Client,
+    search: freehand_core::session::SearchCache,
 }
 
 impl Controller {
@@ -694,7 +695,13 @@ impl Controller {
                 let home = s.home.clone();
                 let cwd = cfg.workdir.clone();
                 let query = arg.to_owned();
-                let results = tokio::task::spawn_blocking(move || home.search(&cwd, &query)).await??;
+                let mut cache = std::mem::take(&mut self.search);
+                let (cache, results) = tokio::task::spawn_blocking(move || {
+                    let results = cache.search(&home, &cwd, &query);
+                    (cache, results)
+                }).await?;
+                self.search = cache;
+                let results = results?;
                 if results.is_empty() {
                     self.notice("No matching messages in this directory.");
                 } else {
@@ -852,6 +859,7 @@ pub async fn start(
         actions,
         questions: Default::default(),
         client: Client::default(),
+        search: Default::default(),
     };
     let ui = tokio::spawn(freehand_tui::run(initial_view, tx, rx));
     let result = controller.process(initial, pick, ask).await;

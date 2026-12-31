@@ -165,7 +165,7 @@ pub(crate) struct Menu {
     pub query: String,
     pub options: Vec<(String, String)>,
     pub selected: usize,
-    pub file_page: usize,
+    pub page: usize,
 }
 
 impl Menu {
@@ -174,7 +174,7 @@ impl Menu {
             kind,
             options,
             selected: 0,
-            file_page: 0,
+            page: 0,
             query: String::new(),
         }
     }
@@ -197,7 +197,15 @@ impl Menu {
         matches!(self.kind, Kind::Commands | Kind::Skills(_) | Kind::Files(_))
     }
 
+    fn reset_filter(&mut self) {
+        self.selected = 0;
+        self.page = 0;
+    }
+
     fn cycle(&mut self, previous: bool) {
+        if matches!(self.kind, Kind::Sessions { .. }) {
+            self.page = 0;
+        }
         let n = self.matches().len().max(1);
         self.selected = (self.selected + if previous { n - 1 } else { 1 }) % n;
     }
@@ -418,7 +426,7 @@ impl State {
             Update::Sessions { title, choices } => {
                 let (ids, options) = choices
                     .into_iter()
-                    .map(|s| (s.id, (s.label, s.detail)))
+                    .map(|s| (s.id, (s.label, s.detail.replace(char::is_control, " "))))
                     .unzip();
                 self.menu = Some(Menu::new(Kind::Sessions { title, ids }, options));
             }
@@ -495,7 +503,7 @@ impl State {
                 return;
             }
             menu.query.push_str(&text.replace('\n', " "));
-            menu.selected = 0;
+            menu.reset_filter();
         } else {
             self.editor.insert_str(text);
             self.menu = None;
@@ -834,24 +842,28 @@ impl State {
                 Char('k' | 'p') if ctrl => menu.cycle(true),
                 Char('u') if ctrl && !menu.completing() => {
                     menu.query.clear();
-                    menu.selected = 0;
+                    menu.reset_filter();
                 }
-                Left | PageUp if matches!(menu.kind, Kind::Confirm { .. }) => {
-                    menu.file_page = menu.file_page.saturating_sub(1);
+                Left | PageUp
+                    if matches!(menu.kind, Kind::Confirm { .. } | Kind::Sessions { .. }) =>
+                {
+                    menu.page = menu.page.saturating_sub(1);
                 }
-                Right | PageDown if matches!(menu.kind, Kind::Confirm { .. }) => {
-                    menu.file_page = menu.file_page.saturating_add(1);
+                Right | PageDown
+                    if matches!(menu.kind, Kind::Confirm { .. } | Kind::Sessions { .. }) =>
+                {
+                    menu.page = menu.page.saturating_add(1);
                 }
                 Tab if matches!(menu.kind, Kind::Confirm { .. }) => (),
                 Tab | Enter if !alt => return self.choose(menu, key.code == Tab),
                 _ if matches!(menu.kind, Kind::Confirm { .. }) => (),
                 Char(c) if !menu.completing() && !ctrl => {
                     menu.query.push(c);
-                    menu.selected = 0;
+                    menu.reset_filter();
                 }
                 Backspace if !menu.completing() => {
                     menu.query.pop();
-                    menu.selected = 0;
+                    menu.reset_filter();
                 }
                 _ if menu.completing() => return self.key(key),
                 _ => (),

@@ -1,6 +1,7 @@
 pub(crate) mod rewind;
 mod search;
 mod tools;
+pub use search::SearchCache;
 pub(crate) use tools::Journal;
 
 use crate::{
@@ -29,6 +30,9 @@ pub struct Summary {
     pub title: String,
     /// None for an unmarked session, an empty string for a bookmark without a note.
     pub bookmark: Option<String>,
+    /// Last user prompt, or the best available conversation time for legacy chats.
+    pub activity: f64,
+    /// Last metadata update, used by usage statistics.
     pub updated: f64,
     pub meter: Meter,
 }
@@ -242,6 +246,21 @@ fn get_meter(home: &Home, id: &str, path: &Path, preserve: bool) -> Result<(Mete
     Ok((meter, recover))
 }
 
+// Before per-prompt timestamps, the log time is the best approximation
+// available without reading message bodies. Ignore links and empty logs.
+fn conversation_time(path: &Path) -> Option<f64> {
+    ["messages.jsonl", "transcript.json"]
+        .into_iter()
+        .find_map(|name| {
+            let meta = path.join(name).symlink_metadata().ok()?;
+            if !meta.is_file() || meta.len() == 0 {
+                return None;
+            }
+            let age = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            Some(age.as_secs_f64())
+        })
+}
+
 impl Home {
     pub fn list(&self, cwd: Option<&Path>) -> Result<Vec<Summary>> {
         self.summaries(cwd, "", None)
@@ -308,11 +327,18 @@ impl Home {
             {
                 continue;
             }
+            let activity = meter
+                .rewind
+                .last()
+                .and_then(|p| p.asked)
+                .or_else(|| conversation_time(&path))
+                .unwrap_or(updated);
             rows.push(Summary {
                 id: id.to_owned(),
                 cwd: folder,
                 title: title.to_owned(),
                 bookmark: bookmark.map(str::to_owned),
+                activity,
                 updated,
                 meter,
             });
@@ -322,7 +348,11 @@ impl Home {
             }
         }
         if prefix.is_empty() {
-            rows.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+            rows.sort_by(|a, b| {
+                b.activity
+                    .total_cmp(&a.activity)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
         }
         Ok(rows)
     }
@@ -985,6 +1015,66 @@ mod tests {
             false,
         )?;
         Ok((dir, Session::create(&home, cfg, true)?))
+    }
+
+    #[test]
+    fn saved_activity_and_cached_results_follow_prompts_across_rewind() -> Result<()> {
+        let (_dir, mut session) = empty_session()?;
+        let home = session.home.clone();
+        let cwd = session.config.workdir.clone();
+        let mut cache = SearchCache::default();
+        for text in ["First", "Second"] {
+            session.mark_prompt(None);
+            let point = session.meter.rewind.last_mut().unwrap();
+            assert!(point.asked.is_some());
+            if text == "First" {
+                point.asked = Some(1000.);
+            }
+            session.append_work(vec![freehand_openai::user(text)]);
+            session.record_message(
+                Record::User {
+                    text: text.into(),
+                    literal: false,
+                    images: 0,
+                },
+                || {},
+            )?;
+            let hits = cache.search(&home, &cwd, "second")?;
+            assert_eq!(hits.len(), usize::from(text == "Second"));
+        }
+        let activity = home.list(Some(&cwd))?[0].activity;
+        assert!(activity > 1000.);
+        session.record(Record::Assistant {
+            text: "Completed".into(),
+        })?;
+        session.meter.status = "idle".into();
+        session.save_meta()?;
+        assert_eq!(
+            cache.search(&home, &cwd, "completed")?[0].0.activity,
+            activity
+        );
+        session.rename("Revised")?;
+        assert_eq!(cache.search(&home, &cwd, "first")?[0].0.title, "Revised");
+        session.rewind(2, true, None)?;
+        assert!(cache.search(&home, &cwd, "second")?.is_empty());
+        assert_eq!(cache.search(&home, &cwd, "first")?[0].0.activity, 1000.);
+        home.trash(&session.id)?;
+        assert!(cache.search(&home, &cwd, "first")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_optional_activity_does_not_erase_rewind_boundaries() -> Result<()> {
+        let (_dir, mut session) = empty_session()?;
+        session.mark_prompt(Some("saved".into()));
+        let mut data = serde_json::to_value(&session.meter)?;
+        data["rewind"][0]["asked"] = json!("bad clock");
+        let state = session.path.join(".state");
+        save(&state.join("meta.json"), &data)?;
+        let (meter, _) = read_meta(&state, false)?;
+        assert_eq!(meter.rewind.len(), 1);
+        assert!(meter.rewind[0].asked.is_none());
+        Ok(())
     }
 
     #[test]

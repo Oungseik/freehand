@@ -1821,6 +1821,39 @@ async fn bookmark_note_survives_rename_and_resumes_the_original_chat() -> Result
 }
 
 #[tokio::test]
+async fn repeated_search_pages_long_matches_and_sees_replaced_history() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut tty = terminal::Terminal::start(command(&sandbox), 80, 20)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    let path = sandbox.home.join("sessions/example");
+    fs::create_dir(&path)?;
+    fs::write(
+        path.join("session.json"),
+        json!({"cwd":sandbox.project,"title":"Long result"}).to_string(),
+    )?;
+    let needle = format!("begin-{}-finish", "abcde".repeat(24));
+    for version in ["old", "new"] {
+        let message = json!({"type":"assistant", "text":format!("{version}: {needle}")});
+        fs::write(path.join("temp"), message.to_string())?;
+        fs::rename(path.join("temp"), path.join("messages.jsonl"))?;
+        tty.send(&format!("/search {needle}\r"))?;
+        tty.expect(&[
+            "Search results",
+            "Long result",
+            &format!("{version}: begin"),
+            "→",
+        ])?;
+        tty.send("\x1b[C")?;
+        tty.expect(&["←", "-finish"])?;
+        tty.send("\x1b")?;
+        tty.expect(&["Give the model a freehand!"])?;
+    }
+    tty.quit().await
+}
+
+#[tokio::test]
 async fn missing_bookmarked_project_does_not_replace_the_active_session() -> Result<()> {
     let sandbox = Sandbox::new();
     let mut tty = terminal::Terminal::start(command(&sandbox), 90, 24)?;

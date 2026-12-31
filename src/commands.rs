@@ -262,7 +262,7 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
                 println!("No {what}{scope} yet.");
             }
             for r in rows.iter().take(limit) {
-                let when = DateTime::from_timestamp(r.updated as i64, 0)
+                let when = DateTime::from_timestamp(r.activity as i64, 0)
                     .context("Invalid session time")?
                     .with_timezone(&Local);
                 let folder = if all {

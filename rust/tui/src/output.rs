@@ -74,7 +74,7 @@ fn cells(grapheme: &str) -> usize {
     }
 }
 
-fn width(text: &str) -> usize {
+pub(super) fn width(text: &str) -> usize {
     text.graphemes(true).map(cells).sum()
 }
 

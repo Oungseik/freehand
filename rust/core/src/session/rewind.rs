@@ -3,6 +3,13 @@ use super::*;
 /// User prompts, model calls and file checkpoints don't advance in lockstep.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct Point {
+    // Keep activity with the prompt so a conversation rewind restores both.
+    #[serde(
+        default,
+        deserialize_with = "read_asked",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) asked: Option<f64>,
     history: usize,
     items: usize,
     context: u64,
@@ -10,9 +17,17 @@ pub(crate) struct Point {
     archive: Option<String>,
 }
 
+// Display data must not invalidate the prompt boundaries used for rewind.
+fn read_asked<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(Value::deserialize(d)?
+        .as_f64()
+        .filter(|t| *t > 0. && chrono::DateTime::from_timestamp(*t as i64, 0).is_some()))
+}
+
 impl Session {
     pub(crate) fn mark_prompt(&mut self, snapshot: Option<String>) {
         self.meter.rewind.push(Point {
+            asked: Some(crate::now()),
             history: self.history.len(),
             items: self.items.len(),
             context: self.meter.last_context_tokens,

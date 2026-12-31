@@ -1509,3 +1509,64 @@ fn held_shortcuts_cannot_confirm_the_next_answer_or_submit_review() {
         answered(&app, vec![Choice(1), Choice(0)])
     );
 }
+
+#[test]
+fn long_session_previews_can_be_read_without_losing_the_selection() {
+    let mut app = demo();
+    app.update(Update::Sessions {
+        title: "Search results",
+        choices: ["First", "Second"]
+            .map(|label| SessionChoice {
+                id: label.to_lowercase(),
+                label: label.to_owned(),
+                detail: format!("Start {} end-{label}", "abcde".repeat(36)),
+            })
+            .into(),
+    });
+    let first = screen(&mut app, 60, 14);
+    assert!(first.contains("Start") && first.contains('→'), "{first}");
+    for _ in 0..8 {
+        press(&mut app, Right);
+    }
+    let last = screen(&mut app, 60, 14);
+    assert!(last.contains("end-First") && last.contains('←'), "{last}");
+    press(&mut app, Down);
+    let next = screen(&mut app, 60, 14);
+    assert_eq!(next.matches("Start").count(), 2, "{next}");
+    press(&mut app, Right);
+    let wide = screen(&mut app, 210, 14);
+    assert!(wide.contains("end-Second"), "{wide}");
+    assert_eq!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Submit("/resume second".into()))
+    );
+}
+
+#[test]
+fn session_preview_survives_tall_drafts_and_unusual_bookmark_text() {
+    let mut app = demo();
+    app.paste(&"draft\n".repeat(10));
+    app.update(Update::Sessions {
+        title: "Bookmarks",
+        choices: vec![SessionChoice {
+            id: "chat".into(),
+            label: "Saved note".into(),
+            detail: format!("Start\t{} end", "界e\u{301}".repeat(20)),
+        }],
+    });
+    for height in [13, 8, 24] {
+        let view = screen(&mut app, 36, height);
+        assert!(view.contains("Start") && view.contains('→'), "{view}");
+    }
+    press(&mut app, Right);
+    let view = screen(&mut app, 36, 8);
+    assert!(
+        view.contains('←') && view.contains('界') && view.contains("e\u{301}"),
+        "{view}"
+    );
+    app.paste("saved");
+    let view = screen(&mut app, 36, 8);
+    assert!(view.contains("Start") && !view.contains('←'), "{view}");
+    press(&mut app, Esc);
+    assert_eq!(app.editor.lines().len(), 11);
+}

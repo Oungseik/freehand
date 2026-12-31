@@ -530,12 +530,50 @@ fn menu_row_height(m: &Menu) -> usize {
     }
 }
 
+// Keep the selected title and ID in place while paging through a long match.
+fn session_detail<'a>(text: &'a str, width: u16, page: &mut usize, p: Palette) -> Line<'a> {
+    use ratatui::buffer::CellWidth;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if crate::output::width(text) + 2 <= usize::from(width) {
+        *page = 0;
+        return Line::from(vec!["  ".into(), text.fg(p.dim)]);
+    }
+    let limit = usize::from(width.saturating_sub(4));
+    let (mut start, mut used, mut current) = (0, 0, 0);
+    let mut end = text.len();
+    for (i, g) in text.grapheme_indices(true) {
+        let cells = usize::from(g.cell_width());
+        if used + cells > limit {
+            if current == *page {
+                end = i;
+                break;
+            }
+            current += 1;
+            start = i;
+            used = 0;
+        }
+        used += cells;
+    }
+    *page = current;
+    let left = if start > 0 { "← " } else { "  " };
+    let right = if end < text.len() { " →" } else { "" };
+    Line::from(vec![
+        left.fg(p.accent),
+        text[start..end].fg(p.dim),
+        right.fg(p.accent),
+    ])
+}
+
 fn menu(frame: &mut Frame, area: Rect, m: &mut Menu, p: Palette) -> Option<Position> {
     // Leave both choices visible while paging through the affected files.
     let total = file_preview(m).map_or(0, |f| f.files().len());
     let rows = total.min(usize::from(area.height.saturating_sub(3)));
     let pages = total.div_ceil(rows.max(1));
-    m.file_page = m.file_page.min(pages.saturating_sub(1));
+    if matches!(m.kind, Kind::Confirm { .. }) {
+        m.page = m.page.min(pages.saturating_sub(1));
+    }
+    let mut page = m.page;
     let options = m.matches();
     let height = if area.height >= 3 {
         menu_row_height(m)
@@ -568,7 +606,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &mut Menu, p: Palette) -> Option<Posit
         "↑↓ select   Enter choose   Esc close"
     };
     let suffix = if pages > 1 && rows > 0 {
-        format!("  ← {}/{} →", m.file_page + 1, pages)
+        format!("  ← {}/{} →", m.page + 1, pages)
     } else {
         format!("  {}", m.query)
     };
@@ -584,7 +622,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &mut Menu, p: Palette) -> Option<Posit
         return cursor;
     }
     if let Some(preview) = file_preview(m) {
-        let files = preview.files().skip(rows * m.file_page).take(rows);
+        let files = preview.files().skip(rows * m.page).take(rows);
         for (i, (path, remove)) in files.enumerate() {
             let verb = if remove {
                 "Delete   ".fg(p.warning)
@@ -622,10 +660,12 @@ fn menu(frame: &mut Frame, area: Rect, m: &mut Menu, p: Palette) -> Option<Posit
             frame.render_widget(line, Rect { width, ..slot });
             frame.render_widget(Line::from(id).right_aligned().fg(p.dim), slot);
             if height > 1 {
-                frame.render_widget(
-                    Line::from(format!("  {detail}")).fg(p.dim),
-                    row(area, y + 1),
-                );
+                let line = if active {
+                    session_detail(detail, area.width, &mut page, p)
+                } else {
+                    Line::from(format!("  {detail}")).fg(p.dim)
+                };
+                frame.render_widget(line, row(area, y + 1));
             }
             continue;
         }
@@ -641,6 +681,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &mut Menu, p: Palette) -> Option<Posit
         }
         frame.render_widget(line, row(area, (i + rows + 1) as u16));
     }
+    m.page = page;
     cursor
 }
 
@@ -833,11 +874,20 @@ impl State {
             questions(frame, canvas, q, p);
             return None;
         }
-        // On short terminals the editor and chrome would crowd out the
-        // preview. Use the full canvas until the confirmation is closed.
-        if canvas.height < 11
+        let width = usize::from(canvas.width - 2);
+        let count = self
+            .editor
+            .lines()
+            .iter()
+            .take(10)
+            .map(|line| line.width() / width + 1)
+            .sum::<usize>()
+            .min(10) as u16;
+        let input_height = count.min((area.height - 5 - image_row).max(1)) + 2 + image_row;
+        // Don't let a short terminal or a multiline draft hide the preview.
+        if (canvas.height < 11 || canvas.height < input_height + 6)
             && let Some(m) = &mut self.menu
-            && matches!(m.kind, Kind::Confirm { .. })
+            && matches!(m.kind, Kind::Confirm { .. } | Kind::Sessions { .. })
         {
             return menu(frame, canvas, m, p);
         }
@@ -868,16 +918,6 @@ impl State {
             frame.render_widget(choices.centered(), footer);
             return None;
         }
-        let width = usize::from(canvas.width - 2);
-        let count = self
-            .editor
-            .lines()
-            .iter()
-            .take(10)
-            .map(|line| line.width() / width + 1)
-            .sum::<usize>()
-            .min(10) as u16;
-        let input_height = count.min((area.height - 5 - image_row).max(1)) + 2 + image_row;
         let shortcuts = shortcuts(self.tmux_pane.is_some());
         let pop =
             self.menu

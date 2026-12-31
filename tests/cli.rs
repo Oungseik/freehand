@@ -2140,3 +2140,63 @@ fn search_recovers_missing_logs_but_never_replaces_a_present_log() {
         assert!(search("match here").contains("No matching messages"));
     }
 }
+
+#[test]
+fn sessions_use_last_input_for_order_and_display_but_stats_use_update_time() {
+    let s = Sandbox::new();
+    let now = std::time::SystemTime::now();
+    let hour = Duration::from_secs(3600);
+    // Status updates put the oldest question first by metadata time. The
+    // middle chat predates per-prompt timestamps and only has a log time.
+    for (id, asked, updated) in [("old", 72, 0), ("legacy", 48, 1), ("new", 24, 2)] {
+        let path = s.home.join("sessions").join(id);
+        fs::create_dir_all(path.join(".state")).unwrap();
+        let info = json!({"cwd":s.project,"title":"Report", "bookmarked":true});
+        fs::write(path.join("session.json"), info.to_string()).unwrap();
+        let msg = path.join("messages.jsonl");
+        fs::write(&msg, "{\"type\":\"user\",\"text\":\"report\"}\n").unwrap();
+        let stamp = now - hour * asked;
+        let mut point = json!({"history":0, "items":0, "context":0});
+        if id == "legacy" {
+            fs::File::open(&msg).unwrap().set_modified(stamp).unwrap();
+        } else {
+            point["asked"] = json!(
+                stamp
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs_f64()
+            );
+        }
+        let meta = path.join(".state/meta.json");
+        fs::write(
+            &meta,
+            json!({"turn":1, "model_calls":1, "rewind":[point]}).to_string(),
+        )
+        .unwrap();
+        fs::File::open(meta)
+            .unwrap()
+            .set_modified(now - hour * updated)
+            .unwrap();
+    }
+    let run = |args: &[&str]| String::from_utf8(s.run(args).stdout).unwrap();
+    for args in [
+        &["sessions"][..],
+        &["sessions", "--bookmarked"],
+        &["search", "report"],
+    ] {
+        let out = run(args);
+        assert!(
+            out.starts_with("new  ") && out.find("legacy").unwrap() < out.find("old").unwrap(),
+            "{out}"
+        );
+        if args[0] == "sessions" {
+            let date = chrono::DateTime::<chrono::Local>::from(now - hour * 24);
+            assert!(
+                out.starts_with(&format!("new  {}", date.format("%Y-%m-%d %H:%M"))),
+                "{out}"
+            );
+        }
+    }
+    let stats = run(&["stats", "--days", "0.5"]);
+    assert!(stats.contains("3 calls"), "{stats}");
+}
