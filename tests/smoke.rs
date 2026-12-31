@@ -16,7 +16,7 @@ use freehand_core::read_json;
 use issuer::{Issuer, assert_no_secrets};
 use responses::Responses;
 use sandbox::Sandbox;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 use tokio::{
     process::{Child, Command},
@@ -197,6 +197,12 @@ async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
     let mut resumed = Responses::connect(issuer).await?;
     let request = resumed.request().await?;
     assert!(request["input"].to_string().contains("First user turn"));
+    assert!(
+        !request["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("request_user_input")
+    );
     assert_eq!(request["tools"][0]["tools"].as_array().unwrap().len(), 1);
     let bash = &request["tools"][0]["tools"][0];
     assert!(bash["description"].as_str().unwrap().contains("bash -lc"));
@@ -590,6 +596,19 @@ async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     tty.expect(&["Nothing was restored", "Indexed"])?;
     assert_eq!(fs::read_to_string(&database)?, "manual change");
     fs::write(&database, "postgres\n")?;
+    // A broken settings file must not leave the screen showing pre-rewind
+    // history after files and messages have already been restored.
+    tty.send("/rewind 2\r")?;
+    tty.expect(&["Conversation and files"])?;
+    tty.send("\x1b[B\r")?;
+    tty.expect(&["Rewind conversation and files"])?;
+    let config = sandbox.home.join("config.json");
+    let before = fs::read(&config)?;
+    fs::write(&config, "{")?;
+    tty.send("\r")?;
+    tty.expect(&["Invalid JSON", "Indexed"])?;
+    assert!(database.exists(), "failed rewind deleted the database");
+    fs::write(&config, before)?;
     for cancel in [true, false] {
         tty.send("/rewind 2\r")?;
         tty.expect(&["Rewind before #2: Use Postgres", "Preview files"])?;
@@ -940,6 +959,176 @@ async fn question_session(
     tty.expect(&["Ask anything"])?;
     tty.send("Plan storage\r")?;
     Ok((tty, Responses::connect(issuer).await?))
+}
+
+fn assert_preferences(request: &Value, questions: bool, progress: bool) {
+    let prompt = request["instructions"].as_str().unwrap();
+    assert_eq!(prompt.contains("request_user_input"), questions);
+    assert_eq!(prompt.contains("## Progress updates"), progress);
+    let tools = request["tools"][0]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1 + usize::from(questions));
+    assert_eq!(tools[0]["name"], "bash");
+    assert_eq!(
+        tools[0]["parameters"]["required"],
+        json!(["command", "description"])
+    );
+    if questions {
+        assert_eq!(tools[1]["name"], "request_user_input");
+    }
+}
+
+#[tokio::test]
+async fn conversation_preferences_change_between_submissions_not_tool_calls() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    assert_preferences(&socket.request().await?, true, true);
+    let settings = sandbox.home.join("config.json");
+    let original = read_json(&settings)?;
+    let saved = fs::read_dir(sandbox.home.join("sessions"))?
+        .next()
+        .unwrap()?
+        .path()
+        .join("config.json");
+    let before = fs::read(&saved)?;
+    let mut changed = original.clone();
+    changed["request_user_input"] = json!(false);
+    changed["progress_updates"] = json!(false);
+    fs::write(sandbox.dir.path().join("next"), changed.to_string())?;
+    socket.bash("cp ../next ../home/config.json").await?;
+    assert_preferences(&socket.request().await?, true, true);
+    assert_eq!(read_json(&settings)?, changed);
+    tty.send("Keep going\r")?;
+    tty.expect(&["Queued for the next model call"])?;
+    socket
+        .ask("pending", false, json!([{"title":"Decision?"}]))
+        .await?;
+    let queued = socket.request().await?;
+    assert_preferences(&queued, true, true);
+    assert!(queued["input"].to_string().contains("Keep going"));
+    socket.answer("First complete").await?;
+    tty.expect(&["First complete", "F2", "Ask anything"])?;
+    // Disabling new questions must not strand an outstanding answer.
+    tty.send("\x1bOQMy choice\r")?;
+    let answered = socket.replay().await?;
+    assert_preferences(&answered, false, false);
+    assert!(answered["input"].to_string().contains("My choice"));
+    socket
+        .ask("stale", true, json!([{"title":"Unexpected?"}]))
+        .await?;
+    let next = socket.request().await?;
+    assert_eq!(next["input"][0]["call_id"], "stale");
+    assert!(
+        next["input"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("disabled")
+    );
+    // A quiet stretch would normally trigger a progress reminder after five calls.
+    for _ in 0..5 {
+        socket.bash("true").await?;
+        let request = socket.request().await?;
+        assert!(
+            !request["input"]
+                .to_string()
+                .contains("hasn't heard from you")
+        );
+    }
+    socket.answer("Second complete").await?;
+    tty.expect(&["Second complete", "Ask anything"])?;
+    tty.quit().await?;
+    assert_eq!(fs::read(&saved)?, before);
+
+    let mut cmd = issuer.cli(&sandbox);
+    cmd.arg("-c");
+    let mut tty = terminal::Terminal::start(cmd, 80, 21)?;
+    tty.expect(&["Second complete", "Ask anything"])?;
+    tty.send("After restart\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    assert_preferences(&socket.request().await?, false, false);
+    socket.answer("Resumed").await?;
+    tty.expect(&["Resumed", "Ask anything"])?;
+    fs::write(&settings, original.to_string())?;
+    tty.send("Reset to defaults\r")?;
+    assert_preferences(&socket.replay().await?, true, true);
+    socket.answer("Defaults restored").await?;
+    tty.expect(&["Defaults restored", "Ask anything"])?;
+    tty.quit().await?;
+    assert_eq!(fs::read(saved)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_conversation_preferences_leave_no_new_sessions_or_forks() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket.answer("Original chat").await?;
+    tty.expect(&["Original chat", "Ask anything"])?;
+    let settings = sandbox.home.join("config.json");
+    let mut changed = read_json(&settings)?;
+    for (cmd, key) in [
+        ("/fork", "request_user_input"),
+        ("/new", "progress_updates"),
+    ] {
+        changed[key] = json!("false");
+        fs::write(&settings, changed.to_string())?;
+        tty.send(&format!("{cmd}\r"))?;
+        tty.expect(&[&format!("{key} must be true or false")])?;
+        assert_eq!(
+            fs::read_dir(sandbox.home.join("sessions"))?.count(),
+            1,
+            "{cmd}"
+        );
+        changed[key] = json!(true);
+    }
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn invalid_conversation_preferences_keep_last_good_values_and_block_bash() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let settings = sandbox.home.join("config.json");
+    fs::create_dir(sandbox.home.join("commands"))?;
+    fs::write(sandbox.home.join("commands/check.md"), "Inspect $ARGUMENTS")?;
+    let local = sandbox.project.join(".freehand/commands");
+    fs::create_dir_all(&local)?;
+    fs::write(local.join("check.md"), "Untrusted override")?;
+    fs::write(&settings, json!({"request_user_input":false}).to_string())?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    assert_preferences(&socket.request().await?, false, true);
+    socket.answer("Questions off").await?;
+    tty.expect(&["Questions off", "Ask anything"])?;
+    let mut changed = read_json(&settings)?;
+    changed["request_user_input"] = json!("true");
+    changed["progress_updates"] = json!(false);
+    fs::write(&settings, changed.to_string())?;
+    tty.send("One bad value\r")?;
+    assert_preferences(&socket.replay().await?, false, false);
+    socket.answer("Both off").await?;
+    tty.expect(&["Both off", "Ask anything"])?;
+    fs::write(&settings, "{")?;
+    tty.send("/check details\r")?;
+    let request = socket.request().await?;
+    assert_preferences(&request, false, false);
+    let input = request["input"].to_string();
+    assert!(input.contains("Inspect details") && !input.contains("Untrusted override"));
+    socket.bash("touch forbidden").await?;
+    let result = socket.request().await?;
+    assert!(result["input"].to_string().contains("blocked by hook"));
+    assert!(!sandbox.project.join("forbidden").exists());
+    socket.answer("Safe").await?;
+    tty.expect(&["Safe", "Ask anything"])?;
+    // A repaired file should take effect without a restart.
+    changed["request_user_input"] = json!(true);
+    fs::write(&settings, changed.to_string())?;
+    tty.send("Repaired settings\r")?;
+    assert_preferences(&socket.replay().await?, true, false);
+    socket.answer("Recovered").await?;
+    tty.expect(&["Recovered", "Ask anything"])?;
+    tty.quit().await
 }
 
 #[tokio::test]

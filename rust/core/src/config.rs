@@ -36,6 +36,41 @@ impl Home {
     }
 }
 
+/// An in-memory overlay for the terminal. Never persist it with session options.
+#[derive(Clone, Copy, Debug)]
+pub struct ConversationPreferences {
+    pub(crate) request_user_input: bool,
+    pub(crate) progress_updates: bool,
+}
+
+impl Default for ConversationPreferences {
+    fn default() -> Self {
+        Self {
+            request_user_input: true,
+            progress_updates: true,
+        }
+    }
+}
+
+impl ConversationPreferences {
+    pub fn read(settings: &Value, previous: Option<Self>) -> Result<Self> {
+        let mut prefs = previous.unwrap_or_default();
+        // Removing a key restores the default. On reload a bad value affects only that key.
+        for (key, current) in [
+            ("request_user_input", &mut prefs.request_user_input),
+            ("progress_updates", &mut prefs.progress_updates),
+        ] {
+            match settings.get(key) {
+                None => *current = true,
+                Some(Value::Bool(value)) => *current = *value,
+                Some(_) if previous.is_some() => continue,
+                Some(_) => anyhow::bail!("{key} must be true or false"),
+            }
+        }
+        Ok(prefs)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Overrides {
     pub model: Option<String>,
@@ -209,6 +244,14 @@ mod tests {
         let cfg = Config::new(Path::new("/"), &json!({"gateway":{"api_base":"http://example.org"},"api_key_env":"MY_KEY","auth":"api_key","api_base":"https://example.org","provider":"old"}),&Overrides::default(),false).unwrap();
         assert!(cfg.option("api_base").is_null() && cfg.option("auth").is_null());
         assert!(cfg.option("api_key_env").is_null() && cfg.option("provider").is_null());
+    }
+
+    #[test]
+    fn invalid_conversation_switches_are_not_silently_enabled_at_startup() {
+        for key in ["request_user_input", "progress_updates"] {
+            let err = ConversationPreferences::read(&json!({(key):"false"}), None).unwrap_err();
+            assert!(err.to_string().contains(key));
+        }
     }
 
     #[test]

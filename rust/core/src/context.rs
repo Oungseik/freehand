@@ -1,5 +1,5 @@
 //! Discover instructions independently of the model. Only explicit project trust enables local files.
-use crate::Home;
+use crate::{Home, Session};
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
 use serde_json::{Value, json};
@@ -163,6 +163,22 @@ fn metadata(text: &str) -> (BTreeMap<String, String>, &str) {
 
 impl Project {
     pub fn load(home: &Home, cwd: &Path) -> Result<Self> {
+        Self::with_settings(home, cwd, &home.settings()?)
+    }
+
+    pub fn with_settings(home: &Home, cwd: &Path, settings: &Value) -> Result<Self> {
+        let mut project = Self::discover(home, cwd)?;
+        project.trust = match settings["projects"][project.root.to_string_lossy().as_ref()].as_str()
+        {
+            Some("trusted") => Some(true),
+            Some("untrusted") => Some(false),
+            _ => None,
+        };
+        Ok(project)
+    }
+
+    /// Prompt expansion uses the session's saved trust, not a fresh lookup.
+    pub fn discover(home: &Home, cwd: &Path) -> Result<Self> {
         let cwd = cwd.canonicalize()?;
         let repo = Command::new("git")
             .args(["rev-parse", "--show-toplevel"])
@@ -175,18 +191,13 @@ impl Project {
             .filter(|p| p.is_absolute() && cwd.starts_with(p));
         let git = repo.is_some();
         let root = repo.unwrap_or_else(|| cwd.clone());
-        let trust = match home.settings()?["projects"][root.to_string_lossy().as_ref()].as_str() {
-            Some("trusted") => Some(true),
-            Some("untrusted") => Some(false),
-            _ => None,
-        };
         Ok(Self {
             home: home.clone(),
             personal_skills: env::home_dir().map(|home| home.join(".agents/skills")),
             root,
             cwd,
             git,
-            trust,
+            trust: None,
         })
     }
     pub fn set_trust(&mut self, value: bool) -> Result<()> {
@@ -457,7 +468,7 @@ impl Project {
         Ok(path)
     }
 
-    pub fn context(&self, trusted: bool) -> Result<String> {
+    pub fn context(&self, trusted: bool, settings: &Value) -> Result<String> {
         let shell = env::var("SHELL").unwrap_or_else(|_| "sh".into());
         let os = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
         let mut info = format!(
@@ -505,7 +516,7 @@ impl Project {
         if !rows.is_empty() {
             parts.push(format!("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a file when your task matches its description.\n{}\n</skills>",rows.join("\n")));
         }
-        if let Some(servers) = self.home.settings()?["mcp_servers"]
+        if let Some(servers) = settings["mcp_servers"]
             .as_object()
             .filter(|v| !v.is_empty())
         {
@@ -522,7 +533,7 @@ impl Project {
     }
 }
 
-pub fn tools(interactive: bool) -> Vec<Value> {
+pub fn tools(session: &Session) -> Vec<Value> {
     let mut tools: Vec<Value> =
         serde_json::from_str(include_str!("../data/tools.json")).expect("embedded tool schema");
     let user = env::var("USER").unwrap_or_else(|_| "the current user".into());
@@ -532,12 +543,12 @@ pub fn tools(interactive: bool) -> Vec<Value> {
             .expect("bash description")
             .replace("{user}", &user)
     );
-    if interactive {
+    if session.questions_enabled() {
         tools.push(
             serde_json::from_str(include_str!("../data/questions.json"))
                 .expect("embedded question schema"),
         );
-    } else {
+    } else if !session.interactive {
         let parameters = &mut tools[0]["parameters"];
         parameters["properties"]
             .as_object_mut()
@@ -567,10 +578,10 @@ mod tests {
         fs::write(cwd.join("AGENTS.md"), "private instructions")?;
         let mut project = Project::load(&Home(tmp.path().into()), &cwd)?;
         project.personal_skills = None;
-        let msg = project.context(false)?;
+        let msg = project.context(false, &json!({}))?;
         assert!(!msg.contains("private instructions"));
         assert!(!msg.contains("SKILL.md"));
-        assert!(project.context(true)?.contains("two lines"));
+        assert!(project.context(true, &json!({}))?.contains("two lines"));
         assert!(project.expand(true, "/build now").unwrap().ends_with("now"));
         assert!(project.expand(false, "/build now").is_none());
         Ok(())

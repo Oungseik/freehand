@@ -331,9 +331,10 @@ freehand sessions rm ID
 freehand gc --dry-run --days 30
 ```
 
-In the terminal, Freehand offers `request_user_input` and asks the model to describe
-its Bash commands. In `-p` mode, Bash is the only tool and requires no description. This follows the
-current interface, even when continuing a session started in the other mode.
+In the terminal, Freehand asks the model to describe its Bash commands even if
+questions and progress updates are off. In `-p` mode, Bash is the only tool and
+requires no description. This follows the current interface, even when continuing
+a session started in the other mode.
 
 Plain `-p` writes activity to stderr and the final answer to stdout. `--json` writes
 newline-delimited events. The first session event gives its ID and directory. The
@@ -381,6 +382,21 @@ from traces and command logs. Before replacing damaged metadata, it saves a copy
 as `.state/meta.damaged-<digest>.json`. Historical usage totals may be incomplete.
 
 ## Settings, skills and MCP
+
+Two settings in `$FREEHAND_HOME/config.json` apply to all terminal sessions,
+including ones you resume. Both default to `true`:
+
+- `"request_user_input": false` disables the question tool. You can still answer
+  questions that are already pending.
+- `"progress_updates": false` stops adding progress instructions and reminders.
+  The model can still volunteer an update.
+
+Changes take effect when you send a message while Freehand is idle. Tool calls,
+retries and messages queued during the current turn keep its original settings.
+Remove a key to restore its default. Each switch must be a JSON boolean when
+opening a session. During a session, Freehand keeps the last valid value for
+any switch it cannot read. Model-issued Bash commands still stop if Freehand
+cannot check your hooks.
 
 These optional settings in `$FREEHAND_HOME/config.json` set reasoning effort and
 reduce the environment inherited by Bash.

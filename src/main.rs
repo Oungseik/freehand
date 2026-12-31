@@ -9,6 +9,7 @@ mod model_catalog;
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use freehand_core::config::ConversationPreferences;
 use freehand_core::{Config, Event, Home, Overrides, Run, Session, Status, auth, context::Project};
 use freehand_openai::Client;
 use serde_json::json;
@@ -222,6 +223,15 @@ async fn run(args: Cli) -> Result<u8> {
             false,
         ));
     }
+    // Validate before creating a session or copying an existing conversation.
+    let preferences = if task.is_none() {
+        match ConversationPreferences::read(&settings, None) {
+            Ok(prefs) => prefs,
+            Err(e) => return Ok(usage_error(&format!("{e:#}"), false)),
+        }
+    } else {
+        ConversationPreferences::default()
+    };
     let cwd = env::current_dir()?;
     let pick = args.resume.as_deref() == Some("") && task.is_none();
     let previous = if let Some(prefix) = args.resume.as_deref().filter(|s| !s.is_empty()) {
@@ -255,7 +265,7 @@ async fn run(args: Cli) -> Result<u8> {
         }
         if args.fork { s.fork()? } else { s }
     } else {
-        let project = Project::load(&home, &cwd)?;
+        let project = Project::with_settings(&home, &cwd, &settings)?;
         let mut cfg = match Config::new(&cwd, &settings, &overrides, task.is_none()) {
             Ok(cfg) => cfg,
             Err(e) => return Ok(usage_error(&format!("{e:#}"), args.json)),
@@ -276,7 +286,8 @@ async fn run(args: Cli) -> Result<u8> {
     if let Some(task) = task {
         headless(&mut session, &task, args.json, resumed).await
     } else {
-        interactive::start(session, args.message, pick, !resumed).await?;
+        session.enter_terminal(preferences);
+        interactive::start(session, args.message, pick, !resumed, &settings).await?;
         Ok(0)
     }
 }

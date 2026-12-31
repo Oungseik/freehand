@@ -145,14 +145,14 @@ pub fn checkpoint(s: &mut Session, prompt: &str) {
                 "tokens": s.meter.last_context_tokens,
                 "count": s.items.len(),
                 "prefix": fingerprint(&s.items),
-                "request": request(&s.config, prompt, &context::tools(s.interactive)),
+                "request": request(&s.config, prompt, &context::tools(s)),
             }),
         );
     }
 }
 
 pub(crate) fn context_tokens(s: &Session, prompt: &str) -> u64 {
-    let tools = context::tools(s.interactive);
+    let tools = context::tools(s);
     if let Some(base) = s.meter.extra.get("compaction_usage")
         && let Some(n) = base["tokens"].as_u64().filter(|n| *n > 0)
         && let Some(count) = base["count"].as_u64().and_then(|n| usize::try_from(n).ok())
@@ -436,6 +436,21 @@ mod tests {
         s.config.api.model = model;
         s.items[0] = user("edited");
         assert_ne!(context_tokens(&s, &system), 50);
+    }
+
+    #[test]
+    fn question_schema_changes_the_estimate_even_with_a_custom_prompt() {
+        let (_dir, mut s) = session(json!({"enabled":true}));
+        s.interactive = true;
+        let prompt = "Custom prompt without a tool list";
+        let with_questions = context_tokens(&s, prompt);
+        s.meter.last_context_tokens = 1234;
+        checkpoint(&mut s, prompt);
+        assert_eq!(context_tokens(&s, prompt), 1234);
+        s.preferences.request_user_input = false;
+        assert!(context_tokens(&s, prompt) < with_questions);
+        checkpoint(&mut s, prompt);
+        assert_eq!(context_tokens(&s, prompt), 1234);
     }
 
     #[test]

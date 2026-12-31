@@ -4,7 +4,8 @@ mod tools;
 pub(crate) use tools::Journal;
 
 use crate::{
-    Config, Home, Meter, context::Project, directory, encode, lock, read_json, save, write,
+    Config, Home, Meter, config::ConversationPreferences, context::Project, directory, encode,
+    lock, read_json, save, write,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
@@ -87,6 +88,7 @@ pub struct Session {
     edit_backup: Option<Vec<Value>>,
     pub history: Vec<Record>,
     pub interactive: bool,
+    pub(crate) preferences: ConversationPreferences,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -426,6 +428,7 @@ impl Session {
             history: vec![],
             meter: Meter::default(),
             interactive,
+            preferences: ConversationPreferences::default(),
         })
     }
 
@@ -446,6 +449,7 @@ impl Session {
             edit_backup: None,
             history: vec![],
             interactive,
+            preferences: ConversationPreferences::default(),
         };
         if s.tools_pending()? {
             let _guard = s.lock()?;
@@ -453,6 +457,12 @@ impl Session {
         }
         s.load_snapshot(false)?;
         Ok(s)
+    }
+
+    /// A terminal may open a session originally created with `-p`, and vice versa.
+    pub fn enter_terminal(&mut self, preferences: ConversationPreferences) {
+        self.preferences = preferences;
+        self.interactive = true;
     }
 
     pub(crate) fn reload(&mut self) -> Result<bool> {

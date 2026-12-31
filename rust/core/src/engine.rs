@@ -1,7 +1,7 @@
 //! A single model-driven loop. A completed reply without tool calls ends a submission.
 use crate::{
-    Attachment, Record, Session, auth, compaction, context, hooks, images, session::Journal,
-    trace::Trace, write,
+    Attachment, Record, Session, auth, compaction, config::ConversationPreferences, context, hooks,
+    images, session::Journal, trace::Trace, write,
 };
 use anyhow::{Result, ensure};
 use freehand_openai::{
@@ -339,6 +339,18 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn questions_enabled(&self) -> bool {
+        self.interactive && self.preferences.request_user_input
+    }
+
+    fn progress_updates(&self) -> bool {
+        if self.interactive {
+            self.preferences.progress_updates
+        } else {
+            self.config.progress_updates
+        }
+    }
+
     pub(crate) fn prompt(&self) -> Result<String> {
         let mut prompt = fs::read_to_string(self.path.join("prompt.md"))?
             .replace(
@@ -346,16 +358,21 @@ impl Session {
                 &self.path.join("transcript.json").to_string_lossy(),
             )
             .replace("{image_part}", "an input_image part");
-        if self.interactive {
+        if self.questions_enabled() {
             prompt = prompt.replace("Tool: bash.", "Tools: bash and request_user_input.");
         }
-        if self.config.progress_updates {
+        if self.progress_updates() {
             prompt.push_str(include_str!("../data/progress.md"));
         }
         Ok(prompt)
     }
 
-    fn add_message(&mut self, prompt: Prompt, snapshot: Option<String>) -> Result<()> {
+    fn add_message(
+        &mut self,
+        prompt: Prompt,
+        snapshot: Option<String>,
+        settings: &Value,
+    ) -> Result<()> {
         let text = &prompt.text;
         let images = prompt
             .images
@@ -363,14 +380,14 @@ impl Session {
             .map(|image| image.store(self))
             .collect::<Result<Vec<_>>>()?;
         let first = self.history.is_empty();
-        let project = self.project()?;
+        let project = context::Project::discover(&self.home, &self.config.workdir)?;
         let trusted = self.config.project_instructions;
         let expanded = (!prompt.literal)
             .then(|| project.expand(trusted, text))
             .flatten()
             .unwrap_or_else(|| text.to_owned());
         let message = if first {
-            let message = project.context(trusted)? + &expanded;
+            let message = project.context(trusted, settings)? + &expanded;
             self.rename(Self::prompt_title(text))?;
             write(
                 &self.path.join("task.md"),
@@ -409,7 +426,7 @@ impl Session {
                         literal: prompt.literal,
                         images: prompt.images.len(),
                     };
-                    self.add_message(prompt, None)?;
+                    self.add_message(prompt, None, &Value::Null)?;
                     (run.emit)(delivered);
                 }
             }
@@ -443,6 +460,23 @@ impl Session {
         // Only the terminal accepts queued input. A session can be resumed
         // from either interface, regardless of its creation settings.
         self.interactive = run.incoming.is_some();
+        // Freeze preferences for the whole submission, including queued input and retries.
+        let settings = match self.home.settings() {
+            Ok(settings) => {
+                if self.interactive {
+                    self.preferences =
+                        ConversationPreferences::read(&settings, Some(self.preferences))?;
+                }
+                settings
+            }
+            Err(e) if self.interactive => {
+                (run.emit)(Event::Notice {
+                    text: format!("{e}. Keeping previous conversation settings."),
+                });
+                Value::Null
+            }
+            Err(e) => return Err(e),
+        };
         if self.reload()? {
             (run.emit)(Event::Notice {
                 text: "Recovered session counters from local records. Historical usage totals may be incomplete.".into(),
@@ -454,7 +488,7 @@ impl Session {
             .incoming
             .as_ref()
             .map(|_| uuid::Uuid::new_v4().simple().to_string());
-        self.add_message(prompt, snapshot.clone())?;
+        self.add_message(prompt, snapshot.clone(), &settings)?;
         self.meter.status = "running".into();
         self.save()?;
         let _ = hooks::invoke(self, "on_session_start", json!({}), run.cancel).await;
@@ -495,7 +529,7 @@ impl Session {
         trace: &mut Trace,
         undo: &mut Undo,
     ) -> Result<(Status, String)> {
-        let tools = context::tools(self.interactive);
+        let tools = context::tools(self);
         let start = self.meter.turn;
         let mut empty = 0;
         let mut silence = 0;
@@ -518,7 +552,7 @@ impl Session {
             {
                 return Ok((Status::StoppedMaxTurns, format!("max_turns={max} reached")));
             }
-            let remind = self.config.progress_updates
+            let remind = self.progress_updates()
                 && silence > 0
                 && reminders < 3
                 && (silence >= 5 || last_update.elapsed().as_secs() >= 60);
@@ -945,6 +979,7 @@ impl Session {
             journal.start("", &description)?;
             self.meter.tool_calls += 1;
             let result = match &call.invalid {
+                _ if !self.questions_enabled() => "request_user_input is disabled".into(),
                 Some(reason) => reason.clone(),
                 None => {
                     let mut resume = args["wait"] == true && !matches!(undo.scan, Scan::Off);
@@ -1063,6 +1098,7 @@ impl Session {
                     ..Default::default()
                 },
                 None,
+                &self.home.settings()?,
             )?;
             self.save()?;
         }

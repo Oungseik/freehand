@@ -1,16 +1,17 @@
 use crate::{commands, model_catalog};
 use anyhow::{Context, Result, bail, ensure};
-use freehand_core::context::COMMANDS;
+use freehand_core::config::ConversationPreferences;
+use freehand_core::context::{COMMANDS, Project};
 use freehand_core::{Config, Event, Prompt, Record, Run, Session, Status, Summary, auth};
 use freehand_openai::Client;
 use freehand_tui::{Action, Entry, SessionChoice, Update, View};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io::Write, path::Path, time::Duration};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 
-fn view(s: &Session, ask: bool) -> Result<View> {
-    let project = s.project()?;
+fn view(s: &Session, ask: bool, settings: &Value) -> Result<View> {
+    let project = Project::with_settings(&s.home, &s.config.workdir, settings)?;
     let commands = project.commands(s.config.project_instructions);
     let skills = commands
         .iter()
@@ -53,7 +54,6 @@ fn view(s: &Session, ask: bool) -> Result<View> {
             },
         })
         .collect();
-    let settings = s.home.settings()?;
     Ok(View {
         id: s.id.clone(),
         cwd: s.config.workdir.display().to_string(),
@@ -65,7 +65,7 @@ fn view(s: &Session, ask: bool) -> Result<View> {
         history,
         commands: cmds.into_iter().collect(),
         skills,
-        file_roots: project.file_roots(&settings),
+        file_roots: project.file_roots(settings),
         theme: settings["theme"].as_str().unwrap_or("auto").to_owned(),
         warning: auth::problem(&s.home)?.map(|_| "Type /login to sign in with ChatGPT.".into()),
         trust: (ask && project.trust.is_none()).then(|| project.root.display().to_string()),
@@ -223,13 +223,18 @@ impl Controller {
         self.update(Update::Notice(text.into()));
     }
     fn refresh(&self) -> Result<()> {
-        self.update(Update::Reset(view(&self.session, false)?));
+        let settings = self.session.home.settings()?;
+        self.update(Update::Reset(view(&self.session, false, &settings)?));
         Ok(())
     }
-    fn switch_session(&mut self, next: Session) -> Result<()> {
+    fn switch_session(&mut self, open: impl FnOnce(&Session) -> Result<Session>) -> Result<()> {
+        let settings = self.session.home.settings()?;
+        let preferences = ConversationPreferences::read(&settings, None)?;
+        let mut next = open(&self.session)?;
+        next.enter_terminal(preferences);
         // A saved project can have moved or been deleted. Never leave the
         // controller pointing at a different chat than the one on screen.
-        let next_view = view(&next, false).with_context(|| {
+        let next_view = view(&next, false, &settings).with_context(|| {
             format!(
                 "Cannot open session {} in {}",
                 next.id,
@@ -328,11 +333,15 @@ impl Controller {
                 conversation,
                 files,
             } => {
+                // Check the settings needed to redraw before changing history or files.
+                let settings = conversation
+                    .then(|| self.session.home.settings())
+                    .transpose()?;
                 let (draft, count) = self.session.rewind(number, conversation, files.as_ref())?;
-                if conversation {
+                if let Some(settings) = settings {
                     self.client.invalidate_context();
                     self.update(Update::Rewound {
-                        view: view(&self.session, false)?,
+                        view: view(&self.session, false, &settings)?,
                         draft,
                     });
                 }
@@ -383,11 +392,10 @@ impl Controller {
             if self.slash(cmd, args.trim()).await? {
                 return Ok(false);
             }
-            if self
-                .session
-                .project()?
-                .expand(self.session.config.project_instructions, text)
-                .is_none()
+            let s = &self.session;
+            if !Project::discover(&s.home, &s.config.workdir)?
+                .commands(s.config.project_instructions)
+                .contains_key(&cmd.to_lowercase())
             {
                 self.notice(format!(
                     "Unknown command /{cmd}. Type /help to see the commands."
@@ -654,10 +662,10 @@ impl Controller {
                     .home
                     .find(arg)?
                     .context("No single session matches that ID")?;
-                self.switch_session(Session::open(&s.home, &row.id)?)?;
+                self.switch_session(|s| Session::open(&s.home, &row.id))?;
             }
             "new" | "clear" => {
-                self.switch_session(Session::create(&s.home, s.config.clone(), true)?)?;
+                self.switch_session(|s| Session::create(&s.home, s.config.clone(), true))?;
             }
             "rename" => {
                 let _guard = s.lock()?;
@@ -665,7 +673,7 @@ impl Controller {
                 self.notice(format!("Renamed to {arg}"));
             }
             "fork" | "branch" => {
-                self.switch_session(s.fork()?)?;
+                self.switch_session(Session::fork)?;
             }
             "export" => {
                 let path = if arg.is_empty() {
@@ -770,8 +778,14 @@ impl Controller {
     }
 }
 
-pub async fn start(session: Session, initial: Option<String>, pick: bool, new: bool) -> Result<()> {
-    let initial_view = view(&session, new)?;
+pub async fn start(
+    session: Session,
+    initial: Option<String>,
+    pick: bool,
+    new: bool,
+    settings: &Value,
+) -> Result<()> {
+    let initial_view = view(&session, new, settings)?;
     let ask = initial_view.trust.is_some();
     let (tx, actions) = unbounded_channel();
     let (updates, rx) = unbounded_channel();

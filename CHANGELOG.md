@@ -15,6 +15,8 @@
 - Preview and confirm file changes in `/rewind`. Keep `/undo` one-step. Both
   check only affected paths, so unrelated files no longer block a restore when
   the working tree grows beyond the 64 MiB capture limit.
+- Apply global `request_user_input` and `progress_updates` settings before each
+  terminal turn, including on resume. Changes never interrupt an active turn.
 
 ## 0.2.0
 
