@@ -15,7 +15,7 @@ use anyhow::Result;
 use freehand_core::read_json;
 use issuer::{Issuer, assert_no_secrets};
 use responses::Responses;
-use sandbox::Sandbox;
+use sandbox::{Sandbox, full_history};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 use tokio::{
@@ -198,7 +198,7 @@ async fn interactive(sandbox: &Sandbox, issuer: &Issuer) -> Result<()> {
     let request = resumed.request().await?;
     assert!(request["input"].to_string().contains("First user turn"));
     assert!(
-        !request["instructions"]
+        !request["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("request_user_input")
@@ -352,7 +352,7 @@ async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> R
     tty.send("\x16\r")?;
     let mut socket = Responses::connect(&issuer).await?;
     let first = socket.request().await?;
-    let parts = &first["input"][0]["content"];
+    let parts = &full_history(&first)[0]["content"];
     assert_eq!(parts[1]["type"], "input_image");
     assert_eq!(
         parts[1]["image_url"],
@@ -785,7 +785,7 @@ async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     tty.expect(&["Rewound", "Plan storage"])?;
     tty.send("\x15New task\r")?;
     let fresh = resumed.replay().await?;
-    let items = fresh["input"].as_array().unwrap();
+    let items = full_history(&fresh);
     assert_eq!(items.len(), 1);
     let text = items[0]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("<context>") && text.ends_with("New task"));
@@ -963,7 +963,9 @@ async fn inline_skills_and_external_files_share_a_draft_without_importing_trust(
     tty.send("\tand /alpha, not `/gamma` or /gamma/file or /gamma.rs.\r")?;
     let mut socket = Responses::connect(&issuer).await?;
     let request = socket.request().await?;
-    let text = request["input"][0]["content"][0]["text"].as_str().unwrap();
+    let text = full_history(&request)[0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     for name in ["alpha", "beta"] {
         assert_eq!(
             text.matches(&format!("/{name}/SKILL.md")).count(),
@@ -1020,9 +1022,14 @@ async fn question_session(
 }
 
 fn assert_preferences(request: &Value, questions: bool, progress: bool) {
-    let prompt = request["instructions"].as_str().unwrap();
-    assert_eq!(prompt.contains("request_user_input"), questions);
-    assert_eq!(prompt.contains("## Progress updates"), progress);
+    assert_eq!(request["instructions"], "");
+    if request.get("previous_response_id").is_none() {
+        let prompt = request["input"][0]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(prompt.contains("request_user_input"), questions);
+        assert_eq!(prompt.contains("## Progress updates"), progress);
+    } else {
+        assert!(!request["input"].to_string().contains("coding agent"));
+    }
     let tools = request["tools"][0]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1 + usize::from(questions));
     assert_eq!(tools[0]["name"], "bash");
@@ -2008,7 +2015,7 @@ async fn unsaved_messages_keep_their_images_and_order() -> Result<()> {
     tty.send("\r")?;
     let mut socket = Responses::connect(&issuer).await?;
     let first = socket.request().await?;
-    let image = &first["input"][0]["content"][1]["image_url"];
+    let image = &full_history(&first)[0]["content"][1]["image_url"];
     assert_eq!(*image, format!("data:image/png;base64,{}", sandbox::PNG));
 
     // The first follow-up commits; the second fails; the third is still in the queue.

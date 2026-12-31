@@ -1,4 +1,5 @@
 //! Isolate each CLI process from the real home directory and project.
+use serde_json::Value;
 use std::{env, fs, path::PathBuf, process::Command};
 use tempfile::TempDir;
 
@@ -39,4 +40,16 @@ pub(super) const PNG: &str =
 pub(super) fn png() -> Vec<u8> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     STANDARD.decode(PNG).unwrap()
+}
+
+/// Separate the wire-only Astra instructions from a full transcript replay.
+pub(super) fn full_history(frame: &Value) -> &[Value] {
+    assert!(frame.get("previous_response_id").is_none());
+    assert_eq!(frame["instructions"], "");
+    let (prefix, items) = frame["input"].as_array().unwrap().split_first().unwrap();
+    let text = prefix["content"][0]["text"].as_str().unwrap();
+    assert!(!text.is_empty());
+    assert_eq!(prefix, &freehand_openai::note(text));
+    assert!(!items.contains(prefix));
+    items
 }

@@ -81,6 +81,122 @@ fn extension_requires_matching_input_output_and_settings() {
 }
 
 #[test]
+fn astra_instructions_start_each_chain_but_stay_out_of_deltas_and_history() {
+    let mut api = api();
+    api.model = "gpt-6.3-astra".into();
+    let access = Access::chatgpt("secret".into());
+    let tools = [json!({"type":"function","name":"bash"})];
+    let items = [user("task"), output("reply"), note("status")];
+    let mut req = request(&api, &access, &items[..1]);
+    req.tools = &tools;
+    let settings = req.settings();
+    let (full, input) = req.body(&settings, None);
+    assert_eq!(full["instructions"], "");
+    assert_eq!(full["input"], json!([note("instructions"), user("task")]));
+    assert_eq!(full["prompt_cache_key"], "session");
+    let reply = Reply {
+        items: vec![items[1].clone()],
+        ..Reply::default()
+    };
+    let base = input
+        .unwrap()
+        .completed(Some("resp".into()), settings, &reply);
+    req.items = &items;
+    let wire = |req: &Request<'_>| req.body(&req.settings(), base.as_ref()).0;
+    let delta = wire(&req);
+    assert_eq!(delta["previous_response_id"], "resp");
+    assert_eq!(delta["instructions"], "");
+    assert_eq!(delta["input"], json!([note("status")]));
+    req.prompt = "changed";
+    let replay = wire(&req);
+    assert!(replay.get("previous_response_id").is_none());
+    assert_eq!(replay["input"][0], note("changed"));
+    assert_eq!(&replay["input"].as_array().unwrap()[1..], &items);
+    assert_eq!(items[0], user("task"));
+}
+
+#[test]
+fn astra_prefix_is_separate_from_cache_key_and_excludes_one_off_requests() {
+    let access = Access::chatgpt("secret".into());
+    let tools = [json!({"type":"function","name":"bash"})];
+    let items = [user("task")];
+    for (model, effort, tools, prompt, prefix) in [
+        ("gpt-6.3-astra", "high", tools.as_slice(), "fixed", true),
+        ("other", "high", &tools, "fixed", false),
+        ("gpt-6.3-astra", "persistent", &tools, "fixed", false),
+        ("gpt-6.3-astra", "high", &[], "summary", false),
+        ("gpt-6.3-astra", "high", &tools, "", false),
+    ] {
+        let mut api = api();
+        api.model = model.into();
+        api.reasoning_effort = Some(effort.into());
+        api.extra.insert("prompt_cache_key".into(), json!(false));
+        let mut req = request(&api, &access, &items);
+        req.tools = tools;
+        req.prompt = prompt;
+        let body = req.body(&req.settings(), None).0;
+        assert!(body.get("prompt_cache_key").is_none());
+        if prefix {
+            assert_eq!(body["input"], json!([note(prompt), items[0]]));
+            assert_eq!(body["instructions"], "");
+        } else {
+            assert_eq!(body["input"], json!(items));
+            assert_eq!(body["instructions"], prompt);
+        }
+    }
+}
+
+#[test]
+fn astra_repairs_map_wire_items_not_the_prefix_or_filtered_reasoning() {
+    let mut api = api();
+    api.model = "gpt-6.3-astra".into();
+    let access = Access::chatgpt("secret".into());
+    let items = [
+        user_with_images("first", vec!["one".into()]),
+        json!({"type":"reasoning"}),
+        json!({"type":"reasoning","encrypted_content":"opaque"}),
+        user_with_images("last", vec!["two".into()]),
+    ];
+    let mut req = request(&api, &access, &items[..3]);
+    let tools = [json!({"name":"bash"})];
+    req.tools = &tools;
+    let settings = req.settings();
+    let (_, input) = req.body(&settings, None);
+    let base = input
+        .unwrap()
+        .completed(Some("resp".into()), settings.clone(), &Reply::default());
+    req.items = &items;
+    for (baseline, param, expected) in [
+        (None, "input.1.content.1", vec![(0, 1)]),
+        (None, "input", vec![(0, 1), (3, 1)]),
+        (base.as_ref(), "input[0].content[1]", vec![(3, 1)]),
+        (base.as_ref(), "input", vec![(3, 1)]),
+    ] {
+        let body = req.body(&settings, baseline).0;
+        let mut err = Error::reported(&json!({"code":"invalid_image","param":param}), Some(400));
+        req.locate_error(&mut err, baseline, &body);
+        assert!(
+            matches!(err.rejected_input(), Some(RejectedInput::Images(parts)) if parts == &expected)
+        );
+    }
+    let body = req.body(&settings, None).0;
+    for diagnostic in [
+        json!({"param":"input[0].content[0]", "code":"invalid_image"}),
+        json!({"param":"input.0"}),
+        json!({"message":"input[0].content: invalid type"}),
+        json!({"message":"Invalid value: Input.0"}),
+        json!({"param":"input", "message":"Invalid value: input[0]", "code":"invalid_image"}),
+    ] {
+        let mut err = Error::reported(&diagnostic, Some(400));
+        req.locate_error(&mut err, None, &body);
+        assert!(
+            !err.rejects_input() && err.rejected_input().is_none(),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
 fn full_input_replays_only_portable_reasoning_and_call_fields() {
     let mut api = api();
     api.extra.insert("max_output_tokens".into(), json!(20));

@@ -594,19 +594,7 @@ impl Client {
                             reply
                         })
                         .map_err(|mut e| {
-                            if let Error::Http {
-                                rejected: Some(target),
-                                param,
-                                ..
-                            } = &mut e
-                            {
-                                target.locate(
-                                    param.as_deref(),
-                                    request.items,
-                                    c.baseline.as_ref(),
-                                    &body,
-                                );
-                            }
+                            request.locate_error(&mut e, c.baseline.as_ref(), &body);
                             e.redact(request.access.bearer())
                         });
                     stats.error_type = result.as_ref().err().map(Error::diagnostic);

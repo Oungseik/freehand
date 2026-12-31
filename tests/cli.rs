@@ -2,7 +2,7 @@
 #[path = "support/sandbox.rs"]
 mod sandbox;
 
-use sandbox::Sandbox;
+use sandbox::{Sandbox, full_history};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -243,7 +243,7 @@ fn skills_use_only_the_personal_and_trusted_project_agents_directories() {
         String::from_utf8_lossy(&out.stderr)
     );
     let requests = worker.join().unwrap();
-    let text = requests[0]["input"][0]["content"][0]["text"]
+    let text = full_history(&requests[0])[0]["content"][0]["text"]
         .as_str()
         .unwrap();
     assert!(text.contains("Personal instructions") && text.contains("Project instructions"));
@@ -329,16 +329,17 @@ fn shell_edits_context_and_resume_keeps_the_unedited_history() {
     assert_eq!(req[0]["tools"].as_array().unwrap().len(), 1);
     assert_eq!(req[0]["tools"][0]["tools"][0]["name"], "bash");
     assert!(
-        req[0]["input"][0]["content"][0]["text"]
+        full_history(&req[0])[0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("project instructions")
     );
     assert!(req.iter().all(|r| r.get("previous_response_id").is_none()));
-    assert_eq!(req[1]["input"][0]["content"], "edited");
-    assert_eq!(req[1]["input"][1]["call_id"], "call-1");
+    let edited = full_history(&req[1]);
+    assert_eq!(edited[0]["content"], "edited");
+    assert_eq!(edited[1]["call_id"], "call-1");
     assert!(
-        req[1]["input"][2]["output"]
+        edited[2]["output"]
             .as_str()
             .unwrap()
             .starts_with("alpha\n[exit 0,")
@@ -480,7 +481,7 @@ fn rejected_edit_restores_a_known_good_transcript() {
         ),
         (
             422,
-            json!({"error":{"message":"input[0].content: invalid type"}}),
+            json!({"error":{"message":"input[1].content: invalid type"}}),
         ),
         reply("recovered"),
     ]);
@@ -490,7 +491,7 @@ fn rejected_edit_restores_a_known_good_transcript() {
     assert_eq!(events.last().unwrap()["summary"], "recovered");
     let req = worker.join().unwrap();
     assert!(req[1]["input"].to_string().contains("edited bad message"));
-    let restored = req[2]["input"].as_array().unwrap();
+    let restored = full_history(&req[2]);
     assert!(
         !restored
             .iter()
@@ -541,7 +542,7 @@ fn rejected_edit_keeps_the_follow_up_that_triggered_validation() {
         (
             0,
             json!([{"type":"response.failed","response":{"error":{
-                "type":"invalid_request_error","param":"input[0].content","message":"Invalid value"
+                "type":"invalid_request_error","param":"input[1].content","message":"Invalid value"
             }}}]),
         ),
         reply("recovered"),
@@ -556,7 +557,7 @@ fn rejected_edit_keeps_the_follow_up_that_triggered_validation() {
     .unwrap();
     s.run(&["-c", "-p", "new instruction"]);
     let requests = worker.join().unwrap();
-    assert_eq!(requests[1]["input"][0]["content"], 42);
+    assert_eq!(full_history(&requests[1])[0]["content"], 42);
     let restored = requests[2]["input"].to_string();
     assert!(restored.contains("first answer"));
     assert_eq!(restored.matches("new instruction").count(), 1);
@@ -589,6 +590,22 @@ fn configuration_failure_leaves_an_edit_pending_across_resume() {
             .unwrap()
             .contains("Unsupported setting")
     );
+    // The prefix is a setting, not the edited transcript. Even an input
+    // rejection at its wire index must leave the edit pending.
+    let (url, worker) = server(vec![(
+        400,
+        json!({"error":{
+            "param":"input[0].content", "message":"Invalid instructions"
+        }}),
+    )]);
+    s.configure(&url, json!({"unbounded_connection_retries":false}));
+    let out = s.cmd().args(["-c", "-p", "check edit"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Invalid instructions"));
+    assert_eq!(
+        full_history(&worker.join().unwrap()[0])[0]["content"],
+        "new context"
+    );
     let (url, worker) = server(vec![
         (
             400,
@@ -599,11 +616,11 @@ fn configuration_failure_leaves_an_edit_pending_across_resume() {
     s.configure(&url, json!({}));
     s.run(&["-c", "-p", "try again"]);
     let requests = worker.join().unwrap();
-    assert_eq!(requests[0]["input"][0]["content"], "new context");
+    assert_eq!(full_history(&requests[0])[0]["content"], "new context");
     let restored = requests[1]["input"].to_string();
     assert!(restored.contains("original task") && restored.contains("try again"));
     assert!(
-        requests[1]["input"][2]["output"]
+        full_history(&requests[1])[2]["output"]
             .as_str()
             .unwrap()
             .starts_with("recorded")
@@ -808,8 +825,11 @@ fn payload_limit_keeps_earlier_images_without_repair_or_compaction() {
     let saved = freehand_core::read_json(&path).unwrap();
     s.run(&["-c", "-p", "continue"]);
     let requests = worker.join().unwrap();
-    assert_eq!(saved["items"], requests[1]["input"]);
-    assert_eq!(requests[2]["input"][0]["content"][1], image);
+    assert_eq!(
+        saved["items"].as_array().unwrap(),
+        full_history(&requests[1])
+    );
+    assert_eq!(full_history(&requests[2])[0]["content"][1], image);
 }
 
 #[test]
@@ -978,7 +998,10 @@ fn exhausted_context_during_summary_keeps_prior_history_and_charges_usage() {
     assert_eq!(events.iter().filter(|e| e["type"] == "text").count(), 1);
     let dir = PathBuf::from(events[0]["path"].as_str().unwrap());
     let saved = freehand_core::read_json(&dir.join("transcript.json")).unwrap();
-    assert_eq!(saved["items"], requests[1]["input"]);
+    assert_eq!(
+        saved["items"].as_array().unwrap(),
+        full_history(&requests[1])
+    );
 }
 
 #[test]
@@ -1008,7 +1031,7 @@ fn rejected_compaction_restores_the_pending_edit_and_stops() {
         reply("concise checkpoint"),
         (
             400,
-            json!({"error":{"param":"input[0]","message":"Invalid message"}}),
+            json!({"error":{"param":"input[1]","message":"Invalid message"}}),
         ),
     ]);
     s.configure(&url, json!({"unbounded_connection_retries":false,"compaction":{"enabled":true,"threshold_tokens":1,"keep_recent_tokens":0}}));
@@ -1068,7 +1091,7 @@ fn overflow_after_resuming_an_unvalidated_summary_restores_later_input() {
     let dir = PathBuf::from(paused[0]["path"].as_str().unwrap());
     let restored = freehand_core::read_json(&dir.join("transcript.json")).unwrap();
     let items = restored["items"].as_array().unwrap();
-    let original = requests[1]["input"].as_array().unwrap();
+    let original = full_history(&requests[1]);
     assert_eq!(items.len(), original.len() + 1);
     assert_eq!(&items[..original.len()], original);
     assert_eq!(
@@ -1344,7 +1367,7 @@ fn rejected_encrypted_item_does_not_discard_the_other_reasoning_or_completed_wor
     };
     let reject = (
         400,
-        json!({"error":{"code":"invalid_encrypted_content","param":"input[1].encrypted_content"}}),
+        json!({"error":{"code":"invalid_encrypted_content","param":"input[2].encrypted_content"}}),
     );
     let (url, worker) = server(vec![
         with_reasoning(bash("echo ran >> count; printf result"), "rejected"),
@@ -1359,7 +1382,7 @@ fn rejected_encrypted_item_does_not_discard_the_other_reasoning_or_completed_wor
     s.run(&["-c", "-p", "check the result"]);
     let requests = worker.join().unwrap();
     let mut expected = requests[2]["input"].as_array().unwrap().clone();
-    assert_eq!(expected.remove(1)["encrypted_content"], "rejected");
+    assert_eq!(expected.remove(2)["encrypted_content"], "rejected");
     assert!(expected.iter().any(|i| i["encrypted_content"] == "valid"));
     assert!(expected.iter().any(|i| i["type"] == "function_call_output"));
     assert_eq!(requests[3]["input"], json!(expected));
@@ -1390,7 +1413,7 @@ fn repeated_input_rejection_stops_after_one_repair() {
     );
     let reject = (
         400,
-        json!({"error":{"code":"invalid_encrypted_content","param":"input[2].encrypted_content"}}),
+        json!({"error":{"code":"invalid_encrypted_content","param":"input[3].encrypted_content"}}),
     );
     let (url, worker) = server(vec![
         response,
@@ -1405,8 +1428,8 @@ fn repeated_input_rejection_stops_after_one_repair() {
     assert!(!failed.status.success());
     s.run(&["-c", "-p", "manual follow-up"]);
     let requests = worker.join().unwrap();
-    assert_eq!(requests[2]["input"][2]["encrypted_content"], "second");
-    assert_eq!(requests[3]["input"][2]["encrypted_content"], "second");
+    assert_eq!(full_history(&requests[2])[2]["encrypted_content"], "second");
+    assert_eq!(full_history(&requests[3])[2]["encrypted_content"], "second");
     assert!(
         requests[3]["input"]
             .to_string()
@@ -1452,7 +1475,7 @@ fn hard_kill_mid_batch_preserves_results_and_bounds_uncertainty() {
         batch,
         (
             400,
-            json!({"error":{"code":"invalid_request_error","param":"input[0]","message":"Invalid input item"}}),
+            json!({"error":{"code":"invalid_request_error","param":"input[1]","message":"Invalid input item"}}),
         ),
         reply("resumed"),
         reply("again"),
@@ -1464,7 +1487,7 @@ fn hard_kill_mid_batch_preserves_results_and_bounds_uncertainty() {
     let done = json_lines(&s.run(&["-c", "-p", "verify first", "--json"]));
     s.run(&["-c", "-p", "continue"]);
     let requests = worker.join().unwrap();
-    assert_eq!(requests[1]["input"][0]["content"], "shortened");
+    assert_eq!(full_history(&requests[1])[0]["content"], "shortened");
     for req in &requests[1..] {
         let items = req["input"].as_array().unwrap();
         let ids = |kind: &str| {
@@ -1616,6 +1639,9 @@ fn compaction_uses_a_tool_free_request_and_archives_history() {
             .all(|r| r.get("previous_response_id").is_none())
     );
     assert_eq!(requests[1]["tools"], json!([]));
+    assert!(!requests[1]["instructions"].as_str().unwrap().is_empty());
+    assert_ne!(requests[1]["input"][0], requests[0]["input"][0]);
+    assert_eq!(requests[2]["input"][0], requests[0]["input"][0]);
     assert!(requests[1]["input"].to_string().contains("remember this"));
     assert!(requests[2]["input"].to_string().contains("<summary>"));
     assert!(requests[2]["input"].to_string().contains("keep going"));
@@ -1674,10 +1700,11 @@ fn model_can_attach_a_local_image_then_remove_the_original() {
     for frame in &requests[2..] {
         assert!(!frame["input"].to_string().contains("discarded-output"));
     }
-    let url = &requests[2]["input"][0]["content"][0]["image_url"];
+    let content = &full_history(&requests[2])[0]["content"];
+    let url = &content[0]["image_url"];
     assert!(url.as_str().unwrap().starts_with("data:image/png;base64,"));
     for i in [1, 2] {
-        let part = &requests[2]["input"][0]["content"][i];
+        let part = &content[i];
         assert_eq!(part["type"], "input_text");
         assert!(part["text"].as_str().unwrap().contains("image not sent"));
     }
@@ -1686,7 +1713,7 @@ fn model_can_attach_a_local_image_then_remove_the_original() {
     assert!(!requests[3]["input"].to_string().contains("data:image/png"));
     assert!(requests[4].get("previous_response_id").is_none());
     assert!(
-        requests[4]["input"][0]["content"][0]["text"]
+        full_history(&requests[4])[0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("image not sent")
@@ -1733,6 +1760,20 @@ fn tool_results_only_cross_the_wire_once_and_trace_matches() {
     s.configure(&url, json!({}));
     let events = json_lines(&s.run(&["-p", "first task", "--json"]));
     let requests = worker.join().unwrap();
+    let id = events[0]["id"].as_str().unwrap();
+    let full = s.run(&["trace", id, "--request", "1"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&full.stdout).unwrap(),
+        requests[0]
+    );
+    let saved = freehand_core::read_json(&s.home.join("sessions").join(id).join("transcript.json"))
+        .unwrap();
+    assert!(
+        !saved["items"]
+            .as_array()
+            .unwrap()
+            .contains(&requests[0]["input"][0])
+    );
     for (i, expected) in [(1, "result-one"), (2, "result-two")] {
         assert_eq!(requests[i]["previous_response_id"], format!("resp_{i}"));
         let items = requests[i]["input"].as_array().unwrap();
@@ -1743,12 +1784,7 @@ fn tool_results_only_cross_the_wire_once_and_trace_matches() {
             .collect();
         assert_eq!(outputs, [expected]);
         assert!(!requests[i]["input"].to_string().contains("first task"));
-        let recorded = s.run(&[
-            "trace",
-            events[0]["id"].as_str().unwrap(),
-            "--request",
-            &(i + 1).to_string(),
-        ]);
+        let recorded = s.run(&["trace", id, "--request", &(i + 1).to_string()]);
         assert_eq!(
             serde_json::from_slice::<Value>(&recorded.stdout).unwrap(),
             requests[i]
@@ -1822,6 +1858,18 @@ fn lost_socket_or_evicted_id_resends_context_without_reexecuting_bash() {
         let requests = worker.join().unwrap();
         assert_eq!(requests[1]["previous_response_id"], "resp_1");
         assert!(requests[2].get("previous_response_id").is_none());
+        let prefix = &requests[0]["input"][0];
+        assert_eq!(prefix["role"], "developer");
+        for (i, frame) in requests.iter().enumerate() {
+            assert_eq!(frame["instructions"], "");
+            let copies = frame["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| *v == prefix)
+                .count();
+            assert_eq!(copies, usize::from(i == 0 || i == 2));
+        }
         assert!(requests[2]["input"].to_string().contains("first task"));
         assert!(requests[2]["input"].to_string().contains("tool-result"));
         assert!(!requests[2]["input"].to_string().contains("discard this"));
@@ -1950,7 +1998,7 @@ fn invalid_image_repair_is_selective_durable_and_restarts_the_chain() {
         ),
         (
             0,
-            json!([{"type":"response.failed","response":{"error":{"code":"invalid_image_format","param":"input[0].content[2].image_url","message":"Invalid image"}}}]),
+            json!([{"type":"response.failed","response":{"error":{"code":"invalid_image_format","param":"input[1].content[2].image_url","message":"Invalid image"}}}]),
         ),
         bash("printf checked"),
         reply("fixed"),
@@ -1967,20 +2015,20 @@ fn invalid_image_repair_is_selective_durable_and_restarts_the_chain() {
     assert!(!failed.status.success());
     s.run(&["-c", "-p", "try again"]);
     let req = worker.join().unwrap();
-    assert_eq!(req[1]["input"][0]["content"][2]["type"], "input_image");
-    assert!(req[2].get("previous_response_id").is_none());
-    let parts = &req[2]["input"][0]["content"];
+    let original = full_history(&req[1]);
+    let repaired = full_history(&req[2]);
+    assert_eq!(original[0]["content"][2]["type"], "input_image");
+    let parts = &repaired[0]["content"];
     assert_eq!(parts[0]["text"], "keep the caption");
     assert_eq!(parts[1]["image_url"], "https://example.org/a.png");
     assert_eq!(parts[2]["type"], "input_text");
     assert!(parts[2]["text"].as_str().unwrap().contains("rejected"));
-    assert_eq!(req[2]["input"][1], req[1]["input"][1]);
-    assert_eq!(req[2]["input"][2], req[1]["input"][2]);
+    assert_eq!(&repaired[1..3], &original[1..3]);
     assert_eq!(req[3]["previous_response_id"], "resp_3");
     for frame in &req[4..6] {
-        assert_eq!(frame["input"][0]["content"], *parts);
+        assert_eq!(full_history(frame)[0]["content"], *parts);
     }
-    assert_eq!(req[6]["input"][0]["content"][1]["type"], "input_text");
+    assert_eq!(full_history(&req[6])[0]["content"][1]["type"], "input_text");
     assert!(req[6]["input"].to_string().contains("try again"));
     s.run(&["trace", events[0]["id"].as_str().unwrap(), "--verify"]);
 }
@@ -2035,17 +2083,17 @@ fn image_append_preserves_the_reasoning_and_tool_prefix() {
     s.configure(&url, json!({}));
     s.run(&["-p", "inspect"]);
     let requests = worker.join().unwrap();
-    let input = &requests[1]["input"];
     // Continuation starts at the tool result. A replay must keep the original prefix.
-    let offset = if requests[1].get("previous_response_id").is_some() {
-        0
+    let tail = if requests[1].get("previous_response_id").is_some() {
+        requests[1]["input"].as_array().unwrap().as_slice()
     } else {
+        let input = full_history(&requests[1]);
         assert_eq!(input[1]["encrypted_content"], "prefix");
         assert_eq!(input[2]["type"], "function_call");
-        3
+        &input[3..]
     };
-    assert_eq!(input[offset]["type"], "function_call_output");
-    assert_eq!(input[offset + 1]["content"][1]["type"], "input_image");
+    assert_eq!(tail[0]["type"], "function_call_output");
+    assert_eq!(tail[1]["content"][1]["type"], "input_image");
 }
 
 #[test]

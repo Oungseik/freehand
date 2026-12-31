@@ -2,7 +2,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Reply, Request};
+use crate::{Error, Reply, Request, note};
 
 /// The cached prefix includes the model's output but excludes locally executed
 /// tool results. Only the server on this particular socket has that prefix.
@@ -109,6 +109,15 @@ impl Request<'_> {
         settings
     }
 
+    // Astra renders top-level instructions after the cacheable messages. Only
+    // agent requests have tools; summaries and `check` keep their own instructions.
+    fn prefix_instructions(&self) -> bool {
+        self.api.model == "gpt-6.3-astra"
+            && self.api.reasoning_effort.as_deref() != Some("persistent")
+            && !self.tools.is_empty()
+            && !self.prompt.is_empty()
+    }
+
     pub(crate) fn body(
         &self,
         settings: &Value,
@@ -123,7 +132,16 @@ impl Request<'_> {
         } else {
             (Fingerprint::default(), self.items)
         };
-        let mut input = items.to_vec();
+        // Preserve the real prompt in the baseline settings. A delta inherits
+        // the developer message from the previous response on this socket.
+        let mut input = Vec::with_capacity(items.len() + 1);
+        if self.prefix_instructions() {
+            body["instructions"] = json!("");
+            if body.get("previous_response_id").is_none() {
+                input.push(note(self.prompt));
+            }
+        }
+        input.extend_from_slice(items);
         input.retain_mut(|item| {
             let kind = item["type"].as_str();
             if !on_wire(item) {
@@ -143,6 +161,52 @@ impl Request<'_> {
         body["input"] = Value::Array(input);
         (body, reusable.then(|| prefix.extend(items)))
     }
+
+    pub(crate) fn locate_error(
+        &self,
+        error: &mut Error,
+        baseline: Option<&Baseline>,
+        body: &Value,
+    ) {
+        let Error::Http {
+            param,
+            message,
+            rejected,
+            ..
+        } = error
+        else {
+            return;
+        };
+        let delta = body.get("previous_response_id").is_some();
+        let prefixed = !delta && self.prefix_instructions();
+        // A problem with our synthetic message must not roll back an edit or summary.
+        if prefixed && targets_first_input(param.as_deref(), message) {
+            *param = Some("instructions".into());
+            *rejected = None;
+            return;
+        }
+        if let Some(target) = rejected {
+            let start = baseline.filter(|_| delta).map_or(0, |b| b.count);
+            let wire = body["input"].as_array().expect("request input");
+            target.locate(
+                param.as_deref(),
+                self.items,
+                start,
+                wire,
+                usize::from(prefixed),
+            );
+        }
+    }
+}
+
+// Some rejections only identify the field in the diagnostic, even when
+// the API also supplies a generic `param: "input"`.
+fn targets_first_input(param: Option<&str>, message: &str) -> bool {
+    let field = param.filter(|p| *p != "input").unwrap_or(message);
+    field
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '[' | ']' | '.'))
+        .any(|p| p.starts_with("input[0]") || p == "input.0" || p.starts_with("input.0."))
 }
 
 /// Coordinates in the local transcript, not the possibly incremental wire input.
@@ -207,12 +271,13 @@ impl RejectedInput {
     // Map input[n].content[m] (or input.n.content.m) through exactly the
     // filtering and prefix selection used to send this attempt. Without an
     // index, limit repair to parts that actually reached the wire.
-    pub(crate) fn locate(
+    fn locate(
         &mut self,
         param: Option<&str>,
         items: &[Value],
-        baseline: Option<&Baseline>,
-        body: &Value,
+        start: usize,
+        wire: &[Value],
+        offset: usize,
     ) {
         let mut fields = param
             .unwrap_or("input")
@@ -230,16 +295,12 @@ impl RejectedInput {
         } else {
             None
         };
-        let start = baseline
-            .filter(|_| body.get("previous_response_id").is_some())
-            .map_or(0, |b| b.count);
         let local = items
             .iter()
             .enumerate()
             .skip(start)
             .filter(|(_, v)| on_wire(v));
-        let wire = body["input"].as_array().expect("request input");
-        for (i, ((n, _), item)) in local.zip(wire).enumerate() {
+        for ((n, _), (i, item)) in local.zip(wire.iter().enumerate().skip(offset)) {
             if index.is_some_and(|j| j != i) {
                 continue;
             }

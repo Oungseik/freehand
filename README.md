@@ -85,6 +85,12 @@ that produced it. If the socket drops during Bash, the command keeps running. On
 reconnection, Freehand sends the current context once, then returns to sending only
 new items with `previous_response_id`.
 
+For `gpt-6.3-astra`, Freehand sends the agent instructions as the first developer
+message on each full request so they can be cached with the conversation. A
+continuation inherits them instead of sending them again. Changing the instructions
+starts a new chain. The extra message appears in the request trace, not in
+`transcript.json`. Summaries and `freehand check` keep their own instructions.
+
 The model can shorten or reorganize `transcript.json` with Bash during a task.
 The next request sends the edited history plus the current calls and results. If the
 only change is to append image messages, Freehand sends those after the tool results
