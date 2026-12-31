@@ -12,6 +12,9 @@
   Reclaim unused file versions and preview cleanup with `gc --dry-run`. Skip
   partial downloads and disable undo for the whole turn if space is low or
   changed file contents exceed 100 MiB across question waits.
+- Preview and confirm file changes in `/rewind`. Keep `/undo` one-step. Both
+  check only affected paths, so unrelated files no longer block a restore when
+  the working tree grows beyond the 64 MiB capture limit.
 
 ## 0.2.0
 

@@ -560,9 +560,12 @@ async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     socket.request().await?;
     socket.answer("Which database?").await?;
     tty.expect(&["Which database?", "Ask anything"])?;
+    fs::write(sandbox.project.join("config"), "original")?;
     tty.send("Use Postgres\r")?;
     socket.request().await?;
-    socket.bash("echo postgres > database").await?;
+    socket
+        .bash("echo postgres > database; echo updated > config; touch index1 index2 index3")
+        .await?;
     socket.request().await?;
     socket.answer("Created database").await?;
     tty.expect(&["Created database", "Ask anything"])?;
@@ -587,12 +590,44 @@ async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     tty.expect(&["Nothing was restored", "Indexed"])?;
     assert_eq!(fs::read_to_string(&database)?, "manual change");
     fs::write(&database, "postgres\n")?;
-    tty.send("/rewind 2\r")?;
-    tty.expect(&["Rewind before #2: Use Postgres"])?;
-    tty.send("\x1b[B\r")?;
+    for cancel in [true, false] {
+        tty.send("/rewind 2\r")?;
+        tty.expect(&["Rewind before #2: Use Postgres", "Preview files"])?;
+        tty.send("\x1b[B\r")?;
+        tty.expect(&[
+            "Rewind #2 · 5 files",
+            "← 1/2 →",
+            "Restore  \"config\"",
+            "Delete",
+            "\"database\"",
+            "Rewind conversation and files",
+        ])?;
+        assert_eq!(fs::read_to_string(&database)?, "postgres\n");
+        tty.send("\x1b[C")?;
+        tty.expect(&["← 2/2 →", "\"index3\"", "Cancel"])?;
+        tty.send("\x1b[D")?;
+        tty.expect(&["← 1/2 →", "\"database\""])?;
+        if cancel {
+            tty.resize(48, 5)?;
+            tty.expect(&[
+                "← 1/3 →",
+                "\"database\"",
+                "Rewind conversation and files",
+                "Cancel",
+            ])?;
+            tty.resize(90, 24)?;
+            tty.expect(&["← 1/2 →", "\"index2\""])?;
+            tty.send("\x1b")?;
+            tty.expect(&["Indexed", "Ask anything"])?;
+        } else {
+            tty.send("\r")?;
+        }
+    }
     tty.expect(&["Which database?", "Use Postgres", "Rewound"])?;
     assert!(!database.exists());
     assert!(sandbox.project.join("notes").exists());
+    assert_eq!(fs::read(sandbox.project.join("config"))?, b"original");
+    assert!(!sandbox.project.join("index3").exists());
     tty.send("\x15Use SQLite\r")?;
     let input = socket.replay().await?["input"].to_string();
     for keep in ["Plan storage", "Which database?", "Use SQLite"] {
@@ -639,10 +674,36 @@ async fn rewind_replaces_a_decision_on_the_wire_and_on_resume() -> Result<()> {
     tty.send("/rewind 1\r")?;
     tty.expect(&["Rewind before #1", "Files only"])?;
     tty.send("\x1b[B\x1b[B\r")?;
+    tty.expect(&[
+        "Rewind #1 · 1 file",
+        "Delete",
+        "\"database\"",
+        "Restore files only",
+    ])?;
+    fs::write(&database, "late edit")?;
+    tty.send("\r")?;
+    tty.expect(&["Nothing was restored", "Confirmed"])?;
+    assert_eq!(fs::read_to_string(&database)?, "late edit");
+    fs::write(&database, "sqlite\n")?;
+    tty.send("/rewind 1\r")?;
+    tty.expect(&["Rewind before #1", "Files only"])?;
+    tty.send("\x1b[B\x1b[B\r")?;
+    tty.expect(&["Restore files only"])?;
+    tty.send("\r")?;
     tty.expect(&["Restored 1 file", "Confirmed"])?;
     assert!(!database.exists());
     tty.send("/rewind 1\r")?;
     tty.expect(&["No file snapshot"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["Ask anything"])?;
+    let history = fs::read_dir(sandbox.home.join("sessions"))?
+        .next()
+        .unwrap()?
+        .path()
+        .join(".state/snapshots/history.json");
+    fs::write(&history, "broken")?;
+    tty.send("/rewind 1\r")?;
+    tty.expect(&["Unreadable file history", "Conversation only"])?;
     tty.send("\r")?;
     tty.expect(&["Rewound", "Plan storage"])?;
     tty.send("\x15New task\r")?;

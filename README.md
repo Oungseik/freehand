@@ -261,13 +261,17 @@ press End to follow new messages again. In most terminals, hold Shift while
 dragging to use the terminal’s own selection instead of Freehand’s Visual mode.
 
 To change an answer, run `/rewind` when Freehand is idle. Type to filter your
-prompts or use ↑ / ↓, then press Enter. Choose what to restore and press Enter
-again, or Esc to cancel:
+prompts or use ↑ / ↓, then press Enter. Choose what to restore:
 
 - **Conversation only** (default) removes that prompt and everything after it
   from the chat and model context. The original prompt opens as an editable draft.
 - **Conversation and files** also restores recorded file changes from that prompt onward.
 - **Files only** restores those changes without removing any messages.
+
+Choosing a file option opens a preview. Check which files will be restored or
+removed, use ← / → to page through longer lists, then press Enter to confirm or
+Esc to cancel. If there are no net changes, the individual undo points stay
+available. You can rewind the conversation even if file history is unreadable.
 
 Rewinding changes the saved session. Use `/fork` first if you want to keep the
 original conversation. Usage totals, traces and command logs are not erased.
@@ -291,14 +295,18 @@ two Bash writes, Freehand disables undo for that turn rather than overwriting yo
 edit. Outside those waits, avoid editing files while Bash is active: snapshots
 compare file contents and cannot tell which process changed them.
 
-File undo checks for later changes before restoring. It leaves the Git index and
-conversation intact. Each session keeps the **latest 100 interactive undo points**,
+`/undo` restores the last turn in one step, without a preview. It leaves the
+conversation intact. Both `/undo` and `/rewind` check only affected paths and
+their parents, not the whole working tree. If a later edit conflicts, Freehand
+stops before writing. Neither command changes the Git index.
+
+Each session keeps the **latest 100 interactive undo points**,
 regardless of age. Empty turns and gaps count toward that limit. `/diff all` covers
 only the retained points. Headless (`-p`) turns do not record file snapshots.
 
 Snapshots skip links, ignored files, nested repositories, common build directories,
 partial downloads (`.part`, `.crdownload`, `.download`) and files over 1 MiB.
-Each scan is limited to 64 MiB. A turn can capture up to 100 MiB of changed file
+Each capture scan is limited to 64 MiB. A turn can capture up to 100 MiB of changed file
 contents, counting both versions across all question waits. Before saving changed
 files, Freehand checks for enough space to leave 512 MiB free in the session store.
 If either limit is exceeded or space is low, the turn continues without file undo

@@ -365,7 +365,7 @@ fn shell_edits_context_and_resume_keeps_the_unedited_history() {
     fs::write(dir.join("transcript.json"), r#"{"items":[]}"#).unwrap();
     let mut edited = session.fork().unwrap();
     assert!(edited.items.is_empty());
-    edited.rewind(2, true, false).unwrap();
+    edited.rewind(2, true, None).unwrap();
     assert_eq!(edited.items[0]["content"], "edited");
     assert!(!json!(edited.items).to_string().contains("next request"));
 }
@@ -1630,7 +1630,7 @@ fn compaction_uses_a_tool_free_request_and_archives_history() {
     let session = freehand_core::Session::open(&home, id).unwrap();
     let mut fork = session.fork().unwrap();
     home.trash(id).unwrap();
-    fork.rewind(2, true, false).unwrap();
+    fork.rewind(2, true, None).unwrap();
     let reopened = freehand_core::Session::open(&home, &fork.id).unwrap();
     let restored = json!(reopened.items).to_string();
     assert!(restored.contains("first answer") && !restored.contains("<summary>"));

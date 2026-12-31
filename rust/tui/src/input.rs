@@ -165,6 +165,7 @@ pub(crate) struct Menu {
     pub query: String,
     pub options: Vec<(String, String)>,
     pub selected: usize,
+    pub file_page: usize,
 }
 
 impl Menu {
@@ -173,6 +174,7 @@ impl Menu {
             kind,
             options,
             selected: 0,
+            file_page: 0,
             query: String::new(),
         }
     }
@@ -808,6 +810,12 @@ impl State {
                 Char('u') if ctrl && !menu.completing() => {
                     menu.query.clear();
                     menu.selected = 0;
+                }
+                Left | PageUp if matches!(menu.kind, Kind::Confirm { .. }) => {
+                    menu.file_page = menu.file_page.saturating_sub(1);
+                }
+                Right | PageDown if matches!(menu.kind, Kind::Confirm { .. }) => {
+                    menu.file_page = menu.file_page.saturating_add(1);
                 }
                 Tab if matches!(menu.kind, Kind::Confirm { .. }) => (),
                 Tab | Enter if !alt => return self.choose(menu, key.code == Tab),

@@ -92,9 +92,9 @@ fn session_choice(row: Summary, preview: Option<String>, all: bool) -> SessionCh
     }
 }
 
-fn restored(count: usize) -> String {
+fn file_count(count: usize) -> String {
     let unit = if count == 1 { "file" } else { "files" };
-    format!("Restored {count} {unit}")
+    format!("{count} {unit}")
 }
 
 fn entries(options: &[&str]) -> Vec<(String, String)> {
@@ -292,12 +292,43 @@ impl Controller {
                 literal: true,
                 ..Default::default()
             },
+            Action::PreviewRewind {
+                number,
+                conversation,
+            } => {
+                let files = self.session.preview_rewind(number)?;
+                let count = files.files().len();
+                if count == 0 {
+                    self.notice("No file changes to restore.");
+                    if !conversation {
+                        return Ok(false);
+                    }
+                }
+                let label = match (conversation, count) {
+                    (false, _) => "Restore files only",
+                    (true, 0) => "Rewind conversation only",
+                    (true, _) => "Rewind conversation and files",
+                };
+                self.update(Update::Confirm {
+                    title: format!("Rewind #{number} · {}", file_count(count)),
+                    choices: vec![(
+                        label,
+                        "",
+                        Action::Rewind {
+                            number,
+                            conversation,
+                            files: Some(files),
+                        },
+                    )],
+                });
+                return Ok(false);
+            }
             Action::Rewind {
                 number,
                 conversation,
                 files,
             } => {
-                let (draft, count) = self.session.rewind(number, conversation, files)?;
+                let (draft, count) = self.session.rewind(number, conversation, files.as_ref())?;
                 if conversation {
                     self.client.invalidate_context();
                     self.update(Update::Rewound {
@@ -305,8 +336,8 @@ impl Controller {
                         draft,
                     });
                 }
-                let scope = if files {
-                    restored(count)
+                let scope = if count > 0 {
+                    format!("Restored {}", file_count(count))
                 } else {
                     "Files unchanged".into()
                 };
@@ -543,12 +574,17 @@ impl Controller {
             "rewind" => {
                 let number = arg.parse().context("Use /rewind to choose a prompt")?;
                 let (text, files) = s.rewind_options(number)?;
-                let action = |conversation, files| Action::Rewind { number, conversation, files };
-                let detail = if files { "Keep file changes" } else { "No file snapshot" };
-                let mut choices = vec![("Conversation only", detail, action(true, false))];
-                if files {
-                    choices.push(("Conversation and files", "Restore both", action(true, true)));
-                    choices.push(("Files only", "Keep conversation", action(false, true)));
+                let detail = match files {
+                    Ok(true) => "Keep file changes",
+                    Ok(false) => "No file snapshot",
+                    Err(_) => "Unreadable file history",
+                };
+                let chat = Action::Rewind { number, conversation: true, files: None };
+                let mut choices = vec![("Conversation only", detail, chat)];
+                if matches!(files, Ok(true)) {
+                    let preview = |conversation| Action::PreviewRewind { number, conversation };
+                    choices.push(("Conversation and files", "Preview files", preview(true)));
+                    choices.push(("Files only", "Preview files", preview(false)));
                 }
                 self.update(Update::Confirm {
                     title: format!("Rewind before #{number}: {}", text.replace('\n', " ")),
@@ -657,7 +693,7 @@ impl Controller {
             }
             "undo" => {
                 let _lock = s.lock()?;
-                self.notice(restored(s.snapshots().undo()?.len()));
+                self.notice(format!("Restored {}", file_count(s.snapshots().undo()?.len())));
             }
             "model" if arg.is_empty() => {
                 let models = model_catalog::fetch(&s.home).await?;

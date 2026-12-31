@@ -13,6 +13,7 @@ pub mod trace;
 
 pub use config::{Config, Home, Overrides};
 pub use engine::{Event, Prompt, Run, Status};
+pub use freehand_shell::RestorePreview;
 pub use images::Attachment;
 pub use meter::Meter;
 pub use session::{Record, Session, Summary};

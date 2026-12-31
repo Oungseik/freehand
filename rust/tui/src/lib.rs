@@ -136,10 +136,14 @@ pub enum Action {
         text: String,
     },
     Submit(Prompt),
+    PreviewRewind {
+        number: usize,
+        conversation: bool,
+    },
     Rewind {
         number: usize,
         conversation: bool,
-        files: bool,
+        files: Option<freehand_core::RestorePreview>,
     },
     Trust(bool),
     AccountChanged {

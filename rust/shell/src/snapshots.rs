@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use history::{SnapshotCleanup, collect_snapshots};
 use history::{Store, append, digest_name, history, regular, save_and_collect};
 use ignore::WalkBuilder;
-use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,7 +16,7 @@ use std::{
     fs::{self, File, Permissions},
     io::{ErrorKind, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd},
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -54,14 +54,14 @@ struct Contents {
     mode: u32,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Version {
     digest: String,
     mode: u32,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
     before: Option<Version>,
@@ -148,6 +148,61 @@ impl Version {
     }
 }
 
+// WalkBuilder's incremental matcher shares the walk's Git ignore rules, but
+// not its custom entry filter. Use the same exclusions for individual paths.
+fn walk(root: &Path) -> WalkBuilder {
+    let mut walk = WalkBuilder::new(root);
+    walk.hidden(false)
+        .ignore(false)
+        .require_git(false)
+        .current_dir(root);
+    walk
+}
+
+fn private_dir(root: &Path, session: &Path) -> Result<PathBuf> {
+    let session = session.canonicalize()?;
+    if let Some(sessions) = session.parent()
+        && sessions.ends_with("sessions")
+        && let Some(home) = sessions.parent()
+        && home.starts_with(root)
+        && home != root
+    {
+        return Ok(home.to_owned());
+    }
+    Ok(session)
+}
+
+fn allowed(path: &Path, dir: bool) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name == ".git"
+        || name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["part", "crdownload", "download"]
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        })
+    {
+        return false;
+    }
+    if dir {
+        !matches!(
+            name,
+            "target"
+                | "node_modules"
+                | ".venv"
+                | "venv"
+                | "__pycache__"
+                | ".mypy_cache"
+                | ".pytest_cache"
+                | ".ruff_cache"
+                | ".tox"
+        )
+    } else {
+        path.extension().is_none_or(|ext| ext != "pyc")
+    }
+}
+
 impl Tree {
     fn omitted(&self, path: &Path) -> bool {
         path.ancestors().any(|p| self.excluded.contains(p))
@@ -161,52 +216,14 @@ impl Tree {
     ) -> Result<Self> {
         let mut tree = Self::default();
         let mut size = 0;
-        let session = session.canonicalize()?;
-        let private = match session
-            .parent()
-            .filter(|p| p.ends_with("sessions"))
-            .and_then(Path::parent)
-        {
-            Some(home) if home.starts_with(root) && home != root => home.to_owned(),
-            _ => session,
-        };
-        let walk = WalkBuilder::new(root)
-            .hidden(false)
-            .ignore(false)
-            .require_git(false)
-            .current_dir(root)
+        let private = private_dir(root, session)?;
+        let walk = walk(root)
             .filter_entry(move |e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                let Some(name) = e.file_name().to_str() else {
-                    return false;
-                };
-                if e.path() == private
-                    || name == ".git"
-                    || name.rsplit_once('.').is_some_and(|(_, ext)| {
-                        ["part", "crdownload", "download"]
-                            .iter()
-                            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-                    })
-                {
-                    return false;
-                }
-                if e.file_type().is_some_and(|kind| kind.is_dir()) {
-                    return !matches!(
-                        name,
-                        "target"
-                            | "node_modules"
-                            | ".venv"
-                            | "venv"
-                            | "__pycache__"
-                            | ".mypy_cache"
-                            | ".pytest_cache"
-                            | ".ruff_cache"
-                            | ".tox"
-                    ) && e.path().join(".git").symlink_metadata().is_err();
-                }
-                e.path().extension().is_none_or(|ext| ext != "pyc")
+                let dir = e.file_type().is_some_and(|kind| kind.is_dir());
+                e.depth() == 0
+                    || (e.path() != private
+                        && allowed(e.path(), dir)
+                        && (!dir || e.path().join(".git").symlink_metadata().is_err()))
             })
             .build();
         let mut contents = Contents::default();
@@ -434,8 +451,18 @@ impl Snapshots {
         Ok(patch)
     }
 
+    fn existing_store(&self) -> Result<Option<Store>> {
+        match Store::open(&self.session, false) {
+            Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::NOENT) => Ok(None),
+            store => store.map(Some),
+        }
+    }
+
     pub fn has_prompt(&self, prompt: &str) -> Result<bool> {
-        Ok(history(&self.store()?.path)?
+        let Some(store) = self.existing_store()? else {
+            return Ok(false);
+        };
+        Ok(history(&store.path)?
             .iter()
             .rev()
             .take_while(|t| !t.unavailable)
@@ -443,17 +470,35 @@ impl Snapshots {
     }
 
     pub fn undo(&self) -> Result<Vec<PathBuf>> {
-        self.restore_from(None)
+        self.restore_from(None, Restore::Apply)
+            .map(RestorePreview::paths)
     }
 
     /// Restore the selected submission and everything recorded since it. A missing
     /// snapshot (e.g. after /undo) must never fall back to an unrelated turn.
     pub fn undo_from(&self, prompt: &str) -> Result<Vec<PathBuf>> {
-        self.restore_from(Some(prompt))
+        self.restore_from(Some(prompt), Restore::Apply)
+            .map(RestorePreview::paths)
     }
 
-    fn restore_from(&self, prompt: Option<&str>) -> Result<Vec<PathBuf>> {
-        let store = &self.store()?.path;
+    pub fn preview_from(&self, prompt: &str) -> Result<RestorePreview> {
+        self.restore_from(Some(prompt), Restore::Preview)
+    }
+
+    pub fn confirm_from(&self, prompt: &str, preview: &RestorePreview) -> Result<usize> {
+        Ok(self
+            .restore_from(Some(prompt), Restore::Confirm(preview))?
+            .changes
+            .len())
+    }
+
+    fn restore_from(&self, prompt: Option<&str>, mode: Restore<'_>) -> Result<RestorePreview> {
+        let store = self.existing_store()?.context(if prompt.is_some() {
+            "No file snapshot for this prompt"
+        } else {
+            "No turn to undo"
+        })?;
+        let store = &store.path;
         let mut turns = history(store)?;
         let start = match prompt {
             None => turns.len().checked_sub(1).context("No turn to undo")?,
@@ -464,40 +509,115 @@ impl Snapshots {
         };
         let root = self.root()?;
         let changes = changes(turns.drain(start..), Some(&root))?;
-        if changes.is_empty() {
-            save_and_collect(store, &turns)?;
-            return Ok(vec![]);
-        }
-        let current = Tree::scan(
-            &root,
-            &self.session,
-            &CancellationToken::new(),
-            |path, _| changes.contains_key(path),
-        )?;
-        let mut plan = Vec::new();
-        for (path, change) in &changes {
-            let actual = current.files.get(path).map(Contents::version);
+        let preview = RestorePreview { root, changes };
+        if let Restore::Confirm(expected) = mode {
             ensure!(
-                !current.omitted(path)
-                    && actual == change.after
-                    && (actual.is_some() || root.join(path).symlink_metadata().is_err()),
-                "{} changed after the turn. Nothing was restored.",
-                path.display()
+                expected == &preview,
+                "File history changed. Preview the rewind again."
             );
+        }
+        let apply = !matches!(mode, Restore::Preview);
+        if !preview.changes.is_empty() {
+            preview.restore(&self.session, store, apply)?;
+        }
+        // Only /undo steps past an empty turn. A net-empty range can contain
+        // mutually cancelling edits that must remain individually undoable.
+        if apply && (prompt.is_none() || !preview.changes.is_empty()) {
+            save_and_collect(store, &turns)?;
+        }
+        Ok(preview)
+    }
+}
+
+// Keep endpoints, not file contents, while waiting for confirmation. An undo
+// in another process can change the plan without changing the conversation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestorePreview {
+    root: PathBuf,
+    changes: BTreeMap<PathBuf, Change>,
+}
+
+impl RestorePreview {
+    /// Relative path and whether the restore will remove the file.
+    pub fn files(&self) -> impl ExactSizeIterator<Item = (&Path, bool)> {
+        self.changes
+            .iter()
+            .map(|(p, c)| (p.as_path(), c.before.is_none()))
+    }
+
+    fn paths(self) -> Vec<PathBuf> {
+        self.changes.into_keys().collect()
+    }
+
+    // Preflight the entire range before writing. A preview verifies the same
+    // blobs but discards the bytes instead of keeping them while the menu is open.
+    fn restore(&self, session: &Path, store: &Path, apply: bool) -> Result<()> {
+        let root = &self.root;
+        let private = private_dir(root, session)?;
+        let mut matcher = walk(root).build_matchers().remove(0);
+        let mut plan = Vec::new();
+        for (path, change) in &self.changes {
+            ensure!(
+                !root.join(path).starts_with(&private) && allowed(path, false),
+                "Nothing was restored. {path:?} is excluded."
+            );
+            for dir in path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| p.file_name().is_some())
+            {
+                ensure!(
+                    allowed(dir, true),
+                    "Nothing was restored. {dir:?} is excluded."
+                );
+                ensure!(
+                    !self.changes.contains_key(dir),
+                    "Nothing was restored. {dir:?} cannot be restored as both a file and a directory."
+                );
+            }
+            // Validate parent directories before loading any nested .gitignore,
+            // and apply ignore rules before opening the file itself.
+            let parent = open_parent(root, path, false).with_context(|| {
+                format!("Nothing was restored. Cannot access the parent of {path:?}")
+            })?;
+            ensure!(
+                !matcher.matched(path, false).is_ignore(),
+                "Nothing was restored. {path:?} is now ignored."
+            );
+            if let Some(parent) = parent {
+                check_file(&parent, path, &change.after).with_context(|| {
+                    format!("Nothing was restored. {path:?} changed after the turn")
+                })?;
+            } else {
+                ensure!(
+                    change.after.is_none(),
+                    "Nothing was restored. {path:?} is missing."
+                );
+            }
             let old = change
                 .before
                 .as_ref()
-                .map(|v| -> Result<_> { Ok((v.load(store)?, v.mode)) })
-                .transpose()?;
-            plan.push((path, old, &change.after));
+                .map(|v| v.load(store).map(|data| (data, v.mode)))
+                .transpose()
+                .with_context(|| {
+                    format!("Nothing was restored. Cannot read the snapshot for {path:?}")
+                })?;
+            if apply {
+                plan.push((path, old, &change.after));
+            }
         }
         for (path, old, expected) in plan {
-            restore(&root, path, old, expected)
-                .with_context(|| format!("Cannot restore {}", path.display()))?;
+            restore(root, path, old, expected)
+                .with_context(|| format!("Cannot restore {path:?}"))?;
         }
-        save_and_collect(store, &turns)?;
-        Ok(changes.into_keys().collect())
+        Ok(())
     }
+}
+
+enum Restore<'a> {
+    Preview,
+    Apply,
+    Confirm(&'a RestorePreview),
 }
 
 // Diff shows the endpoints. Undo also requires an unbroken chain: never
@@ -544,17 +664,15 @@ fn check_budget(prior: &[Turn], bytes: u64) -> Result<()> {
 
 // Open each directory under the previous descriptor, so a replaced parent
 // cannot redirect an undo through a symbolic link outside the work tree.
-fn restore(
-    root: &Path,
-    path: &Path,
-    old: Option<(Vec<u8>, u32)>,
-    expected: &Option<Version>,
-) -> Result<()> {
+fn open_parent(root: &Path, path: &Path, create: bool) -> Result<Option<OwnedFd>> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut parent = rustix::fs::open(root, flags, Mode::empty())?;
     for name in path.parent().context("Missing parent")? {
         parent = match openat(&parent, name, flags, Mode::empty()) {
-            Err(Errno::NOENT) if expected.is_none() => {
+            Err(Errno::NOENT) => {
+                if !create {
+                    return Ok(None);
+                }
                 mkdirat(&parent, name, Mode::RWXU)?;
                 openat(&parent, name, flags, Mode::empty())?
             }
@@ -568,10 +686,19 @@ fn restore(
             "Nested Git repository"
         );
     }
+    Ok(Some(parent))
+}
+
+fn check_file(parent: &OwnedFd, path: &Path, expected: &Option<Version>) -> Result<()> {
     let name = path.file_name().context("Missing file name")?;
+    let entry = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW);
     if let Some(version) = expected {
+        ensure!(
+            FileType::from_raw_mode(entry?.st_mode) == FileType::RegularFile,
+            "Expected a regular file"
+        );
         let fd = openat(
-            &parent,
+            parent,
             name,
             OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
@@ -579,9 +706,25 @@ fn restore(
         let mut current = Contents::default();
         ensure!(
             current.read_from(fd.into())? && current.version() == *version,
-            "File changed during undo"
+            "contents, permissions or link count differ"
+        );
+    } else {
+        ensure!(
+            matches!(entry, Err(Errno::NOENT)),
+            "Expected file to be absent"
         );
     }
+    Ok(())
+}
+
+fn restore(
+    root: &Path,
+    path: &Path,
+    old: Option<(Vec<u8>, u32)>,
+    expected: &Option<Version>,
+) -> Result<()> {
+    let parent = open_parent(root, path, expected.is_none())?.context("Missing parent")?;
+    let name = path.file_name().context("Missing file name")?;
     if let Some((data, mode)) = old {
         // Linux procfs gives tempfile the pinned parent while keeping the
         // temporary file on the destination filesystem for atomic rename.
@@ -591,11 +734,13 @@ fn restore(
         temp.as_file()
             .set_permissions(Permissions::from_mode(mode))?;
         if expected.is_some() {
+            check_file(&parent, path, expected)?;
             temp.persist(dir.join(name))?;
         } else {
             temp.persist_noclobber(dir.join(name))?;
         }
     } else if expected.is_some() {
+        check_file(&parent, path, expected)?;
         unlinkat(&parent, name, AtFlags::empty())?;
     } else {
         bail!("Invalid empty change");

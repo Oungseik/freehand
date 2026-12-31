@@ -511,6 +511,15 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) ->
     cursor
 }
 
+fn file_preview(m: &Menu) -> Option<&freehand_core::RestorePreview> {
+    if let Kind::Confirm { actions, .. } = &m.kind
+        && let Some(crate::Action::Rewind { files, .. }) = actions.first()
+    {
+        return files.as_ref();
+    }
+    None
+}
+
 fn menu_row_height(m: &Menu) -> usize {
     if matches!(m.kind, Kind::Sessions { .. })
         && m.options.iter().any(|(_, detail)| !detail.is_empty())
@@ -521,14 +530,19 @@ fn menu_row_height(m: &Menu) -> usize {
     }
 }
 
-fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position> {
+fn menu(frame: &mut Frame, area: Rect, m: &mut Menu, p: Palette) -> Option<Position> {
+    // Leave both choices visible while paging through the affected files.
+    let total = file_preview(m).map_or(0, |f| f.files().len());
+    let rows = total.min(usize::from(area.height.saturating_sub(3)));
+    let pages = total.div_ceil(rows.max(1));
+    m.file_page = m.file_page.min(pages.saturating_sub(1));
     let options = m.matches();
     let height = if area.height >= 3 {
         menu_row_height(m)
     } else {
         1
     };
-    let room = usize::from(area.height.saturating_sub(1)) / height;
+    let room = (usize::from(area.height.saturating_sub(1)) - rows) / height;
     let start = m
         .selected
         .saturating_sub(room / 2)
@@ -553,10 +567,12 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
     } else {
         "↑↓ select   Enter choose   Esc close"
     };
-    let heading = Line::from(vec![
-        title.bold().fg(p.accent),
-        format!("  {}", m.query).into(),
-    ]);
+    let suffix = if pages > 1 && rows > 0 {
+        format!("  ← {}/{} →", m.file_page + 1, pages)
+    } else {
+        format!("  {}", m.query)
+    };
+    let heading = Line::from(vec![title.bold().fg(p.accent), suffix.into()]);
     let cursor = if !m.completing() && !matches!(m.kind, Kind::Confirm { .. }) {
         input_cursor(area, heading.width(), 0)
     } else {
@@ -566,6 +582,19 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
     if options.is_empty() {
         frame.render_widget(Line::from("No matches").fg(p.dim), row(area, 1));
         return cursor;
+    }
+    if let Some(preview) = file_preview(m) {
+        let files = preview.files().skip(rows * m.file_page).take(rows);
+        for (i, (path, remove)) in files.enumerate() {
+            let verb = if remove {
+                "Delete   ".fg(p.warning)
+            } else {
+                "Restore  ".fg(p.dim)
+            };
+            let name = compact(&format!("{path:?}"), area.width.saturating_sub(11));
+            let line = Line::from(vec!["  ".into(), verb, name.into()]);
+            frame.render_widget(line, row(area, (i + 1) as u16));
+        }
     }
     let label_width = options
         .iter()
@@ -610,7 +639,7 @@ fn menu(frame: &mut Frame, area: Rect, m: &Menu, p: Palette) -> Option<Position>
         if active {
             line = line.fg(p.accent).bold();
         }
-        frame.render_widget(line, row(area, i as u16 + 1));
+        frame.render_widget(line, row(area, (i + rows + 1) as u16));
     }
     cursor
 }
@@ -735,6 +764,14 @@ impl State {
             questions(frame, canvas, q, p);
             return None;
         }
+        // On short terminals the editor and chrome would crowd out the
+        // preview. Use the full canvas until the confirmation is closed.
+        if canvas.height < 11
+            && let Some(m) = &mut self.menu
+            && matches!(m.kind, Kind::Confirm { .. })
+        {
+            return menu(frame, canvas, m, p);
+        }
         let top = row(canvas, 0);
         let cwd = compact(&self.view.cwd, top.width.saturating_sub(14));
         let head = Line::from(vec![
@@ -773,12 +810,13 @@ impl State {
             .min(10) as u16;
         let input_height = count.min((area.height - 5 - image_row).max(1)) + 2 + image_row;
         let shortcuts = shortcuts(self.tmux_pane.is_some());
-        let pop = self
-            .menu
-            .as_ref()
-            .map_or(if self.shortcuts { shortcuts.len() } else { 0 }, |m| {
-                (m.matches().len() * menu_row_height(m)).clamp(1, 6) + 1
-            });
+        let pop =
+            self.menu
+                .as_ref()
+                .map_or(if self.shortcuts { shortcuts.len() } else { 0 }, |m| {
+                    let preview = file_preview(m).map_or(0, |f| f.files().len());
+                    (m.matches().len() * menu_row_height(m) + preview).clamp(1, 6) + 1
+                });
         let popup_height = (pop as u16).min(area.height.saturating_sub(input_height + 3));
         let [_, body, activity, popup, input, _] = Layout::vertical([
             Constraint::Length(1),
@@ -800,7 +838,7 @@ impl State {
         } else {
             cursor = conversation(frame, body, self, p);
         }
-        if let Some(m) = &self.menu {
+        if let Some(m) = &mut self.menu {
             cursor = menu(frame, popup, m, p);
         } else if self.shortcuts {
             for (i, line) in shortcuts.into_iter().enumerate() {

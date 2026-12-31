@@ -316,3 +316,175 @@ fn capture_rejects_damaged_or_linked_versions_before_reuse() -> Result<()> {
     assert_eq!(fs::read(path)?, b"two");
     Ok(())
 }
+
+#[test]
+fn undo_checks_only_recorded_paths_even_beyond_the_scan_limit() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let root = work.path();
+    let snaps = Snapshots::new(session.path(), root);
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::write(root.join("task[1]"), "agent")?;
+    snaps.finish(vec![snaps.capture(start)?], Some("edit".into()))?;
+    fs::write(root.join("task1"), "manual")?;
+    let other = root.join("unrelated");
+    fs::create_dir(&other)?;
+    for i in 0..65 {
+        fs::File::create(other.join(i.to_string()))?.set_len(1 << 20)?;
+    }
+    assert_eq!(snaps.undo()?, [Path::new("task[1]")]);
+    assert_eq!(fs::read(root.join("task1"))?, b"manual");
+    assert_eq!(other.read_dir()?.count(), 65);
+    Ok(())
+}
+
+#[test]
+fn empty_prompt_rewind_keeps_the_individual_undo_points() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let snaps = Snapshots::new(session.path(), work.path());
+    let path = work.path().join("file");
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::write(&path, "temporary")?;
+    snaps.finish(vec![snaps.capture(start)?], Some("start".into()))?;
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::remove_file(&path)?;
+    snaps.finish(vec![snaps.capture(start)?], None)?;
+    snaps.finish(vec![], Some("empty".into()))?;
+    assert!(snaps.undo_from("start")?.is_empty());
+    assert!(snaps.has_prompt("start")? && snaps.has_prompt("empty")?);
+    assert!(snaps.undo()?.is_empty()); // /undo still steps past an empty turn.
+    assert_eq!(snaps.undo()?.len(), 1);
+    assert_eq!(fs::read(path)?, b"temporary");
+    Ok(())
+}
+
+#[test]
+fn preview_is_read_only_and_confirmation_rechecks_the_plan_and_saved_data() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let snaps = Snapshots::new(session.path(), work.path());
+    let store = session.path().join(".state/snapshots");
+    assert!(!snaps.has_prompt("edit")?);
+    assert!(snaps.preview_from("edit").is_err());
+    assert!(!store.exists());
+
+    let first = work.path().join("first");
+    let last = work.path().join("last");
+    fs::create_dir(&last)?;
+    fs::write(last.join("file"), "old")?;
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::write(&first, "one")?;
+    fs::remove_dir_all(&last)?;
+    snaps.finish(vec![snaps.capture(start)?], Some("edit".into()))?;
+    let history = store.join("history.json");
+    let original = fs::read(&history)?;
+    let preview = snaps.preview_from("edit")?;
+    assert_eq!(
+        preview.files().collect::<Vec<_>>(),
+        [(Path::new("first"), true), (Path::new("last/file"), false)]
+    );
+    assert!(!last.exists());
+    assert_eq!(fs::read(&history)?, original);
+
+    let json: serde_json::Value = serde_json::from_slice(&original)?;
+    let blob = store.join(
+        json[0]["changes"]["last/file"]["before"]["digest"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::remove_file(&blob)?;
+    assert!(snaps.confirm_from("edit", &preview).is_err());
+    fs::write(&blob, "bad")?;
+    assert!(snaps.preview_from("edit").is_err());
+    assert!(snaps.confirm_from("edit", &preview).is_err());
+    assert_eq!(fs::read(&first)?, b"one");
+    assert_eq!(fs::read(&history)?, original);
+    assert!(!last.exists());
+    fs::write(&blob, "old")?;
+
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::write(&first, "two")?;
+    snaps.finish(vec![snaps.capture(start)?], None)?;
+    assert!(
+        snaps
+            .confirm_from("edit", &preview)
+            .unwrap_err()
+            .to_string()
+            .contains("history changed")
+    );
+    assert_eq!(fs::read(&first)?, b"two");
+    assert!(!last.exists());
+    let next = snaps.preview_from("edit")?;
+    assert_eq!(snaps.confirm_from("edit", &next)?, 2);
+    assert_eq!(fs::read(last.join("file"))?, b"old");
+    assert!(!first.exists());
+    Ok(())
+}
+
+#[test]
+fn newly_ignored_linked_or_nested_targets_block_all_writes() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let root = work.path();
+    let snaps = Snapshots::new(session.path(), root);
+    let first = root.join("first");
+    let dir = root.join("later");
+    let file = dir.join("file");
+    fs::create_dir(&dir)?;
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::write(&first, "one")?;
+    fs::write(&file, "two")?;
+    snaps.finish(vec![snaps.capture(start)?], Some("edit".into()))?;
+    let preview = snaps.preview_from("edit")?;
+    let blocked = || -> Result<()> {
+        assert!(snaps.confirm_from("edit", &preview).is_err());
+        assert!(snaps.undo().is_err());
+        assert_eq!(fs::read(&first)?, b"one");
+        assert_eq!(fs::read(&file)?, b"two");
+        Ok(())
+    };
+    for (rule, text) in [
+        (root.join(".gitignore"), "/later/"),
+        (dir.join(".gitignore"), "/file"),
+        (dir.join(".git"), "gitdir: elsewhere"),
+    ] {
+        fs::write(&rule, text)?;
+        blocked()?;
+        fs::remove_file(rule)?;
+    }
+    let manual = root.join("manual");
+    fs::hard_link(&file, &manual)?;
+    blocked()?;
+    fs::remove_file(&file)?;
+    symlink(&manual, &file)?;
+    blocked()?;
+    fs::remove_file(&file)?;
+    fs::rename(&manual, &file)?;
+    fs::write(dir.join(".gitignore"), "*\n!file\n")?;
+    assert_eq!(snaps.confirm_from("edit", &preview)?, 2);
+    Ok(())
+}
+
+#[test]
+fn conflicting_file_and_parent_restores_never_write_a_partial_range() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let snaps = Snapshots::new(session.path(), work.path());
+    let path = work.path().join("name");
+    fs::write(&path, "first")?;
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::remove_file(&path)?;
+    snaps.finish(vec![snaps.capture(start)?], Some("edit".into()))?;
+    // Between turns a manual edit reused the name as a directory.
+    fs::create_dir(&path)?;
+    fs::write(path.join("file"), "later")?;
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::remove_dir_all(&path)?;
+    snaps.finish(vec![snaps.capture(start)?], None)?;
+    assert!(snaps.undo_from("edit").is_err());
+    assert!(!path.exists());
+    assert!(snaps.preview_from("edit").is_err());
+    assert!(snaps.has_prompt("edit")?);
+    Ok(())
+}

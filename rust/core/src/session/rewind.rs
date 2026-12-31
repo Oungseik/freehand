@@ -130,20 +130,31 @@ impl Session {
         Some((point, text, *literal))
     }
 
-    pub fn rewind_options(&self, number: usize) -> Result<(&str, bool)> {
+    // A broken snapshot index must not disable conversation-only rewind.
+    pub fn rewind_options(&self, number: usize) -> Result<(&str, Result<bool>)> {
         let (point, text, _) = self.prompt_at(number).context("No such prompt")?;
         let files = point
             .snapshot
-            .as_ref()
-            .is_some_and(|id| self.snapshots().has_prompt(id).unwrap_or(false));
+            .as_deref()
+            .map_or(Ok(false), |id| self.snapshots().has_prompt(id));
         Ok((Self::prompt_title(text), files))
+    }
+
+    pub fn preview_rewind(&self, number: usize) -> Result<crate::RestorePreview> {
+        let _guard = self.lock()?;
+        let (point, _, _) = self.prompt_at(number).context("No such prompt")?;
+        let id = point
+            .snapshot
+            .as_deref()
+            .context("No file snapshot for this prompt")?;
+        self.snapshots().preview_from(id)
     }
 
     pub fn rewind(
         &mut self,
         number: usize,
         conversation: bool,
-        files: bool,
+        files: Option<&crate::RestorePreview>,
     ) -> Result<(crate::Prompt, usize)> {
         let _guard = self.lock()?;
         let mut next = self.clone();
@@ -179,12 +190,12 @@ impl Session {
             next.meter.extra.remove("compaction_usage");
         }
         // A blocked file restore must leave the conversation intact.
-        let count = if files {
+        let count = if let Some(preview) = files {
             let id = point
                 .snapshot
                 .as_deref()
                 .context("No file snapshot for this prompt")?;
-            self.snapshots().undo_from(id)?.len()
+            self.snapshots().confirm_from(id, preview)?
         } else {
             0
         };
