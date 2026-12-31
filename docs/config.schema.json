@@ -1,0 +1,260 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Freehand for Linux",
+  "description": "Global settings in $FREEHAND_HOME/config.json, not a saved session's config.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "Location of this schema for your editor. Freehand does not load it.",
+      "type": "string", "minLength": 1
+    },
+    "theme": {
+      "description": "Terminal color scheme. Also set by /theme.",
+      "enum": ["auto", "dark", "light"], "default": "auto"
+    },
+    "request_user_input": {
+      "description": "Let the model ask questions in the terminal. Changes apply next turn and do not dismiss pending questions.",
+      "type": "boolean", "default": true
+    },
+    "progress_updates": {
+      "description": "Prompt the model for progress updates. Defaults to on in the terminal and off in headless mode.",
+      "type": "boolean", "default": true
+    },
+    "status_line": {
+      "description": "Include a turn and token usage note in the model's conversation after each response.",
+      "type": "boolean", "default": true
+    },
+    "model": {
+      "description": "ChatGPT model ID for new sessions.",
+      "enum": ["gpt-6.3-astra"], "default": "gpt-6.3-astra"
+    },
+    "reasoning_effort": {
+      "description": "Reasoning level for new sessions. Omit for high; an explicit null uses medium.",
+      "enum": ["none", "low", "medium", "high", "xhigh", "max", null], "default": "high"
+    },
+    "service_tier": {
+      "description": "Processing tier sent to ChatGPT. /fast saves priority for Fast or default for Standard. Omit to let the service choose.",
+      "type": ["string", "null"], "minLength": 1, "examples": ["default", "priority", "fast"]
+    },
+    "context_window": {
+      "description": "Override the account catalog's context limit in tokens. Use null for an unknown limit.",
+      "type": ["integer", "null"], "minimum": 1, "maximum": 18446744073709551615
+    },
+    "image_max_bytes": {
+      "description": "Maximum bytes per pasted image.",
+      "type": "integer", "minimum": 1, "maximum": 20000000, "default": 4000000
+    },
+    "model_options": {
+      "description": "Overrides for a specific model. These take precedence over the corresponding global settings.",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "gpt-6.3-astra": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "context_window": {"$ref": "#/properties/context_window"},
+            "service_tier": {"$ref": "#/properties/service_tier"},
+            "reasoning_effort": {"$ref": "#/properties/reasoning_effort"},
+            "image_max_bytes": {"$ref": "#/properties/image_max_bytes"}
+          }
+        }
+      }
+    },
+    "max_turns": {
+      "description": "Limit model turns per submission. Zero or null means unlimited. Defaults to unlimited in the terminal and 1000 in headless mode.",
+      "type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615
+    },
+    "reasoning_summary": {
+      "description": "Optional reasoning summary mode sent to ChatGPT. Supported modes depend on the model.",
+      "type": ["string", "null"], "minLength": 1, "examples": ["auto", "concise", "detailed"]
+    },
+    "parallel_tool_calls": {
+      "description": "Allow the model to request multiple tool calls in one response.",
+      "type": "boolean", "default": true
+    },
+    "prompt_cache_key": {
+      "description": "Send the session ID as the prompt cache key.",
+      "type": "boolean", "default": true
+    },
+    "compaction": {
+      "description": "Summarize earlier conversation to make room for more work. Recovery at the context limit remains available without proactive summaries.",
+      "type": ["object", "null"], "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "Enable proactive compaction.",
+          "type": "boolean", "default": false
+        },
+        "threshold_tokens": {
+          "description": "Proactive token threshold, capped by the known context window minus the reserve. Null uses that ceiling alone.",
+          "type": ["integer", "null"], "minimum": 1, "maximum": 9007199254740991, "default": null
+        },
+        "reserve_tokens": {
+          "description": "Leave this much room in a known context window.",
+          "type": "integer", "minimum": 0, "maximum": 9007199254740991, "default": 16384
+        },
+        "keep_recent_tokens": {
+          "description": "Target number of recent tokens to keep outside the summary.",
+          "type": "integer", "minimum": 0, "maximum": 9007199254740991, "default": 20000
+        },
+        "model_overrides": {
+          "description": "Token budgets by model ID. A bare ID takes precedence over the provider-qualified ID.",
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "gpt-6.3-astra": {"$ref": "#/definitions/tokenBudgets"},
+            "openai-responses/gpt-6.3-astra": {"$ref": "#/definitions/tokenBudgets"}
+          }
+        }
+      }
+    },
+    "request_max_retries": {
+      "description": "Retries for connection failures and temporary HTTP errors, before any extended connection retries.",
+      "type": "integer", "minimum": 0, "maximum": 100, "default": 4
+    },
+    "stream_max_retries": {
+      "description": "Retries after an interrupted response.",
+      "type": "integer", "minimum": 0, "maximum": 100, "default": 5
+    },
+    "unbounded_connection_retries": {
+      "description": "Keep trying to reconnect while offline, subject to the retry budget. The check command always uses bounded retries.",
+      "type": "boolean", "default": true
+    },
+    "retry_budget_s": {
+      "description": "Total seconds spent waiting between retries for one request. Null means no time limit.",
+      "type": ["number", "null"], "minimum": 0, "exclusiveMaximum": 18446744073709551616, "default": null
+    },
+    "stream_write_timeout_ms": {
+      "description": "Milliseconds to send the request, capped by the idle timeout.",
+      "type": "integer", "minimum": 1, "maximum": 18446744073709551615, "default": 30000
+    },
+    "stream_first_event_timeout_ms": {
+      "description": "Milliseconds to wait for the first response event, capped by the idle timeout.",
+      "type": "integer", "minimum": 1, "maximum": 18446744073709551615, "default": 45000
+    },
+    "stream_idle_timeout_ms": {
+      "description": "Maximum milliseconds between response events.",
+      "type": "integer", "minimum": 1, "maximum": 18446744073709551615, "default": 300000
+    },
+    "bash_timeout_s": {
+      "description": "Seconds allowed for Bash when the tool call does not specify a timeout.",
+      "type": "integer", "minimum": 1, "maximum": 86400, "default": 120
+    },
+    "tool_output_max_chars": {
+      "description": "Maximum characters of Bash output to show the model before truncating the middle. Zero disables character truncation.",
+      "type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 40000
+    },
+    "shell_environment_policy": {
+      "description": "Filter the environment inherited by Bash. This is not a sandbox.",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "inherit": {
+          "description": "Start with the full environment, a core set of variables, or none.",
+          "enum": ["all", "core", "none"], "default": "all"
+        },
+        "ignore_default_excludes": {
+          "description": "Set to false to remove inherited names containing KEY, SECRET or TOKEN, ignoring case.",
+          "type": "boolean", "default": true
+        },
+        "exclude": {
+          "description": "Case-insensitive globs for inherited names to remove.",
+          "type": "array", "items": {"type": "string"}
+        },
+        "include_only": {
+          "description": "If nonempty, keep only inherited names matching a case-insensitive glob in this list.",
+          "type": "array", "items": {"type": "string"}
+        },
+        "set": {
+          "description": "Add or replace variables after filtering. Non-string values are converted to text; null is ignored.",
+          "type": "object"
+        }
+      }
+    },
+    "hooks": {
+      "description": "Commands executed with sh -c. Each receives a JSON event on stdin. A failed pre_bash hook blocks the model's command.",
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "on_session_start": {"$ref": "#/definitions/hooks"},
+        "pre_bash": {"$ref": "#/definitions/hooks"},
+        "post_bash": {"$ref": "#/definitions/hooks"},
+        "post_turn": {"$ref": "#/definitions/hooks"}
+      }
+    },
+    "mcp_servers": {
+      "description": "Named MCP servers for freehand mcp. Headers and environment values support ${NAME} expansion.",
+      "type": "object", "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9_.-]*$": {
+          "oneOf": [
+            {
+              "title": "HTTP server",
+              "type": "object", "required": ["url"], "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "description": "HTTP(S) endpoint without embedded credentials.",
+                  "type": "string", "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^\\s/?#@]+(?:[/?#]\\S*)?$"
+                },
+                "headers": {"$ref": "#/definitions/stringMap"}
+              }
+            },
+            {
+              "title": "Local server",
+              "type": "object", "required": ["command"], "additionalProperties": false,
+              "properties": {
+                "command": {"type": "string", "pattern": "\\S", "description": "Executable name or path."},
+                "args": {"type": "array", "items": {"type": "string"}},
+                "env": {"$ref": "#/definitions/stringMap"},
+                "cwd": {"type": ["string", "null"], "description": "Working directory for the server process."}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "projects": {
+      "description": "Saved trust decisions by absolute project root. Trust enables local instructions, slash commands and skills.",
+      "type": "object", "additionalProperties": false,
+      "patternProperties": {"^/": {"enum": ["trusted", "untrusted"]}}
+    },
+    "file_roots": {
+      "description": "Extra @ completion directories by absolute project root. Does not extend trust or file undo.",
+      "type": "object", "additionalProperties": false,
+      "patternProperties": {"^/": {"type": "array", "items": {"type": "string", "pattern": "^/"}}}
+    },
+    "auth": {
+      "description": "Written by freehand login. This build uses ChatGPT sign-in only.",
+      "const": "chatgpt"
+    },
+    "catalog_context_windows": {
+      "description": "Context limits cached by login and models --sync. Use context_window to override the catalog.",
+      "type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
+    }
+  },
+  "definitions": {
+    "tokenBudgets": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "threshold_tokens": {"$ref": "#/properties/compaction/properties/threshold_tokens"},
+        "reserve_tokens": {"$ref": "#/properties/compaction/properties/reserve_tokens"},
+        "keep_recent_tokens": {"$ref": "#/properties/compaction/properties/keep_recent_tokens"}
+      }
+    },
+    "hooks": {
+      "oneOf": [
+        {"$ref": "#/definitions/hook"},
+        {"type": "array", "items": {"$ref": "#/definitions/hook"}}
+      ]
+    },
+    "hook": {
+      "oneOf": [
+        {
+          "type": "object", "required": ["command"], "additionalProperties": false,
+          "properties": {
+            "command": {"type": "string", "pattern": "\\S"},
+            "timeout_s": {"type": "number", "minimum": 1, "maximum": 120, "default": 15}
+          }
+        },
+        {"type": "string", "pattern": "\\S"}
+      ]
+    },
+    "stringMap": {"type": "object", "additionalProperties": {"type": "string"}}
+  }
+}

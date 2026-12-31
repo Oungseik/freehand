@@ -23,6 +23,8 @@
 - Attach a clipboard image when the terminal sends an empty paste in the prompt.
   Keep selected text intact and report missing clipboard helpers, timeouts and
   unsupported formats separately.
+- Add an optional [JSON Schema](docs/config.schema.json) for completion and
+  validation when editing global settings.
 
 ## 0.2.0
 

@@ -419,6 +419,22 @@ as `.state/meta.damaged-<digest>.json`. Historical usage totals may be incomplet
 
 ## Settings, skills and MCP
 
+For completion and warnings in Vim or Neovim with a JSON language server, add
+`$schema` to your **global** `$FREEHAND_HOME/config.json` (normally
+`~/.freehand/config.json`). Keep your other settings. Replace the example path
+with the absolute path printed by `realpath docs/config.schema.json` in this checkout:
+
+```json
+{
+  "$schema": "file:///path/to/freehand/docs/config.schema.json"
+}
+```
+
+The [schema](docs/config.schema.json) is optional and works offline. Your editor
+can flag misspelled keys, unsupported settings and out-of-range values. Freehand
+does not fetch the schema or use it to change how settings are loaded. Do not
+apply it to `sessions/.../config.json`, which uses a different format.
+
 Two settings in `$FREEHAND_HOME/config.json` apply to all terminal sessions,
 including ones you resume. Both default to `true`:
 

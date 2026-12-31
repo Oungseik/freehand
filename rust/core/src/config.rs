@@ -121,28 +121,37 @@ fn model_option<'a>(settings: &'a Value, model: &str, key: &str) -> Option<&'a V
         })
 }
 
+const SESSION_SETTINGS: &[&str] = &[
+    "compaction",
+    "bash_timeout_s",
+    "request_max_retries",
+    "stream_max_retries",
+    "stream_write_timeout_ms",
+    "stream_first_event_timeout_ms",
+    "stream_idle_timeout_ms",
+    "retry_budget_s",
+    "unbounded_connection_retries",
+    "shell_environment_policy",
+    "max_turns",
+    "tool_output_max_chars",
+    "status_line",
+    "progress_updates",
+    "parallel_tool_calls",
+    "prompt_cache_key",
+    "reasoning_summary",
+];
+
+const MODEL_SETTINGS: &[&str] = &[
+    "context_window",
+    "service_tier",
+    "reasoning_effort",
+    "image_max_bytes",
+];
+
 impl Config {
     pub fn new(cwd: &Path, settings: &Value, args: &Overrides, interactive: bool) -> Result<Self> {
         let mut data = json!({"workdir":cwd,"max_turns":if interactive{None}else{Some(1000)},"progress_updates":interactive,"reasoning_effort":"high"});
-        for key in [
-            "compaction",
-            "bash_timeout_s",
-            "request_max_retries",
-            "stream_max_retries",
-            "stream_write_timeout_ms",
-            "stream_first_event_timeout_ms",
-            "stream_idle_timeout_ms",
-            "retry_budget_s",
-            "unbounded_connection_retries",
-            "shell_environment_policy",
-            "max_turns",
-            "tool_output_max_chars",
-            "status_line",
-            "progress_updates",
-            "parallel_tool_calls",
-            "prompt_cache_key",
-            "reasoning_summary",
-        ] {
+        for &key in SESSION_SETTINGS {
             if let Some(v) = settings.get(key) {
                 data[key] = v.clone();
             }
@@ -152,12 +161,7 @@ impl Config {
             .as_deref()
             .unwrap_or_else(|| saved_model(settings, None));
         data["model"] = json!(model);
-        for key in [
-            "context_window",
-            "service_tier",
-            "reasoning_effort",
-            "image_max_bytes",
-        ] {
+        for &key in MODEL_SETTINGS {
             if let Some(value) = model_option(settings, model, key) {
                 data[key] = value.clone();
             }
@@ -239,6 +243,120 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    fn editor_schema() -> Value {
+        serde_json::from_str(include_str!("../../../docs/config.schema.json")).unwrap()
+    }
+
+    #[test]
+    fn editor_schema_covers_global_settings_and_only_supported_model_overrides() {
+        let schema = editor_schema();
+        let props = &schema["properties"];
+        let global_only = [
+            "$schema",
+            "auth",
+            "catalog_context_windows",
+            "file_roots",
+            "hooks",
+            "mcp_servers",
+            "model",
+            "model_options",
+            "projects",
+            "request_user_input",
+            "theme",
+        ];
+        let expected: BTreeSet<_> = [SESSION_SETTINGS, MODEL_SETTINGS, &global_only]
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            props
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+        assert_eq!(props["model"]["enum"], json!(SUPPORTED_MODELS));
+        let options = &props["model_options"];
+        assert_eq!(options["additionalProperties"], false);
+        let models = options["properties"].as_object().unwrap();
+        assert_eq!(models.len(), SUPPORTED_MODELS.len());
+        for &id in SUPPORTED_MODELS {
+            assert_eq!(models[id]["additionalProperties"], false);
+            let fields = models[id]["properties"].as_object().unwrap();
+            assert_eq!(fields.len(), MODEL_SETTINGS.len());
+            for &key in MODEL_SETTINGS {
+                assert_eq!(fields[key], json!({"$ref":format!("#/properties/{key}")}));
+            }
+        }
+    }
+
+    #[test]
+    fn editor_defaults_match_new_interactive_sessions() {
+        let props = &editor_schema()["properties"];
+        let cfg = Config::new(Path::new("/"), &json!({}), &Overrides::default(), true).unwrap();
+        let prefs = ConversationPreferences::default();
+        assert_eq!(
+            props["request_user_input"]["default"],
+            prefs.request_user_input
+        );
+        assert_eq!(props["progress_updates"]["default"], prefs.progress_updates);
+        assert_eq!(props["model"]["default"], cfg.api.model);
+        assert_eq!(
+            props["reasoning_effort"]["default"],
+            json!(cfg.api.reasoning_effort)
+        );
+        assert_eq!(props["image_max_bytes"]["default"], cfg.image_limit());
+        for (key, value) in json!(cfg.api.retry).as_object().unwrap() {
+            assert_eq!(props[key].get("default"), Some(value), "{key}");
+        }
+    }
+
+    #[test]
+    fn editor_limits_match_bash_images_and_compaction() {
+        fn check_range(field: &Value, accepts: impl Fn(i64) -> bool) {
+            let min = field["minimum"].as_i64().unwrap();
+            let max = field["maximum"].as_i64().unwrap();
+            for (n, ok) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
+                assert_eq!(accepts(n), ok, "{field}: {n}");
+            }
+        }
+        let props = &editor_schema()["properties"];
+        check_range(&props["bash_timeout_s"], |seconds| {
+            freehand_shell::BashArgs::parse(&json!({"command":"true", "timeout_s":seconds})).is_ok()
+        });
+        let config = |settings| Config::new(Path::new("/"), &settings, &Overrides::default(), true);
+        let cfg = config(json!({"image_max_bytes":u64::MAX})).unwrap();
+        assert_eq!(props["image_max_bytes"]["maximum"], cfg.image_limit());
+        for key in ["threshold_tokens", "reserve_tokens", "keep_recent_tokens"] {
+            check_range(&props["compaction"]["properties"][key], |n| {
+                config(json!({"compaction":{(key):n}})).is_ok()
+            });
+        }
+    }
+
+    #[test]
+    fn editor_reference_stays_in_global_settings_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = Home(dir.path().into());
+        let original = json!({"$schema":"file:///not-installed/config.schema.json"});
+        save(&home.0.join("config.json"), &original)?;
+        home.update(|data| {
+            data["theme"] = json!("dark");
+            Ok(())
+        })?;
+        let settings = home.settings()?;
+        assert_eq!(settings["$schema"], original["$schema"]);
+        let cfg = Config::new(dir.path(), &settings, &Overrides::default(), true)?;
+        assert!(json!(cfg).get("$schema").is_none());
+        Ok(())
+    }
+
     #[test]
     fn new_sessions_never_use_legacy_endpoints_or_keys() {
         let cfg = Config::new(Path::new("/"), &json!({"gateway":{"api_base":"http://example.org"},"api_key_env":"MY_KEY","auth":"api_key","api_base":"https://example.org","provider":"old"}),&Overrides::default(),false).unwrap();
