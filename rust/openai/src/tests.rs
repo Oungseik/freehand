@@ -155,7 +155,7 @@ fn astra_repairs_map_wire_items_not_the_prefix_or_filtered_reasoning() {
         user_with_images("first", vec!["one".into()]),
         json!({"type":"reasoning"}),
         json!({"type":"reasoning","encrypted_content":"opaque"}),
-        user_with_images("last", vec!["two".into()]),
+        user_with_images("last", vec!["two".into(), "three".into()]),
     ];
     let mut req = request(&api, &access, &items[..3]);
     let tools = [json!({"name":"bash"})];
@@ -168,9 +168,9 @@ fn astra_repairs_map_wire_items_not_the_prefix_or_filtered_reasoning() {
     req.items = &items;
     for (baseline, param, expected) in [
         (None, "input.1.content.1", vec![(0, 1)]),
-        (None, "input", vec![(0, 1), (3, 1)]),
+        (None, "input", vec![(0, 1), (3, 1), (3, 2)]),
         (base.as_ref(), "input[0].content[1]", vec![(3, 1)]),
-        (base.as_ref(), "input", vec![(3, 1)]),
+        (base.as_ref(), "input", vec![(3, 1), (3, 2)]),
     ] {
         let body = req.body(&settings, baseline).0;
         let mut err = Error::reported(&json!({"code":"invalid_image","param":param}), Some(400));
@@ -179,9 +179,32 @@ fn astra_repairs_map_wire_items_not_the_prefix_or_filtered_reasoning() {
             matches!(err.rejected_input(), Some(RejectedInput::Images(parts)) if parts == &expected)
         );
     }
+    for (baseline, diagnostic) in [
+        (
+            None,
+            json!({"code":"invalid_image", "message":"Invalid image at input[3].content[1].image_url"}),
+        ),
+        (
+            None,
+            json!({"code":"invalid_image", "param":"input", "message":"Invalid image: input.3.content.1"}),
+        ),
+        (
+            base.as_ref(),
+            json!({"code":"invalid_image", "message":"Invalid image at input[0].content[1]"}),
+        ),
+    ] {
+        let body = req.body(&settings, baseline).0;
+        let mut err = Error::reported(&diagnostic, Some(400));
+        req.locate_error(&mut err, baseline, &body);
+        assert!(
+            matches!(err.rejected_input(), Some(RejectedInput::Images(parts)) if parts == &[(3, 1)]),
+            "{err:?}"
+        );
+    }
     let body = req.body(&settings, None).0;
     for diagnostic in [
         json!({"param":"input[0].content[0]", "code":"invalid_image"}),
+        json!({"param":"input", "code":"invalid_image", "message":"Invalid value: input[1] or input[3]"}),
         json!({"param":"input.0"}),
         json!({"message":"input[0].content: invalid type"}),
         json!({"message":"Invalid value: Input.0"}),
@@ -330,6 +353,7 @@ fn only_explicit_context_limits_trigger_recovery() {
         let error = Error::reported(&error, status);
         assert!(matches!(error, Error::ContextOverflow { .. }), "{error}");
         assert_eq!(error.status(), status);
+        assert!(!error.is_transient());
     }
     let throttled = json!({"code":"rate_limit_exceeded", "message":"Maximum context length exceeded per minute"});
     assert!(matches!(
@@ -343,6 +367,7 @@ fn only_explicit_context_limits_trigger_recovery() {
     ] {
         let error = Error::reported(&json!({"message":detail}), Some(status));
         assert!(matches!(error, Error::Http { .. }), "{error}");
+        assert_eq!(error.is_transient(), status != 400);
     }
 }
 

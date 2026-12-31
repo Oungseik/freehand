@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+use unicode_segmentation::GraphemeCursor;
 
 /// Owned by one terminal. Keep only message text, never command output, and
 /// rebuild in activity order so deleted or out-of-scope sessions drop out.
@@ -197,30 +198,40 @@ fn first_match(
 fn preview(text: &str, query: &str) -> Option<String> {
     let lower = text.to_lowercase();
     let offset = lower.find(query)?;
-    // A single source character can expand (İ -> i + combining dot). Map each
-    // lowercase character back to its source index before picking the window.
-    let index = if text.is_ascii() {
-        offset
+    // Map lowercase characters back to source bytes (İ expands to i + a dot).
+    let at = lower[..offset].chars().count();
+    let skip = at.saturating_sub(18);
+    let count = 120.max(at - skip + query.chars().count());
+    let (start, end) = if text.is_ascii() {
+        (skip, (skip + count).min(text.len()))
     } else {
-        text.chars()
-            .enumerate()
-            .flat_map(|(i, c)| c.to_lowercase().map(move |_| i))
-            .nth(lower[..offset].chars().count())?
+        let mut window = text
+            .char_indices()
+            .flat_map(|(i, c)| c.to_lowercase().map(move |_| (i, i + c.len_utf8())))
+            .skip(skip)
+            .take(count);
+        let first = window.next()?;
+        let last = window.last().unwrap_or(first);
+        // Start inside each edge glyph and step outwards. Avoid segmenting
+        // the entire message just to find the two nearest boundaries.
+        let start = GraphemeCursor::new(first.1, text.len(), true)
+            .prev_boundary(text, 0)
+            .ok()??;
+        let end = GraphemeCursor::new(last.0, text.len(), true)
+            .next_boundary(text, 0)
+            .ok()??;
+        (start, end)
     };
-    let skip = index.saturating_sub(18);
-    let mut result = if skip == 0 {
-        String::new()
-    } else {
-        "…".to_owned()
-    };
-    let mut chars = text.chars().skip(skip);
+    let mut result = String::with_capacity(end - start + 6);
+    if start > 0 {
+        result.push('…');
+    }
     result.extend(
-        chars
-            .by_ref()
-            .take(120.max(index - skip + query.chars().count()))
+        text[start..end]
+            .chars()
             .map(|c| if c.is_control() { ' ' } else { c }),
     );
-    if chars.next().is_some() {
+    if end < text.len() {
         result.push('…');
     }
     Some(result)
@@ -306,6 +317,18 @@ mod tests {
         assert_eq!(cache.run(&home, cwd, "TAIL", 4096)?.len(), 3);
         assert_eq!(cache.logs.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn preview_edges_never_split_graphemes() {
+        for glyph in ["e\u{301}", "✈️", "👩🏽‍💻", "🇲🇲"] {
+            let text = format!("head{glyph}{}find", "a".repeat(17));
+            let left = preview(&text, "find").unwrap();
+            assert!(left.contains(glyph), "{left:?}");
+            let text = format!("find{}{glyph}tail", "b".repeat(115));
+            let right = preview(&text, "find").unwrap();
+            assert!(right.ends_with(&format!("{glyph}…")), "{right:?}");
+        }
     }
 
     #[test]

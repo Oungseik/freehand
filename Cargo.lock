@@ -744,6 +744,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "unicode-segmentation",
  "uuid",
 ]
 

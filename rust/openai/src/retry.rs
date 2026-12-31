@@ -86,6 +86,9 @@ impl Retries {
     }
 
     pub async fn wait(&mut self, error: &Error, progress: impl FnOnce(Progress<'_>)) -> bool {
+        if !error.is_transient() {
+            return false;
+        }
         let (wait, reason) = match error {
             Error::Interrupted(reason) if self.interruptions > 0 => {
                 self.interruptions -= 1;
@@ -99,11 +102,7 @@ impl Retries {
                 self.backoff = self.backoff.max(Duration::from_secs(5));
                 (self.backoff, *reason)
             }
-            Error::Http {
-                status: 429 | 500..=599,
-                retry_after,
-                ..
-            } if self.requests > 0 => {
+            Error::Http { retry_after, .. } if self.requests > 0 => {
                 self.requests -= 1;
                 (
                     retry_after.unwrap_or(self.backoff),

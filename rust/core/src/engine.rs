@@ -752,16 +752,7 @@ impl Session {
                     continue;
                 }
                 Some(Err(e)) => {
-                    self.meter.retryable = self.interactive
-                        && matches!(
-                            e,
-                            ModelError::Connection(_)
-                                | ModelError::Interrupted(_)
-                                | ModelError::Http {
-                                    status: 429 | 500..=599,
-                                    ..
-                                }
-                        );
+                    self.meter.retryable = self.interactive && e.is_transient();
                     return Err(e.into());
                 }
                 Some(Ok(reply)) => reply,

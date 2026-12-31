@@ -179,8 +179,38 @@ impl Request<'_> {
         };
         let delta = body.get("previous_response_id").is_some();
         let prefixed = !delta && self.prefix_instructions();
+        // Some providers give a generic `param: "input"` and put the actual
+        // item/part in the diagnostic. Don't repair every attachment in that case.
+        let detail;
+        let field = match param.as_deref() {
+            None | Some("input") if prefixed || rejected.is_some() => {
+                detail = message.to_ascii_lowercase();
+                let mut paths = detail
+                    .split(|c: char| {
+                        !c.is_ascii_alphanumeric() && !matches!(c, '_' | '[' | ']' | '.')
+                    })
+                    .filter(|p| {
+                        p.starts_with("input[")
+                            || p.strip_prefix("input.")
+                                .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+                    });
+                let first = paths.next();
+                if paths.any(|p| Some(p) != first) {
+                    // Ambiguous diagnostics are not evidence for changing history.
+                    *rejected = None;
+                    *param = Some("ambiguous".into());
+                    return;
+                }
+                first
+            }
+            field => field,
+        };
         // A problem with our synthetic message must not roll back an edit or summary.
-        if prefixed && targets_first_input(param.as_deref(), message) {
+        if prefixed
+            && field.is_some_and(|p| {
+                p.starts_with("input[0]") || p == "input.0" || p.starts_with("input.0.")
+            })
+        {
             *param = Some("instructions".into());
             *rejected = None;
             return;
@@ -188,25 +218,9 @@ impl Request<'_> {
         if let Some(target) = rejected {
             let start = baseline.filter(|_| delta).map_or(0, |b| b.count);
             let wire = body["input"].as_array().expect("request input");
-            target.locate(
-                param.as_deref(),
-                self.items,
-                start,
-                wire,
-                usize::from(prefixed),
-            );
+            target.locate(field, self.items, start, wire, usize::from(prefixed));
         }
     }
-}
-
-// Some rejections only identify the field in the diagnostic, even when
-// the API also supplies a generic `param: "input"`.
-fn targets_first_input(param: Option<&str>, message: &str) -> bool {
-    let field = param.filter(|p| *p != "input").unwrap_or(message);
-    field
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '[' | ']' | '.'))
-        .any(|p| p.starts_with("input[0]") || p == "input.0" || p.starts_with("input.0."))
 }
 
 /// Coordinates in the local transcript, not the possibly incremental wire input.

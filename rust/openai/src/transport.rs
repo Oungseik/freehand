@@ -74,6 +74,20 @@ impl Error {
         }
     }
 
+    /// Automatic backoff and manual /retry must agree on transient failures.
+    /// A quota or context error can carry a 429 or 503 without being transient.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Connection(_)
+                | Self::Interrupted(_)
+                | Self::Http {
+                    status: 429 | 500..=599,
+                    ..
+                }
+        )
+    }
+
     pub fn needs_refresh(&self) -> bool {
         matches!(self, Self::Http { status: 401, .. })
     }

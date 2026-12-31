@@ -201,21 +201,22 @@ fn empty_paste_only_reads_the_clipboard_in_the_prompt() {
     assert!(app.clipboard.is_none());
 }
 
+async fn complete_clipboard(app: &mut State, bytes: Vec<u8>) {
+    let Some(Clipboard::Image { read, .. }) = &mut app.clipboard else {
+        panic!()
+    };
+    *read = Box::pin(async move { Ok(bytes) });
+    app.finish_clipboard().await;
+}
+
 #[tokio::test]
 async fn clipboard_paste_keeps_returning_messages_separate() {
-    async fn complete(app: &mut State, bytes: Vec<u8>) {
-        let Some(Clipboard::Image { read, .. }) = &mut app.clipboard else {
-            panic!()
-        };
-        *read = Box::pin(async move { Ok(bytes) });
-        app.finish_clipboard().await;
-    }
     let mut app = demo();
     ctrl(&mut app, 'v');
     app.update(Update::Unsent("earlier".into()));
     app.update(Update::Unsent("next".into()));
     assert!(app.draft().is_empty());
-    complete(&mut app, gif(0)).await;
+    complete_clipboard(&mut app, gif(0)).await;
     let Effect::Send(Action::Submit(prompt)) = press(&mut app, Enter) else {
         panic!()
     };
@@ -232,7 +233,7 @@ async fn clipboard_paste_keeps_returning_messages_separate() {
     app.paste("");
     app.update(Update::Prefill("/rejected".into()));
     assert!(app.draft().is_empty());
-    complete(&mut app, vec![]).await;
+    complete_clipboard(&mut app, vec![]).await;
     assert_eq!(app.draft(), "/rejected");
     assert!(app.images.is_empty());
 }
@@ -280,6 +281,63 @@ fn screenshots_stay_out_of_text_and_backspace_only_removes_the_last_at_the_start
         press(&mut app, Enter),
         Effect::Send(Action::Submit("[Image #1]".into()))
     );
+}
+
+#[tokio::test]
+async fn rewind_keeps_unpublished_drafts_and_their_attachments_in_order() {
+    let mut app = demo();
+    app.paste("/rewind 1");
+    app.update(Update::Unsent("café".into()));
+    app.update(Update::Unsent("next".into()));
+    press(&mut app, Enter);
+    assert_eq!(app.draft(), "café");
+    ctrl(&mut app, 'v');
+    app.update(Update::Rewound {
+        view: demo().view,
+        draft: "previous".into(),
+    });
+    app.update(Update::Notice("Rewound".into()));
+    assert_eq!(app.update(Update::Quit), Effect::Quit);
+    complete_clipboard(&mut app, gif(0)).await;
+    assert!(screen(&mut app, 60, 12).contains("Rewound"));
+    assert_eq!(app.draft(), "previous");
+    assert!(app.images.is_empty());
+    ctrl(&mut app, 'c');
+    assert_eq!(app.draft(), "café");
+    assert_eq!(
+        app.images,
+        [freehand_core::Attachment::new(gif(0)).unwrap()]
+    );
+    ctrl(&mut app, 'c');
+    assert_eq!(app.draft(), "next");
+    assert!(app.images.is_empty());
+}
+
+#[test]
+fn rewind_preserves_edits_to_recalled_text_but_not_untouched_history() {
+    for edited in [false, true] {
+        let mut app = demo();
+        app.paste("discarded");
+        press(&mut app, Enter);
+        app.paste("draft");
+        press(&mut app, Up);
+        assert_eq!(app.draft(), "discarded");
+        if edited {
+            app.paste(" 👩🏽‍💻");
+        }
+        app.update(Update::Rewound {
+            view: demo().view,
+            draft: "previous".into(),
+        });
+        ctrl(&mut app, 'c');
+        if edited {
+            assert_eq!(app.draft(), "discarded 👩🏽‍💻");
+            ctrl(&mut app, 'c');
+        }
+        assert_eq!(app.draft(), "draft");
+        ctrl(&mut app, 'c');
+        assert!(app.draft().is_empty());
+    }
 }
 
 #[test]

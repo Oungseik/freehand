@@ -215,10 +215,16 @@ impl Menu {
 
 type ClipboardTask<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
+pub(crate) enum ReturnedDraft {
+    Prefill(Prompt),
+    Unsent(Prompt),
+    Rewind(Prompt),
+}
+
 pub(crate) enum Clipboard {
     Image {
         read: ClipboardTask<Vec<u8>>,
-        returned: Vec<Update>,
+        returned: Vec<ReturnedDraft>,
     },
     Copy(ClipboardTask<()>),
 }
@@ -249,9 +255,8 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub fn new(view: View, tmux_pane: Option<u32>) -> Self {
-        let previous = view
-            .history
+    fn input_history(view: &View) -> Vec<(String, bool)> {
+        view.history
             .iter()
             .filter_map(|item| match item {
                 Entry::User { text, literal, .. } if !text.trim().is_empty() => {
@@ -259,7 +264,11 @@ impl State {
                 }
                 _ => None,
             })
-            .collect();
+            .collect()
+    }
+
+    pub fn new(view: View, tmux_pane: Option<u32>) -> Self {
+        let previous = Self::input_history(&view);
         let mut editor = TextArea::default();
         editor.set_wrap_mode(WrapMode::WordOrGlyph);
         Self {
@@ -287,15 +296,14 @@ impl State {
         }
     }
 
+    fn reset_view(&mut self, view: View) {
+        self.view = view;
+        self.expanded_tools.clear();
+        self.scroll = Scroll::default();
+        self.menu = None;
+    }
+
     pub fn update(&mut self, update: Update) -> Effect {
-        // Don't attach a screenshot to a message returned while it was loading.
-        // Apply normal draft restoration after the paste succeeds or fails.
-        if matches!(update, Update::Prefill(_) | Update::Unsent(_))
-            && let Some(Clipboard::Image { returned, .. }) = &mut self.clipboard
-        {
-            returned.push(update);
-            return Effect::None;
-        }
         match update {
             Update::Ask(request) => self.ask(request, None),
             Update::Reopen(reply) => {
@@ -312,17 +320,25 @@ impl State {
             }
             Update::Reset(view) if view.id == self.view.id && self.view.trust.is_none() => {
                 // Keep drafts across an Alt-P model switch within this session.
-                self.view = view;
-                self.expanded_tools.clear();
-                self.scroll = Scroll::default();
-                self.menu = None;
+                self.reset_view(view);
             }
             Update::Reset(view) => *self = Self::new(view, self.tmux_pane),
             Update::Rewound { view, draft } => {
-                // A same-session reset normally retains drafts and input history.
-                // Here both must come from the selected point, not the discarded tail.
-                *self = Self::new(view, self.tmux_pane);
-                self.prefill(draft);
+                // Forget the discarded conversation, not the unpublished drafts.
+                self.questions.clear();
+                if let Some((index, _, original)) = self.recall.take() {
+                    let unchanged = self.images.is_empty()
+                        && !matches!(self.clipboard, Some(Clipboard::Image { .. }))
+                        && self.draft() == self.previous[index].0;
+                    if unchanged {
+                        self.prefill(original);
+                    } else if !original.text.is_empty() || !original.images.is_empty() {
+                        self.unsent.push_front(original);
+                    }
+                }
+                self.previous = Self::input_history(&view);
+                self.reset_view(view);
+                self.restore_draft(ReturnedDraft::Rewind(draft));
             }
             Update::Confirm { title, choices } => {
                 let (mut options, actions): (Vec<_>, _) = choices
@@ -423,19 +439,8 @@ impl State {
             }
             Update::Notice(text) => self.view.history.push(Entry::Notice(text)),
             Update::Theme(theme) => self.view.theme = theme,
-            Update::Prefill(prompt) if self.editor.is_empty() && self.images.is_empty() => {
-                self.prefill(prompt);
-            }
-            Update::Prefill(prompt) | Update::Unsent(prompt) => {
-                let notice = if self.editor.is_empty() && self.images.is_empty() {
-                    self.prefill(prompt);
-                    "Restored unsent message. Press Enter to send."
-                } else {
-                    self.unsent.push_back(prompt);
-                    "Kept unsent message. Send or clear your draft to review it."
-                };
-                self.view.history.push(Entry::Notice(notice.into()));
-            }
+            Update::Prefill(prompt) => self.restore_draft(ReturnedDraft::Prefill(prompt)),
+            Update::Unsent(prompt) => self.restore_draft(ReturnedDraft::Unsent(prompt)),
             Update::Sessions { title, choices } => {
                 let (ids, options) = choices
                     .into_iter()
@@ -553,6 +558,35 @@ impl State {
         self.editor.lines().join("\n")
     }
 
+    fn restore_draft(&mut self, draft: ReturnedDraft) {
+        // Only defer drafts, never the view reset or unrelated controller actions.
+        if let Some(Clipboard::Image { returned, .. }) = &mut self.clipboard {
+            returned.push(draft);
+            return;
+        }
+        let empty = self.editor.is_empty() && self.images.is_empty();
+        match draft {
+            ReturnedDraft::Rewind(prompt) => {
+                if !empty {
+                    let current = self.take_prompt();
+                    self.unsent.push_front(current);
+                }
+                self.prefill(prompt);
+            }
+            ReturnedDraft::Prefill(prompt) if empty => self.prefill(prompt),
+            ReturnedDraft::Prefill(prompt) | ReturnedDraft::Unsent(prompt) => {
+                let notice = if empty {
+                    self.prefill(prompt);
+                    "Restored unsent message. Press Enter to send."
+                } else {
+                    self.unsent.push_back(prompt);
+                    "Kept unsent message. Send or clear your draft to review it."
+                };
+                self.view.history.push(Entry::Notice(notice.into()));
+            }
+        }
+    }
+
     fn prefill(&mut self, prompt: Prompt) {
         self.files = FileIndex::default();
         self.images = prompt.images;
@@ -636,8 +670,8 @@ impl State {
                 if let Err(e) = result.and_then(|bytes| self.attach(bytes)) {
                     self.update(Update::Notice(format!("{e:#}")));
                 }
-                for update in returned {
-                    self.update(update);
+                for draft in returned {
+                    self.restore_draft(draft);
                 }
             }
             Clipboard::Copy(copy) => {
