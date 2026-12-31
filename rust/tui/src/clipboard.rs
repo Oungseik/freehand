@@ -9,7 +9,7 @@ use tokio::{
 
 // Bound both the list of advertised types and the image itself. Dropping the
 // future on timeout or session change also stops a blocked clipboard helper.
-async fn read(program: &str, args: &[&str], limit: u64) -> Result<Option<Vec<u8>>> {
+async fn read(program: &str, args: &[&str], what: &str, limit: u64) -> Result<Option<Vec<u8>>> {
     let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -19,19 +19,17 @@ async fn read(program: &str, args: &[&str], limit: u64) -> Result<Option<Vec<u8>
         .spawn();
     let mut child = match child {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        other => other?,
+        other => other.with_context(|| format!("Could not start {program}"))?,
     };
     let mut data = Vec::new();
     let stdout = child.stdout.take().context("No clipboard output")?;
     stdout.take(limit + 1).read_to_end(&mut data).await?;
     if data.len() as u64 > limit {
-        bail!("Image is too large (limit: {limit} bytes)");
+        bail!("{what} is too large (limit: {limit} bytes)");
     }
     let status = child.wait().await?;
-    ensure!(
-        status.success() && !data.is_empty(),
-        "No image on the clipboard"
-    );
+    ensure!(status.success(), "{program} could not read the clipboard");
+    ensure!(!data.is_empty(), "No image on the clipboard");
     Ok(Some(data))
 }
 
@@ -39,11 +37,13 @@ async fn image(limit: u64) -> Result<Vec<u8>> {
     let wayland = ("WAYLAND_DISPLAY", "wl-paste", &["--list-types"][..]);
     let targets = ["-selection", "clipboard", "-t", "TARGETS", "-o"];
     let x11 = ("DISPLAY", "xclip", &targets[..]);
+    let mut has_display = false;
     for (display, program, list) in [wayland, x11] {
-        if env::var_os(display).is_none() {
+        if env::var_os(display).is_none_or(|name| name.is_empty()) {
             continue;
         }
-        let Some(types) = read(program, list, 65536).await? else {
+        has_display = true;
+        let Some(types) = read(program, list, "Clipboard format list", 65536).await? else {
             continue;
         };
         let types = String::from_utf8_lossy(&types);
@@ -56,10 +56,14 @@ async fn image(limit: u64) -> Result<Vec<u8>> {
         } else {
             &["-selection", "clipboard", "-t", kind, "-o"]
         };
-        return read(program, args, limit)
+        return read(program, args, "Image", limit)
             .await?
             .context("Clipboard unavailable");
     }
+    ensure!(
+        has_display,
+        "Clipboard unavailable. No Wayland or X11 display."
+    );
     bail!("Clipboard unavailable. Install wl-clipboard (Wayland) or xclip (X11).")
 }
 

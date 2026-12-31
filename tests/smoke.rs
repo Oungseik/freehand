@@ -364,7 +364,7 @@ async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> R
     // Input after Ctrl-V is processed only when the draft owns the bytes.
     tty.expect(&["› compare"])?;
     fs::write(&clipboard, STANDARD.decode(other)?)?;
-    tty.send("\x01\x16\r")?;
+    tty.send("\x01\x1b[200~\x1b[201~\r")?;
     tty.expect(&["Queued for the next model call"])?;
     socket.answer("First answer").await?;
     let next = socket.request().await?;
@@ -437,6 +437,64 @@ async fn screenshots_reach_the_model_in_paste_order_without_changing_text() -> R
 }
 
 #[tokio::test]
+async fn empty_paste_distinguishes_a_missing_display_from_missing_helpers() -> Result<()> {
+    for (display, reason) in [
+        ("", "No Wayland or X11 display"),
+        ("test", "Install wl-clipboard"),
+    ] {
+        let sandbox = Sandbox::new();
+        let mut cmd = command(&sandbox);
+        cmd.env("WAYLAND_DISPLAY", display)
+            .env("PATH", sandbox.dir.path());
+        let mut tty = terminal::Terminal::start(cmd, 80, 16)?;
+        tty.expect(&["Trust this folder?"])?;
+        tty.send("n")?;
+        tty.expect(&["Ask anything"])?;
+        tty.send("\x1b[200~\x1b[201~")?;
+        tty.expect(&["No text pasted", reason, "Ask anything"])?;
+        tty.quit().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_paste_explains_clipboard_failures_and_keeps_attachments() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.dir.path();
+    let mut tty = clipboard_terminal(&sandbox, command(&sandbox), "WAYLAND_DISPLAY", "wl-paste")?;
+    fs::write(bin.join("types"), "image/png")?;
+    fs::write(bin.join("clipboard"), sandbox::png())?;
+    tty.send("keep\x1b[200~ \x1b[201~draft\x1b[200~\x1b[201~!")?;
+    tty.expect(&["keep draft!", "[Image #1]"])?;
+    tty.assert_absent("[Image #2]");
+    fs::write(bin.join("types"), "text/plain")?;
+    tty.send("\x1b[200~\x1b[201~")?;
+    tty.expect(&[
+        "No text pasted",
+        "No supported image",
+        "keep draft!",
+        "[Image #1]",
+    ])?;
+    fs::write(bin.join("types"), [b'x'; 65_537])?;
+    tty.send("\x1b[200~\x1b[201~")?;
+    tty.expect(&[
+        "Clipboard format list is too large",
+        "keep draft!",
+        "[Image #1]",
+    ])?;
+    fs::write(bin.join("wl-paste"), "#!/bin/sh\nexit 1\n")?;
+    tty.send("\x1b[200~\x1b[201~")?;
+    tty.expect(&["wl-paste could not read", "keep draft!", "[Image #1]"])?;
+    fs::write(bin.join("wl-paste"), "#!/bin/sh\nexec sleep 20\n")?;
+    tty.send("\x1b[200~\x1b[201~?")?;
+    tty.expect(&["Clipboard read timed out", "keep draft!?", "[Image #1]"])?;
+    tty.assert_absent("[Image #2]");
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
 async fn x11_clipboard_failures_preserve_the_draft_and_never_save_unsent_images() -> Result<()> {
     let sandbox = Sandbox::new();
     fs::write(
@@ -453,7 +511,7 @@ async fn x11_clipboard_failures_preserve_the_draft_and_never_save_unsent_images(
     tty.send("\x16")?;
     tty.expect(&["Image is too large", "keep draft"])?;
     fs::write(bin.join("clipboard"), b"\x89PNG\r\n\x1a\n")?;
-    tty.send("\x16")?;
+    tty.send("\x1b[200~\x1b[201~")?;
     tty.expect(&["Incomplete or damaged image", "keep draft"])?;
     fs::write(bin.join("clipboard"), sandbox::png())?;
     tty.send("\x16")?;

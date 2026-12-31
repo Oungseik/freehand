@@ -20,6 +20,9 @@
 - Restore unsaved terminal messages and images to the editor. Show failed turns
   on resume and offer `/retry` for temporary model failures without repeating
   prompts or commands.
+- Attach a clipboard image when the terminal sends an empty paste in the prompt.
+  Keep selected text intact and report missing clipboard helpers, timeouts and
+  unsupported formats separately.
 
 ## 0.2.0
 

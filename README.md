@@ -260,13 +260,18 @@ reply is interrupted before it's recorded, press **F2** to edit and resend it.
 This leaves your message draft alone. Questions don't carry over to a different
 session or survive a restart.
 
-Copy a screenshot to the clipboard, then press **Ctrl-V** in the prompt. Freehand
-shows `[Image #1]` above the text. Paste up to eight images in the order you want
-to send them. Add a question or press Enter to send just the images.
+Copy a screenshot, then press **Ctrl-V** in the prompt. Your terminal's usual
+paste shortcut also works if it sends an empty bracketed paste. If it sends
+any text, even just spaces, Freehand pastes that text instead of reading an
+image. An empty paste leaves selected text alone.
+
+Freehand shows `[Image #1]` above the text. Paste up to eight images in the
+order you want to send them. Add a question or press Enter to send just the
+images.
 
 At the start of the first line, **Backspace** removes the last image. Editing
 text, including in Ctrl-G's external editor, leaves attachments alone. Ctrl-C
-clears an idle draft. Use your terminal's usual paste shortcut for text.
+clears an idle draft.
 
 Image paste uses `wl-paste` (from `wl-clipboard`) on Wayland or `xclip` on X11
 on the machine running Freehand. PNG, JPEG, WebP and GIF are supported. The

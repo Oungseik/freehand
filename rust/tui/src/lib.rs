@@ -319,20 +319,7 @@ pub async fn run(
         let effect = tokio::select! {
             // Preserve key order (including an immediate Enter) while the clipboard
             // is in use, but keep draining model updates and rendering the terminal.
-            result = async { state.clipboard.as_mut().unwrap().await }, if state.clipboard.is_some() => {
-                state.clipboard = None;
-                match result {
-                    Clipboard::Image(image) => if let Err(e) = image.and_then(|bytes| state.attach(bytes)) {
-                        state.update(Update::Notice(e.to_string()));
-                    },
-                    Clipboard::Copy(result) => state.feedback(if result.is_ok() {
-                        "Copied to clipboard"
-                    } else {
-                        "Copy failed · wl-copy/xclip"
-                    }),
-                }
-                Effect::None
-            }
+            _ = state.finish_clipboard(), if state.clipboard.is_some() => Effect::None,
             result = openers.join_next(), if !openers.is_empty() => {
                 // A slow opener must not replace a newer notice or input prompt.
                 if state.scroll.output.is_some() && state.flash.is_none() {
@@ -387,9 +374,9 @@ pub async fn run(
                 }
             }
             Effect::Copy(text) => {
-                state.clipboard = Some(Box::pin(
-                    async move { Clipboard::Copy(copy_text(&text).await) },
-                ));
+                state.clipboard = Some(Clipboard::Copy(Box::pin(
+                    async move { copy_text(&text).await },
+                )));
             }
             Effect::SelectPane(pane, direction) => {
                 // Target the originating pane, even if another client moved focus.

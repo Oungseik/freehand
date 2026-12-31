@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     Entry,
-    input::{Kind, Menu, Snapshot, State, ToolId},
+    input::{Clipboard, Kind, Menu, Snapshot, State, ToolId},
     output::Gutter,
 };
 
@@ -1061,11 +1061,10 @@ impl State {
                 activity,
             );
         }
-        let hint = if self.clipboard.is_some() {
-            if self.scroll.output.is_some() {
-                "Copying…"
-            } else {
-                "Reading clipboard…"
+        let hint = if let Some(task) = &self.clipboard {
+            match task {
+                Clipboard::Copy(_) => "Copying…",
+                Clipboard::Image { .. } => "Reading clipboard…",
             }
         } else if let Some((_, msg)) = self.flash {
             if self.scroll.output.is_some() && msg.width() > usize::from(footer.width) {

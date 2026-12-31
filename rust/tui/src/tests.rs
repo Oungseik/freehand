@@ -159,6 +159,101 @@ fn keyboard_paste_history_and_drafts() {
 }
 
 #[test]
+fn empty_paste_only_reads_the_clipboard_in_the_prompt() {
+    let mut app = demo();
+    app.view.trust = Some("/work".into());
+    app.paste("");
+    assert!(app.clipboard.is_none());
+
+    let mut app = answering(&[&["Yes", "No"]]);
+    app.paste("");
+    assert!(app.clipboard.is_none());
+    assert_eq!(press(&mut app, Enter), answered(&app, vec![Choice(0)]));
+    app.paste(" \r\n ");
+    assert_eq!(app.draft(), "keep this draft \n ");
+    assert!(app.clipboard.is_none());
+    app.key(KeyEvent::new(Left, KeyModifiers::SHIFT));
+    assert!(app.editor.is_selecting());
+    app.paste("");
+    assert!(app.clipboard.is_none());
+    assert!(app.editor.is_selecting());
+    app.editor.cancel_selection();
+    ctrl(&mut app, 'r');
+    app.paste("");
+    assert!(app.clipboard.is_none());
+    press(&mut app, Esc);
+    app.update(Update::Append(Entry::Assistant("reply".into())));
+    press(&mut app, BackTab);
+    screen(&mut app, 60, 12);
+    press(&mut app, Char('v'));
+    assert!(app.scroll.selecting());
+    app.paste("");
+    assert!(app.clipboard.is_none());
+    ctrl(&mut app, 'j');
+    press(&mut app, Esc);
+    app.paste("");
+    assert!(app.clipboard.is_some());
+    assert!(app.flash.is_none());
+    assert_eq!(app.draft(), "keep this draft \n ");
+    let mut other = demo().view;
+    other.id = "another".into();
+    app.update(Update::Reset(other));
+    assert!(app.clipboard.is_none());
+}
+
+#[tokio::test]
+async fn clipboard_paste_keeps_returning_messages_separate() {
+    async fn complete(app: &mut State, bytes: Vec<u8>) {
+        let Some(Clipboard::Image { read, .. }) = &mut app.clipboard else {
+            panic!()
+        };
+        *read = Box::pin(async move { Ok(bytes) });
+        app.finish_clipboard().await;
+    }
+    let mut app = demo();
+    ctrl(&mut app, 'v');
+    app.update(Update::Unsent("earlier".into()));
+    app.update(Update::Unsent("next".into()));
+    assert!(app.draft().is_empty());
+    complete(&mut app, gif(0)).await;
+    let Effect::Send(Action::Submit(prompt)) = press(&mut app, Enter) else {
+        panic!()
+    };
+    assert!(prompt.text.is_empty());
+    assert_eq!(
+        prompt.images,
+        [freehand_core::Attachment::new(gif(0)).unwrap()]
+    );
+    for text in ["earlier", "next"] {
+        assert_eq!(app.draft(), text);
+        assert!(app.images.is_empty());
+        ctrl(&mut app, 'c');
+    }
+    app.paste("");
+    app.update(Update::Prefill("/rejected".into()));
+    assert!(app.draft().is_empty());
+    complete(&mut app, vec![]).await;
+    assert_eq!(app.draft(), "/rejected");
+    assert!(app.images.is_empty());
+}
+
+#[test]
+fn full_draft_skips_clipboard_reads_until_an_image_is_removed() {
+    let mut app = demo();
+    for n in 0..8 {
+        app.attach(gif(n)).unwrap();
+    }
+    app.paste("");
+    ctrl(&mut app, 'v');
+    assert!(app.clipboard.is_none());
+    assert_eq!(app.images.len(), 8);
+    assert!(screen(&mut app, 50, 10).contains("Attach up to 8 images"));
+    press(&mut app, Backspace);
+    app.paste("");
+    assert!(app.clipboard.is_some());
+}
+
+#[test]
 fn screenshots_stay_out_of_text_and_backspace_only_removes_the_last_at_the_start() {
     let mut app = demo();
     app.attach(gif(0)).unwrap();

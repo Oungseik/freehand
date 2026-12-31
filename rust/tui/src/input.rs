@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use crossterm::event::{
     KeyCode::*, KeyEvent, KeyModifiers as Mods, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -211,12 +211,15 @@ impl Menu {
     }
 }
 
-pub(crate) enum Clipboard {
-    Image(Result<Vec<u8>>),
-    Copy(Result<()>),
-}
+type ClipboardTask<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
-type ClipboardTask = Pin<Box<dyn Future<Output = Clipboard> + Send>>;
+pub(crate) enum Clipboard {
+    Image {
+        read: ClipboardTask<Vec<u8>>,
+        returned: Vec<Update>,
+    },
+    Copy(ClipboardTask<()>),
+}
 
 pub(crate) struct State {
     pub view: View,
@@ -232,7 +235,7 @@ pub(crate) struct State {
     pub shortcuts: bool,
     pub scroll: Scroll,
     pub flash: Option<(Instant, &'static str)>,
-    pub clipboard: Option<ClipboardTask>,
+    pub clipboard: Option<Clipboard>,
     pub images: Vec<Attachment>,
     pub questions: VecDeque<crate::questions::Pending>,
     files: FileIndex,
@@ -283,6 +286,14 @@ impl State {
     }
 
     pub fn update(&mut self, update: Update) -> Effect {
+        // Don't attach a screenshot to a message returned while it was loading.
+        // Apply normal draft restoration after the paste succeeds or fails.
+        if matches!(update, Update::Prefill(_) | Update::Unsent(_))
+            && let Some(Clipboard::Image { returned, .. }) = &mut self.clipboard
+        {
+            returned.push(update);
+            return Effect::None;
+        }
         match update {
             Update::Ask(request) => self.ask(request, None),
             Update::Reopen(reply) => {
@@ -495,6 +506,17 @@ impl State {
         if self.view.trust.is_some() || (self.scroll.output.is_some() && self.menu.is_none()) {
             return;
         }
+        // An empty bracketed paste can mean a screenshot. Inserting an empty
+        // string in the editor would delete the current selection.
+        if text.is_empty() {
+            if self.scroll.output.is_none()
+                && !self.editor.is_selecting()
+                && self.menu.as_ref().is_none_or(Menu::completing)
+            {
+                self.paste_image(true);
+            }
+            return;
+        }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(menu) = &mut self.menu
             && !menu.completing()
@@ -511,8 +533,54 @@ impl State {
         }
     }
 
+    fn paste_image(&mut self, empty_paste: bool) {
+        self.flash = None;
+        self.menu = None;
+        if self.images.len() >= 8 {
+            self.update(Update::Notice("Attach up to 8 images per message".into()));
+            return;
+        }
+        let limit = self.view.image_limit;
+        self.clipboard = Some(Clipboard::Image {
+            read: Box::pin(async move {
+                let image = crate::clipboard::paste(limit).await;
+                if empty_paste {
+                    image.context("No text pasted")
+                } else {
+                    image
+                }
+            }),
+            returned: Vec::new(),
+        });
+    }
+
+    pub async fn finish_clipboard(&mut self) {
+        // Poll by reference: an update can win the select while the helper runs.
+        match self.clipboard.as_mut().unwrap() {
+            Clipboard::Image { read, returned } => {
+                let result = read.await;
+                let returned = std::mem::take(returned);
+                self.clipboard = None;
+                if let Err(e) = result.and_then(|bytes| self.attach(bytes)) {
+                    self.update(Update::Notice(format!("{e:#}")));
+                }
+                for update in returned {
+                    self.update(update);
+                }
+            }
+            Clipboard::Copy(copy) => {
+                let result = copy.await;
+                self.clipboard = None;
+                self.feedback(if result.is_ok() {
+                    "Copied to clipboard"
+                } else {
+                    "Copy failed · wl-copy/xclip"
+                });
+            }
+        }
+    }
+
     pub fn attach(&mut self, bytes: Vec<u8>) -> Result<()> {
-        ensure!(self.images.len() < 8, "Attach up to 8 images per message");
         self.images.push(Attachment::new(bytes)?);
         self.shortcuts = false;
         Ok(())
@@ -955,12 +1023,7 @@ impl State {
             {
                 self.images.pop();
             }
-            Char('v') if ctrl && !alt => {
-                let limit = self.view.image_limit;
-                self.clipboard = Some(Box::pin(async move {
-                    Clipboard::Image(crate::clipboard::paste(limit).await)
-                }));
-            }
+            Char('v') if ctrl && !alt => self.paste_image(false),
             Char('u') if ctrl => {
                 // At column zero, delete_line_by_head would join the previous line.
                 if self.editor.cursor().1 > 0 {
