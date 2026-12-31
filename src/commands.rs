@@ -205,7 +205,7 @@ pub async fn execute(home: &Home, cmd: Command, args: Overrides) -> Result<u8> {
                     })
                     .await;
                 match result {
-                    Err(err) if err.status() == Some(401) && !refresh => refresh = true,
+                    Err(err) if err.needs_refresh() && !refresh => refresh = true,
                     other => break other?,
                 }
             };

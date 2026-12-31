@@ -5,6 +5,9 @@
 - When a reply fills the context window, discard partial text and tool calls
   instead of replaying them. Try one recovery summary when possible, otherwise
   stop with `context_full`. A `discard_text` event clears provisional `--json` text.
+- Report oversized requests (HTTP 413) without summarizing or removing images.
+  Skip ordinary retries for explicit context limits and exhausted credit or quota.
+  Temporary rate limits and server errors still back off and retry.
 
 ## 0.2.0
 

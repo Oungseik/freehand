@@ -12,7 +12,10 @@ use tokio_tungstenite::{
     tungstenite::{self, Bytes, Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-use crate::{RejectedInput, Reply, Request, RetryPolicy, request::Baseline, stream::Stream};
+use crate::{
+    RejectedInput, Reply, Request, RetryPolicy, decode::context_exhausted, request::Baseline,
+    stream::Stream,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -20,6 +23,22 @@ pub enum Error {
     Recording(anyhow::Error),
     #[error("{0}")]
     Configuration(&'static str),
+    // Resolve these before HTTP backoff or input repair. A retryable status
+    // or Retry-After header cannot make the same request fit or restore credit.
+    #[error("OpenAI: {message}")]
+    ContextOverflow {
+        status: Option<u16>,
+        message: String,
+    },
+    #[error("OpenAI: the account has no credit or quota left. {message}")]
+    QuotaExhausted {
+        status: Option<u16>,
+        message: String,
+    },
+    #[error(
+        "The request is too large (HTTP 413): {0}\nEarlier images count toward the size limit. Try fewer or smaller attachments, or start a new conversation."
+    )]
+    PayloadTooLarge(String),
     #[error("OpenAI {status}: {message}")]
     Http {
         status: u16,
@@ -48,9 +67,15 @@ impl Error {
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::Http { status, .. } => Some(*status),
+            Self::ContextOverflow { status, .. } | Self::QuotaExhausted { status, .. } => *status,
+            Self::PayloadTooLarge(_) => Some(413),
             Self::PlanLimit => Some(429),
             _ => None,
         }
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        matches!(self, Self::Http { status: 401, .. })
     }
 
     pub fn rejected_input(&self) -> Option<&RejectedInput> {
@@ -99,11 +124,13 @@ impl Error {
     pub(crate) fn reported(body: &Value, status: Option<u16>) -> Self {
         let err = body.get("error").filter(|v| !v.is_null()).unwrap_or(body);
         let code = err["code"].as_str().unwrap_or_default();
+        let kind = err["type"].as_str().unwrap_or_default();
         let status = status.or_else(|| {
             body["status"]
                 .as_u64()
                 .or_else(|| body["status_code"].as_u64())
                 .or_else(|| err["status"].as_u64())
+                .or_else(|| err["status_code"].as_u64())
                 .and_then(|s| u16::try_from(s).ok())
         });
         let detail = err["message"]
@@ -142,10 +169,21 @@ impl Error {
             "server_error" | "subscription_sharing_usage_unavailable" => Some(503),
             // response.failed can carry only a typed error, with neither an
             // HTTP status nor a specific error code.
-            _ if err["type"] == "invalid_request_error" || rejected.is_some() => Some(400),
+            _ if kind == "invalid_request_error" || rejected.is_some() => Some(400),
             _ => None,
         });
+        let codes = [code, kind];
+        if codes.into_iter().any(quota_exhausted) {
+            return Self::QuotaExhausted { status, message };
+        }
+        if codes.into_iter().any(context_exhausted)
+            || codes.contains(&"prompt_token_limit_exceeded")
+            || (!codes.contains(&"rate_limit_exceeded") && overflow_detail(status, detail))
+        {
+            return Self::ContextOverflow { status, message };
+        }
         match status {
+            Some(413) => Self::PayloadTooLarge(message),
             Some(status) => Self::Http {
                 status,
                 message,
@@ -167,6 +205,9 @@ impl Error {
                 reason
             }
             Self::Http { .. } => "HTTP error",
+            Self::ContextOverflow { .. } => "context overflow",
+            Self::QuotaExhausted { .. } => "quota exhausted",
+            Self::PayloadTooLarge(_) => "request too large",
             Self::MissingResponse => "previous response unavailable",
             Self::Model(_) => "model error",
             Self::Refusal => "refusal",
@@ -176,7 +217,12 @@ impl Error {
     }
 
     fn redact(mut self, token: &str) -> Self {
-        if let Self::Http { message, .. } | Self::Model(message) = &mut self {
+        if let Self::Http { message, .. }
+        | Self::Model(message)
+        | Self::ContextOverflow { message, .. }
+        | Self::QuotaExhausted { message, .. }
+        | Self::PayloadTooLarge(message) = &mut self
+        {
             *message = message
                 .replace(token, "[redacted]")
                 .chars()
@@ -191,20 +237,24 @@ impl Error {
         match err {
             tungstenite::Error::Http(response) => {
                 let status = response.status().as_u16();
-                let mut err = if let Some(data) = response
-                    .body()
-                    .as_deref()
-                    .and_then(|v| serde_json::from_slice(v).ok())
-                {
-                    Self::reported(&data, Some(status))
-                } else {
-                    Self::Http {
-                        status,
-                        message: "Responses WebSocket upgrade failed".into(),
-                        param: None,
-                        rejected: None,
-                        retry_after: None,
+                let body = response.body().as_deref().unwrap_or_default();
+                let mut err = match serde_json::from_slice(body) {
+                    Ok(data) => Self::reported(&data, Some(status)),
+                    // Inspect a plain-text rejection, but never echo a proxy page
+                    // or a partial handshake body into the session.
+                    Err(_)
+                        if std::str::from_utf8(body)
+                            .is_ok_and(|s| overflow_detail(Some(status), s)) =>
+                    {
+                        return Self::ContextOverflow {
+                            status: Some(status),
+                            message: "Context window exceeded".into(),
+                        };
                     }
+                    Err(_) => Self::reported(
+                        &Value::String("Responses WebSocket upgrade failed".into()),
+                        Some(status),
+                    ),
                 };
                 if let Self::Http { retry_after, .. } = &mut err {
                     *retry_after = response
@@ -233,6 +283,66 @@ impl Error {
             ),
         }
     }
+}
+
+fn quota_exhausted(code: &str) -> bool {
+    matches!(
+        code,
+        "credit_balance_exhausted"
+            | "insufficient_quota"
+            | "quota_exceeded"
+            | "usage_limit_reached"
+            | "billing_hard_limit_reached"
+    )
+}
+
+// Adapted from runtime/compaction.py (see ../../core/data/compaction-LICENSE).
+// A 413 by itself is a byte limit, not evidence of a full model window.
+fn overflow_detail(status: Option<u16>, detail: &str) -> bool {
+    let message = detail.to_ascii_lowercase();
+    let has = |phrases: &[&str]| phrases.iter().any(|p| message.contains(p));
+    if status == Some(429) || has(&["rate limit", "too many requests", "throttl"]) {
+        return false;
+    }
+    if has(&[
+        "prompt too long",
+        "prompt is too long",
+        "maximum prompt length",
+        "prompt token limit exceeded",
+        "exceeded model token limit",
+        "reduce the length of the messages",
+        "exceeds the available context size",
+        "exceeded the model's context size",
+    ]) {
+        return true;
+    }
+    // Don't pair an exceeded byte limit with a separate aside about context.
+    message.split(['\n', ';', '(', ')']).any(|clause| {
+        if clause.contains("maximum context")
+            && (status != Some(413) || clause.contains("exceed") || clause.contains("tokens"))
+        {
+            return true;
+        }
+        let after = |phrase| {
+            clause
+                .split_once(phrase)
+                .map(|(_, rest)| rest)
+                .unwrap_or("")
+        };
+        [
+            "context length",
+            "context window",
+            "context_length",
+            "context_window",
+        ]
+        .iter()
+        .any(|phrase| {
+            after(*phrase).contains("exceed")
+                || (status != Some(413) && after(*phrase).contains("limit"))
+        }) || after("exceeds").contains("context window")
+            || after("exceeds").contains("context length")
+            || after("input token count").contains("exceeds")
+    })
 }
 
 /// Text is provisional until the response completes. A reconnect replaces it.
@@ -525,5 +635,66 @@ impl Client {
                 return Err(err);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tungstenite::http::Response;
+
+    #[test]
+    fn terminal_limits_preserve_status_but_never_echo_credentials() {
+        for (status, code) in [
+            (413, "request_too_large"),
+            (503, "context_length_exceeded"),
+            (401, "insufficient_quota"),
+        ] {
+            let body = serde_json::json!({"code":code, "message":"fixture-secret\nrejected"});
+            let error = Error::reported(&body, Some(status)).redact("fixture-secret");
+            assert_eq!(error.status(), Some(status));
+            assert!(!error.needs_refresh());
+            assert!(!error.to_string().contains("fixture-secret"));
+            assert!(error.to_string().contains("[redacted]rejected"));
+        }
+        assert!(
+            Error::reported(&serde_json::json!({"code":"invalid_token"}), None).needs_refresh()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_limits_bypass_retry_after_without_spending_the_retry() {
+        let handshake = |status, body: &str| {
+            let response = Response::builder()
+                .status(status)
+                .header("retry-after", "10")
+                .body(Some(body.as_bytes().to_vec()))
+                .unwrap();
+            Error::handshake(tungstenite::Error::Http(Box::new(response)))
+        };
+        let mut retries = RetryPolicy {
+            request_max_retries: 1,
+            ..Default::default()
+        }
+        .retries();
+        for error in [
+            handshake(
+                503,
+                r#"{"error":{"message":"Maximum context length exceeded"}}"#,
+            ),
+            handshake(503, "Prompt is too long"),
+            handshake(429, r#"{"error":{"code":"credit_balance_exhausted"}}"#),
+            handshake(413, ""),
+        ] {
+            assert!(
+                !retries
+                    .wait(&error, |_| panic!("unexpected retry for {error}"))
+                    .await
+            );
+        }
+        let transient = handshake(503, "unavailable");
+        let start = Instant::now();
+        assert!(retries.wait(&transient, |_| {}).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 }

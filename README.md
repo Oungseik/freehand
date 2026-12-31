@@ -401,6 +401,15 @@ always uses bounded retries. The same limits apply if the client cannot connect
 to refresh an expired token. A refresh request that may have reached the server
 is not replayed, because the server may have already rotated the token.
 
+Freehand retries temporary rate limits and server failures, but not exhausted
+credit or quota. An explicit context-window error goes straight to recovery,
+even if the server suggests waiting and retrying.
+
+HTTP 413 normally means the request is too large in bytes. Earlier images count
+toward that limit. Freehand keeps the conversation intact and stops without
+summarizing unless the service explicitly reports a context or prompt token
+limit. Try fewer or smaller attachments, or start a new conversation.
+
 Proactive summaries are off by default. Set `compaction.enabled` within a `compaction`
 object to enable them. At the context limit the agent can still request a recovery
 summary. The original items are archived under the session's `log/outputs` directory.

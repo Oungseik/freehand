@@ -1,16 +1,19 @@
 use crate::{Call, Error, Incomplete, Reply, Usage};
 use serde_json::{Value, json};
 
+pub(crate) fn context_exhausted(reason: &str) -> bool {
+    matches!(
+        reason,
+        "model_context_window_exceeded" | "context_window_exceeded" | "context_length_exceeded"
+    )
+}
+
 impl Reply {
     pub(crate) fn decode(mut data: Value) -> Result<Self, Error> {
         let incomplete = match data["status"].as_str() {
             Some("completed") => None,
             Some("incomplete") => Some(match data["incomplete_details"]["reason"].as_str() {
-                Some(
-                    "model_context_window_exceeded"
-                    | "context_window_exceeded"
-                    | "context_length_exceeded",
-                ) => Incomplete::ContextExhausted,
+                Some(reason) if context_exhausted(reason) => Incomplete::ContextExhausted,
                 _ => Incomplete::Other,
             }),
             _ => {

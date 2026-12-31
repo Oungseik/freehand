@@ -4,7 +4,9 @@ use crate::{
     trace::Trace, write,
 };
 use anyhow::{Result, ensure};
-use freehand_openai::{Attempt, Call, Client, Incomplete, Progress, RejectedInput, Request};
+use freehand_openai::{
+    Attempt, Call, Client, Error as ModelError, Incomplete, Progress, RejectedInput, Request,
+};
 use freehand_shell::{BashArgs, Checkpoint, Outcome, Shell, SnapshotSegment, Snapshots};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -570,12 +572,12 @@ impl Session {
                     self.save()?;
                     return Ok(stopped());
                 }
-                Some(Err(e)) if e.status() == Some(401) && !refresh && partial.is_empty() => {
+                Some(Err(e)) if e.needs_refresh() && !refresh && partial.is_empty() => {
                     self.meter.turn -= 1;
                     refresh = true;
                     continue;
                 }
-                Some(Err(e)) if compaction::overflow(&e) => {
+                Some(Err(e @ ModelError::ContextOverflow { .. })) => {
                     if !partial.is_empty() {
                         (run.emit)(Event::DiscardText);
                     }
@@ -847,6 +849,16 @@ impl Session {
                     (run.emit)(Event::CompactionFailed {
                         error: e.to_string(),
                     });
+                    // Do not hide a terminal limit by sending the original request
+                    // after a failed proactive summary, or reporting context_full.
+                    if matches!(
+                        e,
+                        ModelError::QuotaExhausted { .. }
+                            | ModelError::PlanLimit
+                            | ModelError::PayloadTooLarge(_)
+                    ) {
+                        return Err(e.into());
+                    }
                     return Ok(false);
                 }
             };

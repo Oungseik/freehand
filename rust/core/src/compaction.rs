@@ -3,7 +3,6 @@
 //! See ../data/compaction-LICENSE for the MIT license.
 use crate::{Config, Session, context};
 use anyhow::{Context, Result, bail, ensure};
-use freehand_openai::Error;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -358,42 +357,6 @@ pub fn apply(s: &mut Session, plan: Plan, summary: &str) -> bool {
     true
 }
 
-pub fn overflow(error: &Error) -> bool {
-    let message = match error {
-        Error::Http { message, .. } | Error::Model(message) => message.to_ascii_lowercase(),
-        _ => return false,
-    };
-    let has = |phrases: &[&str]| phrases.iter().any(|p| message.contains(p));
-    if error.status() == Some(429) || has(&["rate limit", "too many requests", "throttl"]) {
-        return false;
-    }
-    error.status() == Some(413)
-        || has(&[
-            "maximum context",
-            "prompt too long",
-            "prompt is too long",
-            "maximum prompt length",
-            "exceeded model token limit",
-            "reduce the length of the messages",
-            "exceeds the available context size",
-            "exceeded the model's context size",
-        ])
-        || message.lines().any(|line| {
-            let after = |phrase| line.split_once(phrase).map(|(_, rest)| rest).unwrap_or("");
-            [
-                "context length",
-                "context window",
-                "context_length",
-                "context_window",
-            ]
-            .iter()
-            .any(|phrase| after(*phrase).contains("exceed") || after(*phrase).contains("limit"))
-                || after("exceeds").contains("context window")
-                || after("exceeds").contains("context length")
-                || after("input token count").contains("exceeds")
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,25 +507,5 @@ mod tests {
             "<conversation>\n[Assistant]: visible\n</conversation>\n\ntask"
         );
         assert_eq!(estimate(&items[2]["content"][0]), 1200);
-    }
-
-    #[test]
-    fn distinguishes_overflow_from_throttling() {
-        let http = |status, message: &str| Error::Http {
-            status,
-            message: message.into(),
-            param: None,
-            rejected: None,
-            retry_after: None,
-        };
-        assert!(overflow(&http(413, "")));
-        assert!(overflow(&http(400, "context_length_exceeded")));
-        assert!(overflow(&Error::Model("Prompt is too long".into())));
-        assert!(!overflow(&http(
-            413,
-            "Rate limit, maximum context exceeded"
-        )));
-        assert!(!overflow(&http(429, "too many requests")));
-        assert!(!overflow(&http(400, "invalid tool result")));
     }
 }

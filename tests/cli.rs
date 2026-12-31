@@ -763,6 +763,141 @@ fn exhausted_context_recovers_once_and_rolls_back_only_rejected_input() {
 }
 
 #[test]
+fn payload_limit_keeps_earlier_images_without_repair_or_compaction() {
+    let s = Sandbox::new();
+    let detail = "Payload too large (independent of context window)";
+    let (url, worker) = server(vec![
+        reply("earlier answer"),
+        (413, json!({"error":{"message":detail,"param":"input"}})),
+        reply("resumed"),
+    ]);
+    s.configure(
+        &url,
+        json!({
+            "request_max_retries":1, "unbounded_connection_retries":false,
+            "compaction":{"keep_recent_tokens":0}
+        }),
+    );
+    let first = json_lines(&s.run(&["-p", &"prior task ".repeat(70), "--json"]));
+    let path = PathBuf::from(first[0]["path"].as_str().unwrap()).join("transcript.json");
+    let mut history = freehand_core::read_json(&path).unwrap();
+    let image = json!({"type":"input_image","image_url":"https://example.org/chart.png"});
+    history["items"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(image.clone());
+    fs::write(&path, history.to_string()).unwrap();
+    let out = s
+        .cmd()
+        .args(["-c", "-p", "follow up", "--json"])
+        .output()
+        .unwrap();
+    let events = json_lines(&out);
+    let result = events.last().unwrap();
+    assert_eq!(result["status"], "error");
+    let message = result["summary"].as_str().unwrap();
+    for phrase in ["HTTP 413", detail, "images", "attachments"] {
+        assert!(message.contains(phrase), "{message}");
+    }
+    assert!(!events.iter().any(|e| matches!(
+        e["type"].as_str(),
+        Some("compaction_start" | "retry" | "reconnect")
+    )));
+    let saved = freehand_core::read_json(&path).unwrap();
+    s.run(&["-c", "-p", "continue"]);
+    let requests = worker.join().unwrap();
+    assert_eq!(saved["items"], requests[1]["input"]);
+    assert_eq!(requests[2]["input"][0]["content"][1], image);
+}
+
+#[test]
+fn only_transient_provider_errors_spend_request_retries() {
+    for (error, retry) in [
+        (
+            (429, json!({"error":{"code":"credit_balance_exhausted"}})),
+            false,
+        ),
+        ((503, json!({"error":{"type":"insufficient_quota"}})), false),
+        (
+            (
+                0,
+                json!([{"type":"response.failed","response":{"error":{"code":"credit_balance_exhausted"}}}]),
+            ),
+            false,
+        ),
+        ((429, json!({"error":{"code":"rate_limit_exceeded"}})), true),
+        ((503, json!({"error":{"code":"server_error"}})), true),
+    ] {
+        let s = Sandbox::new();
+        let mut responses = vec![error];
+        if retry {
+            responses.push(reply("recovered"));
+        }
+        let (url, worker) = server(responses);
+        s.configure(
+            &url,
+            json!({"request_max_retries":1, "unbounded_connection_retries":false}),
+        );
+        let out = s.cmd().args(["-p", "work", "--json"]).output().unwrap();
+        let events = json_lines(&out);
+        assert_eq!(worker.join().unwrap().len(), 1 + usize::from(retry));
+        assert_eq!(
+            events.iter().filter(|e| e["type"] == "reconnect").count(),
+            usize::from(retry),
+            "{events:?}"
+        );
+        let result = events.last().unwrap();
+        if retry {
+            assert_eq!(result["status"], "done");
+            assert_eq!(result["summary"], "recovered");
+        } else {
+            assert_eq!(result["status"], "error");
+            assert!(
+                result["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no credit or quota left"),
+                "{result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exhausted_quota_during_proactive_compaction_stops_the_submission() {
+    let s = Sandbox::new();
+    let (url, worker) = server(vec![
+        reply("earlier answer"),
+        (429, json!({"error":{"code":"insufficient_quota"}})),
+    ]);
+    s.configure(
+        &url,
+        json!({
+            "unbounded_connection_retries":false,
+            "compaction":{"enabled":true,"threshold_tokens":1,"keep_recent_tokens":0}
+        }),
+    );
+    s.run(&["-p", &"prior task ".repeat(70)]);
+    let out = s
+        .cmd()
+        .args(["-c", "-p", "continue", "--json"])
+        .output()
+        .unwrap();
+    let events = json_lines(&out);
+    assert_eq!(worker.join().unwrap().len(), 2);
+    assert!(events.iter().any(|e| e["type"] == "compaction_failed"));
+    let result = events.last().unwrap();
+    assert_eq!(result["status"], "error");
+    assert!(
+        result["summary"]
+            .as_str()
+            .unwrap()
+            .contains("no credit or quota left"),
+        "{result}"
+    );
+}
+
+#[test]
 fn exhausted_context_shares_one_recovery_attempt_with_rejected_requests() {
     let overflow = || (400, json!({"error":{"code":"context_length_exceeded"}}));
     for (first, last, calls) in [
@@ -770,6 +905,14 @@ fn exhausted_context_shares_one_recovery_attempt_with_rejected_requests() {
         (exhausted(), overflow(), 4),
         (overflow(), exhausted(), 4),
         (overflow(), overflow(), 3),
+        (
+            (
+                413,
+                json!({"error":{"message":"Prompt token limit exceeded (201 > 200 tokens)"}}),
+            ),
+            (503, json!({"error":{"code":"context_length_exceeded"}})),
+            3,
+        ),
     ] {
         let s = Sandbox::new();
         let (url, worker) = server(vec![
@@ -780,7 +923,7 @@ fn exhausted_context_shares_one_recovery_attempt_with_rejected_requests() {
             last,
         ]);
         s.configure(&url, json!({
-            "max_turns":3, "unbounded_connection_retries":false, "compaction":{"keep_recent_tokens":0}
+            "max_turns":3, "request_max_retries":1, "unbounded_connection_retries":false, "compaction":{"keep_recent_tokens":0}
         }));
         s.run(&["-p", &"prior task ".repeat(70)]);
         // The successful tool round has accepted the summary and created a fresh

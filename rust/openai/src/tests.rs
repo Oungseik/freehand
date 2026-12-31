@@ -184,6 +184,53 @@ fn incomplete_call_is_never_executable_or_a_continuation() {
 }
 
 #[test]
+fn only_explicit_context_limits_trigger_recovery() {
+    for detail in [
+        "",
+        "Request Entity Too Large",
+        "Payload too large (independent of context window limits)",
+        "Request exceeds the byte limit (independent of context window)",
+        "Payload too large (unrelated to maximum context length)",
+        "Rate limit, maximum context exceeded",
+    ] {
+        let error = Error::reported(&json!({"message":detail}), Some(413));
+        assert!(matches!(error, Error::PayloadTooLarge(_)), "{error}");
+        assert_eq!(error.status(), Some(413));
+    }
+    for (status, error) in [
+        (Some(413), json!({"code":"context_length_exceeded"})),
+        (Some(413), json!({"message":"Prompt token limit exceeded"})),
+        (
+            Some(413),
+            json!({"message":"This model's maximum context length is 200000 tokens"}),
+        ),
+        (
+            Some(503),
+            json!({"message":"Input token count exceeds 200000"}),
+        ),
+        (None, json!({"message":"Prompt is too long"})),
+        (None, json!({"code":"model_context_window_exceeded"})),
+    ] {
+        let error = Error::reported(&error, status);
+        assert!(matches!(error, Error::ContextOverflow { .. }), "{error}");
+        assert_eq!(error.status(), status);
+    }
+    let throttled = json!({"code":"rate_limit_exceeded", "message":"Maximum context length exceeded per minute"});
+    assert!(matches!(
+        Error::reported(&throttled, Some(503)),
+        Error::Http { .. }
+    ));
+    for (status, detail) in [
+        (400, "invalid tool result"),
+        (429, "too many requests"),
+        (503, "Throttled: maximum context exceeded"),
+    ] {
+        let error = Error::reported(&json!({"message":detail}), Some(status));
+        assert!(matches!(error, Error::Http { .. }), "{error}");
+    }
+}
+
+#[test]
 fn plan_limits_are_terminal_in_both_error_formats() {
     let error = json!({"code":"subscription_sharing_usage_limit_exceeded"});
     for data in [
