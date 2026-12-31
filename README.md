@@ -291,9 +291,18 @@ two Bash writes, Freehand disables undo for that turn rather than overwriting yo
 edit. Outside those waits, avoid editing files while Bash is active: snapshots
 compare file contents and cannot tell which process changed them.
 
-File undo checks for later changes before restoring. It leaves the Git index and conversation
-intact. Snapshots skip links, ignored files, nested repositories, common build directories
-and files over 1 MiB. The total snapshot budget is 64 MiB. Keep independent backups.
+File undo checks for later changes before restoring. It leaves the Git index and
+conversation intact. Each session keeps the **latest 100 interactive undo points**,
+regardless of age. Empty turns and gaps count toward that limit. `/diff all` covers
+only the retained points. Headless (`-p`) turns do not record file snapshots.
+
+Snapshots skip links, ignored files, nested repositories, common build directories,
+partial downloads (`.part`, `.crdownload`, `.download`) and files over 1 MiB.
+Each scan is limited to 64 MiB. A turn can capture up to 100 MiB of changed file
+contents, counting both versions across all question waits. Before saving changed
+files, Freehand checks for enough space to leave 512 MiB free in the session store.
+If either limit is exceeded or space is low, the turn continues without file undo
+rather than saving a partial checkpoint. Keep independent backups.
 
 ## Scripts and history
 
@@ -349,8 +358,15 @@ label. Failed handshakes have `kind: "connect_failed"` and no request number.
 Traces, exports and snapshots can contain sensitive
 project data, including content removed from the model's context. Treat them as private.
 Removal moves a conversation and its trace into trash. It refuses a busy session,
-a symlinked lock or a nonregular lock file. Garbage collection removes expired
-entries marked by this build.
+a symlinked lock or a nonregular lock file.
+
+Freehand reclaims unused file versions when undo points are dropped. Run
+`freehand gc --dry-run` to preview leftover snapshot data, older histories over
+100 points and expired trash. `freehand gc` performs the cleanup. `--days` only
+sets the age threshold for marked trash entries. Snapshot cleanup skips busy
+sessions, unreadable or ambiguous histories, and histories missing retained file
+versions. It does not remove working files, conversations or bookmarks from active
+sessions.
 
 If `.state/meta.json` is missing or damaged, Freehand can recover turn numbers
 from traces and command logs. Before replacing damaged metadata, it saves a copy

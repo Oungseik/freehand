@@ -64,11 +64,15 @@ fn settings(path: &Path) -> Result<Value> {
 }
 
 fn lock(path: &Path) -> Result<File> {
+    open_lock(path, true)
+}
+
+fn open_lock(path: &Path, create: bool) -> Result<File> {
     use rustix::fs::OFlags;
     // Check the opened descriptor, not a path that can change before open.
     // A substituted FIFO must not hang the CLI before the type check.
     let file = File::options()
-        .create(true)
+        .create(create)
         .append(true)
         .mode(0o600)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)

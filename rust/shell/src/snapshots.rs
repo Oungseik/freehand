@@ -1,6 +1,10 @@
 //! File-only undo. Never consult or mutate the project's Git index.
 //! Store only changes made during active portions of a turn.
+mod history;
+
 use anyhow::{Context, Result, bail, ensure};
+pub use history::{SnapshotCleanup, collect_snapshots};
+use history::{Store, append, digest_name, history, regular, save_and_collect};
 use ignore::WalkBuilder;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 use rustix::io::Errno;
@@ -13,9 +17,9 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        unix::fs::{MetadataExt, PermissionsExt},
     },
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -23,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_TREE: usize = 64 * 1024 * 1024;
+const MAX_TURN: u64 = 100 * 1024 * 1024;
+const MIN_FREE: u64 = 512 * 1024 * 1024;
 const MAX_DIFF: usize = 400_000;
 
 #[derive(Clone)]
@@ -49,24 +55,30 @@ struct Contents {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Version {
     digest: String,
     mode: u32,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Change {
     before: Option<Version>,
     after: Option<Version>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Turn {
+    #[serde(skip)]
+    captured_bytes: u64,
     #[serde(default)]
     unavailable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
     root: PathBuf,
+    #[serde(deserialize_with = "history::read_changes")]
     changes: BTreeMap<PathBuf, Change>,
 }
 
@@ -94,29 +106,42 @@ impl Contents {
     fn save(&self, store: &Path) -> Result<Version> {
         let version = self.version();
         let path = store.join(&version.digest);
-        if !path.try_exists()? {
-            let mut temp = NamedTempFile::new_in(store)?;
-            temp.write_all(&self.data)?;
-            temp.persist(path)?;
+        // A previous interrupted write or damaged file must not silently
+        // turn a new, otherwise valid checkpoint into an unusable one.
+        match read_blob(&path) {
+            Ok(data) => ensure!(data == self.data, "Damaged undo snapshot"),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut temp = NamedTempFile::new_in(store)?;
+                temp.write_all(&self.data)?;
+                temp.as_file().sync_data()?;
+                temp.persist_noclobber(path)?;
+            }
+            Err(e) => return Err(e.into()),
         }
         Ok(version)
     }
 }
 
+fn read_blob(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    regular(path)?.take(MAX_FILE + 1).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 impl Version {
-    fn load(&self, store: &Path) -> Result<Vec<u8>> {
+    fn validate(&self) -> Result<()> {
         ensure!(
-            self.digest.len() == 64
-                && self.digest.bytes().all(|b| b.is_ascii_hexdigit())
-                && self.mode <= 0o777,
+            digest_name(&self.digest) && self.mode <= 0o777,
             "Invalid snapshot file metadata"
         );
-        let mut data = Vec::new();
-        File::open(store.join(&self.digest))?
-            .take(MAX_FILE + 1)
-            .read_to_end(&mut data)?;
+        Ok(())
+    }
+
+    fn load(&self, store: &Path) -> Result<Vec<u8>> {
+        self.validate()?;
+        let data = read_blob(&store.join(&self.digest))?;
         ensure!(
-            format!("{:x}", Sha256::digest(&data)) == self.digest,
+            data.len() as u64 <= MAX_FILE && format!("{:x}", Sha256::digest(&data)) == self.digest,
             "Damaged undo snapshot"
         );
         Ok(data)
@@ -154,26 +179,31 @@ impl Tree {
                 if e.depth() == 0 {
                     return true;
                 }
+                let Some(name) = e.file_name().to_str() else {
+                    return false;
+                };
                 if e.path() == private
-                    || e.file_name().to_str().is_none()
-                    || e.file_name() == ".git"
+                    || name == ".git"
+                    || name.rsplit_once('.').is_some_and(|(_, ext)| {
+                        ["part", "crdownload", "download"]
+                            .iter()
+                            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                    })
                 {
                     return false;
                 }
                 if e.file_type().is_some_and(|kind| kind.is_dir()) {
                     return !matches!(
-                        e.file_name().to_str(),
-                        Some(
-                            "target"
-                                | "node_modules"
-                                | ".venv"
-                                | "venv"
-                                | "__pycache__"
-                                | ".mypy_cache"
-                                | ".pytest_cache"
-                                | ".ruff_cache"
-                                | ".tox"
-                        )
+                        name,
+                        "target"
+                            | "node_modules"
+                            | ".venv"
+                            | "venv"
+                            | "__pycache__"
+                            | ".mypy_cache"
+                            | ".pytest_cache"
+                            | ".ruff_cache"
+                            | ".tox"
                     ) && e.path().join(".git").symlink_metadata().is_err();
                 }
                 e.path().extension().is_none_or(|ext| ext != "pyc")
@@ -241,21 +271,8 @@ impl Snapshots {
         Ok(root)
     }
 
-    fn store(&self) -> Result<PathBuf> {
-        let mut path = self.session.clone();
-        for name in [".state", "snapshots"] {
-            path.push(name);
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    ensure!(
-                        path.symlink_metadata()?.is_dir(),
-                        "Unsafe snapshot directory"
-                    );
-                }
-                result => result?,
-            }
-        }
-        Ok(path)
+    fn store(&self) -> Result<Store> {
+        Store::open(&self.session, true)
     }
 
     pub fn checkpoint(&self, cancel: &CancellationToken) -> Result<Checkpoint> {
@@ -278,20 +295,39 @@ impl Snapshots {
 
     fn record(&self, prompt: Option<String>, unavailable: bool, segments: Vec<Turn>) -> Result<()> {
         let root = self.root()?;
+        let sweep = unavailable || segments.len() > 1;
+        check_budget(&segments, 0)?;
         let changes = changes(segments.into_iter(), Some(&root))?;
-        let store = self.store()?;
-        let mut turns = history(&store)?;
-        turns.push(Turn {
+        let store = &self.store()?.path;
+        let turn = Turn {
+            captured_bytes: 0,
             root,
             unavailable,
             prompt,
             changes,
-        });
-        save_history(&store, &turns)
+        };
+        append(store, turn, sweep)
     }
 
     /// Save changed contents, but don't publish a partial turn to history.
     pub fn capture(&self, checkpoint: Checkpoint) -> Result<Turn> {
+        self.capture_after(checkpoint, &[])
+    }
+
+    /// Question waits split a submission into scans, not separate budgets.
+    pub fn capture_after(&self, checkpoint: Checkpoint, prior: &[Turn]) -> Result<Turn> {
+        self.capture_with_space(checkpoint, prior, |store| {
+            let space = rustix::fs::statvfs(store)?;
+            Ok(space.f_bavail.saturating_mul(space.f_frsize))
+        })
+    }
+
+    fn capture_with_space(
+        &self,
+        checkpoint: Checkpoint,
+        prior: &[Turn],
+        available: impl FnOnce(&Path) -> Result<u64>,
+    ) -> Result<Turn> {
         let Checkpoint { root, mut before } = checkpoint;
         ensure!(
             self.root()? == root,
@@ -299,7 +335,7 @@ impl Snapshots {
         );
         // Drop matching pairs as we walk. Still finish the scan (including the
         // size and exclusion checks) before writing any changed file to disk.
-        let after = Tree::scan(
+        let mut after = Tree::scan(
             &root,
             &self.session,
             &CancellationToken::new(),
@@ -311,22 +347,27 @@ impl Snapshots {
                 true
             },
         )?;
-        let store = self.store()?;
-        let mut changes = BTreeMap::new();
-        for path in before.files.keys().chain(after.files.keys()) {
-            if changes.contains_key(path) || before.omitted(path) || after.omitted(path) {
-                continue;
-            }
-            let save = |file: &Contents| file.save(&store);
-            changes.insert(
-                path.clone(),
-                Change {
-                    before: before.files.get(path).map(save).transpose()?,
-                    after: after.files.get(path).map(save).transpose()?,
-                },
+        before.files.retain(|p, _| !after.omitted(p));
+        after.files.retain(|p, _| !before.omitted(p));
+        let files = before.files.values().chain(after.files.values());
+        let captured_bytes = files.map(|f| f.data.len() as u64).sum();
+        check_budget(prior, captured_bytes)?;
+        let store = &self.store()?.path;
+        if !before.files.is_empty() || !after.files.is_empty() {
+            ensure!(
+                available(store)? >= MIN_FREE + captured_bytes,
+                "Not enough disk space for a file snapshot"
             );
         }
+        let mut changes = BTreeMap::<_, Change>::new();
+        for (path, file) in before.files {
+            changes.entry(path).or_default().before = Some(file.save(store)?);
+        }
+        for (path, file) in after.files {
+            changes.entry(path).or_default().after = Some(file.save(store)?);
+        }
         Ok(Turn {
+            captured_bytes,
             root,
             unavailable: false,
             changes,
@@ -336,8 +377,8 @@ impl Snapshots {
 
     /// Compare recorded start and end versions. Later manual edits are excluded.
     pub fn diff(&self, all: bool, path: Option<&Path>) -> Result<String> {
-        let store = self.store()?;
-        let mut turns = history(&store)?;
+        let store = &self.store()?.path;
+        let mut turns = history(store)?;
         let start = if all {
             0
         } else {
@@ -365,11 +406,11 @@ impl Snapshots {
                 _ => {}
             }
             let old = before
-                .map(|v| v.load(&store))
+                .map(|v| v.load(store))
                 .transpose()?
                 .unwrap_or_default();
             let new = after
-                .map(|v| v.load(&store))
+                .map(|v| v.load(store))
                 .transpose()?
                 .unwrap_or_default();
             if old.contains(&0) || new.contains(&0) {
@@ -394,7 +435,7 @@ impl Snapshots {
     }
 
     pub fn has_prompt(&self, prompt: &str) -> Result<bool> {
-        Ok(history(&self.store()?)?
+        Ok(history(&self.store()?.path)?
             .iter()
             .rev()
             .take_while(|t| !t.unavailable)
@@ -412,8 +453,8 @@ impl Snapshots {
     }
 
     fn restore_from(&self, prompt: Option<&str>) -> Result<Vec<PathBuf>> {
-        let store = self.store()?;
-        let mut turns = history(&store)?;
+        let store = &self.store()?.path;
+        let mut turns = history(store)?;
         let start = match prompt {
             None => turns.len().checked_sub(1).context("No turn to undo")?,
             Some(id) => turns
@@ -424,7 +465,7 @@ impl Snapshots {
         let root = self.root()?;
         let changes = changes(turns.drain(start..), Some(&root))?;
         if changes.is_empty() {
-            save_history(&store, &turns)?;
+            save_and_collect(store, &turns)?;
             return Ok(vec![]);
         }
         let current = Tree::scan(
@@ -435,14 +476,6 @@ impl Snapshots {
         )?;
         let mut plan = Vec::new();
         for (path, change) in &changes {
-            ensure!(
-                path.file_name().is_some()
-                    && path
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(n) if n != ".git")),
-                "Unsafe undo path {}",
-                path.display()
-            );
             let actual = current.files.get(path).map(Contents::version);
             ensure!(
                 !current.omitted(path)
@@ -454,7 +487,7 @@ impl Snapshots {
             let old = change
                 .before
                 .as_ref()
-                .map(|v| -> Result<_> { Ok((v.load(&store)?, v.mode)) })
+                .map(|v| -> Result<_> { Ok((v.load(store)?, v.mode)) })
                 .transpose()?;
             plan.push((path, old, &change.after));
         }
@@ -462,7 +495,7 @@ impl Snapshots {
             restore(&root, path, old, expected)
                 .with_context(|| format!("Cannot restore {}", path.display()))?;
         }
-        save_history(&store, &turns)?;
+        save_and_collect(store, &turns)?;
         Ok(changes.into_keys().collect())
     }
 }
@@ -500,17 +533,12 @@ fn changes(
     Ok(files)
 }
 
-fn history(store: &Path) -> Result<Vec<Turn>> {
-    match File::open(store.join("history.json")) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        file => Ok(serde_json::from_reader(file?)?),
-    }
-}
-
-fn save_history(store: &Path, turns: &[Turn]) -> Result<()> {
-    let mut temp = NamedTempFile::new_in(store)?;
-    serde_json::to_writer(temp.as_file_mut(), turns)?;
-    temp.persist(store.join("history.json"))?;
+fn check_budget(prior: &[Turn], bytes: u64) -> Result<()> {
+    let used: u64 = prior.iter().map(|s| s.captured_bytes).sum();
+    ensure!(
+        used + bytes <= MAX_TURN,
+        "Changes exceed the 100 MiB undo budget for this turn"
+    );
     Ok(())
 }
 
@@ -573,4 +601,52 @@ fn restore(
         bail!("Invalid empty change");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn low_space_and_split_turn_budget_fail_before_writing_any_new_blob() -> Result<()> {
+        let work = tempdir()?;
+        let session = tempdir()?;
+        let snaps = Snapshots::new(session.path(), work.path());
+        let path = work.path().join("file");
+        let start = snaps.checkpoint(&Default::default())?;
+        fs::write(&path, "old")?;
+        let mut first = snaps.capture_with_space(start, &[], |_| Ok(MIN_FREE + 3))?;
+        assert_eq!(first.captured_bytes, 3);
+
+        // The next interval needs both endpoints (3 + 4), not just the new file.
+        let start = snaps.checkpoint(&Default::default())?;
+        fs::write(&path, "next")?;
+        let error = snaps
+            .capture_with_space(start, std::slice::from_ref(&first), |_| Ok(MIN_FREE + 6))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("disk space"));
+        // Simulate a nearly full budget without allocating 100 MiB in the test.
+        first.captured_bytes = MAX_TURN - 6;
+        fs::write(&path, "old")?;
+        let start = snaps.checkpoint(&Default::default())?;
+        fs::write(&path, "next")?;
+        let error = snaps.capture_after(start, &[first]).err().unwrap();
+        assert!(error.to_string().contains("budget"));
+        let store = session.path().join(".state/snapshots");
+        assert_eq!(store.read_dir()?.count(), 1);
+        assert!(!store.join("history.json").exists());
+        snaps.unavailable()?;
+        assert!(
+            snaps
+                .undo()
+                .unwrap_err()
+                .to_string()
+                .contains("Missing file snapshot")
+        );
+        assert_eq!(store.read_dir()?.count(), 1);
+        assert_eq!(fs::read_to_string(path)?, "next");
+        Ok(())
+    }
 }

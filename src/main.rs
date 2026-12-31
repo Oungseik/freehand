@@ -142,10 +142,12 @@ enum Command {
     },
     /// Check the local environment without making API calls
     Doctor,
-    /// Remove expired entries from the session trash
+    /// Remove unused file snapshots and expired session trash
     Gc {
+        /// Minimum age of trash entries only; undo checkpoints never expire by age
         #[arg(long, default_value_t = 30.)]
         days: f64,
+        /// Preview cleanup without removing anything
         #[arg(long)]
         dry_run: bool,
     },

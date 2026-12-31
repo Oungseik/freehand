@@ -212,8 +212,12 @@ impl Undo {
     // scan that never preceded Bash can just be cancelled, even on interruption.
     async fn close(&mut self, store: Snapshots) -> Result<()> {
         if let Scan::Ready(cp) = std::mem::replace(&mut self.scan, Scan::Off) {
-            let segment = tokio::task::spawn_blocking(move || store.capture(cp)).await??;
-            self.segments.push(segment);
+            let mut segments = std::mem::take(&mut self.segments);
+            self.segments = tokio::task::spawn_blocking(move || -> Result<_> {
+                segments.push(store.capture_after(cp, &segments)?);
+                Ok(segments)
+            })
+            .await??;
         }
         Ok(())
     }

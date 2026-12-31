@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use chrono::Local;
-use freehand_shell::Snapshots;
+use freehand_shell::{SnapshotCleanup, Snapshots};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -351,6 +351,27 @@ impl Home {
         }
         Ok(dest)
     }
+
+    /// Do not open a Session for maintenance: recovery may rewrite user data.
+    /// Even the lock must already exist, so a preview never initializes state.
+    pub fn collect_snapshots(&self, id: &str, dry: bool) -> Result<Option<SnapshotCleanup>> {
+        let path = self.session_path(id)?;
+        let state = path.join(".state");
+        if !state.symlink_metadata()?.is_dir() || !state.join("snapshots").try_exists()? {
+            return Ok(None);
+        }
+        let guard = crate::open_lock(&state.join("session.lock"), false)
+            .context("Session busy or missing lock")?;
+        ensure!(guard.metadata()?.nlink() == 1, "Linked session lock");
+        let info = path.join("session.json");
+        let meta = info.symlink_metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1 && read_json(&info)?["id"] == id,
+            "Invalid session metadata"
+        );
+        Ok(Some(freehand_shell::collect_snapshots(&path, dry)?))
+    }
+
     fn session_path(&self, id: &str) -> Result<PathBuf> {
         ensure!(valid_id(id), "Invalid session ID");
         let root = self.0.join("sessions");

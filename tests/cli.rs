@@ -518,8 +518,10 @@ fn rejected_edit_restores_a_known_good_transcript() {
         serde_json::from_slice::<Value>(&recorded.stdout).unwrap(),
         req[1]
     );
+    let session = sandbox.home.join("sessions").join(id);
+    assert!(!session.join(".state/snapshots").exists());
     sandbox.run(&["sessions", "rm", id, "-y"]);
-    assert!(!sandbox.home.join("sessions").join(id).exists());
+    assert!(!session.exists());
     assert!(!sandbox.home.join("trace").join(id).exists());
     let before = sandbox.home.join("trash").read_dir().unwrap().count();
     sandbox.run(&["gc", "--days", "0", "--dry-run"]);
@@ -1134,6 +1136,158 @@ fn missing_or_damaged_metadata_recovers_turns_and_preserves_command_logs() {
         assert_eq!(usage["input_tokens"], 123);
         assert_eq!(usage["output_tokens"], prior_output + 11);
     }
+}
+
+fn gc_fixture() -> anyhow::Result<(Sandbox, PathBuf, PathBuf)> {
+    let sandbox = Sandbox::new();
+    let session = sandbox.home.join("sessions/keep");
+    let store = session.join(".state/snapshots");
+    fs::create_dir_all(&store)?;
+    let info = session.join("session.json");
+    fs::write(info, r#"{"id":"keep","bookmarked":true}"#)?;
+    fs::write(session.join(".state/session.lock"), "")?;
+    Ok((sandbox, session, store))
+}
+
+#[test]
+fn gc_previews_and_retries_cleanup_without_aging_live_undo() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::{os::unix::fs::symlink, time::SystemTime};
+    let (sandbox, session, store) = gc_fixture()?;
+    let note = sandbox.project.join("note");
+    let transcript = session.join("transcript.json");
+    fs::write(&transcript, "conversation")?;
+    fs::write(&note, "manual edits")?;
+    // Legacy histories may contain more than 100 points. A shared blob is
+    // still needed as the before-version of the next point.
+    let version = |data: &str| -> anyhow::Result<Value> {
+        let digest = format!("{:x}", Sha256::digest(data));
+        fs::write(store.join(&digest), data)?;
+        Ok(json!({"digest":digest, "mode":420}))
+    };
+    let old = version("old")?;
+    let shared = version("shared")?;
+    let latest = version("latest")?;
+    let mut turns = vec![
+        json!({"root":sandbox.project,"changes":{"note":{"before":old,"after":shared}}}),
+        json!({"root":sandbox.project,"changes":{"note":{"before":shared,"after":latest}}}),
+    ];
+    turns.resize(101, json!({"root":sandbox.project,"changes":{}}));
+    let history = store.join("history.json");
+    let original = serde_json::to_vec(&turns)?;
+    fs::write(&history, &original)?;
+    fs::File::open(&history)?.set_modified(SystemTime::UNIX_EPOCH)?;
+    let link = store.join("a".repeat(64));
+    symlink(&note, &link)?;
+    fs::create_dir(store.join("b".repeat(64)))?;
+    let hard_link = store.join("c".repeat(64));
+    fs::hard_link(&note, &hard_link)?;
+    fs::write(store.join("not-a-blob"), "keep")?;
+
+    let preview = sandbox.run(&["gc", "--dry-run", "--days", "0"]);
+    let text = String::from_utf8_lossy(&preview.stdout);
+    let expected = "keep · Would remove · old checkpoints: 1, unused snapshot blobs: 1 (3 bytes)";
+    assert!(text.contains(expected), "{text}");
+    assert_eq!(fs::read(&history)?, original);
+    assert!(store.join(old["digest"].as_str().unwrap()).exists());
+    sandbox.run(&["gc", "--days", "0"]);
+    let retained: Vec<Value> = serde_json::from_slice(&fs::read(&history)?)?;
+    assert_eq!(retained.len(), 100);
+    assert!(!store.join(old["digest"].as_str().unwrap()).exists());
+    // Simulate an interrupted sweep: history is already current but a blob remains.
+    let orphan = version("unreferenced")?;
+    let before = fs::read(&history)?;
+    sandbox.run(&["gc"]);
+    assert_eq!(fs::read(&history)?, before);
+    assert!(!store.join(orphan["digest"].as_str().unwrap()).exists());
+    for live in [shared, latest] {
+        assert!(store.join(live["digest"].as_str().unwrap()).is_file());
+    }
+    assert!(link.is_symlink() && store.join("b".repeat(64)).is_dir());
+    assert!(hard_link.is_file());
+    assert!(store.join("not-a-blob").is_file());
+    assert_eq!(fs::read_to_string(note)?, "manual edits");
+    assert_eq!(fs::read_to_string(transcript)?, "conversation");
+    assert!(fs::read_to_string(session.join("session.json"))?.contains("bookmarked"));
+    Ok(())
+}
+
+#[test]
+fn gc_skips_busy_unreadable_and_linked_stores_without_creating_locks() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    let (sandbox, session, store) = gc_fixture()?;
+    let history = store.join("history.json");
+    fs::write(&history, "[]")?;
+    let blob = store.join("a".repeat(64));
+    fs::write(&blob, "pending")?;
+    let lock = session.join(".state/session.lock");
+    fs::remove_file(&lock)?;
+    sandbox.run(&["gc", "--dry-run"]);
+    assert!(!lock.exists());
+    let guard = fs::File::create(&lock)?;
+    guard.lock()?;
+    sandbox.run(&["gc"]);
+    assert!(blob.exists());
+    drop(guard);
+    for file in [lock, session.join("session.json")] {
+        let link = sandbox.project.join("linked");
+        fs::hard_link(file, &link)?;
+        sandbox.run(&["gc"]);
+        assert!(blob.exists());
+        fs::remove_file(link)?;
+    }
+    fs::remove_file(&history)?;
+    sandbox.run(&["gc"]);
+    assert!(blob.exists());
+    let other = sandbox.project.join("history.json");
+    fs::write(&other, "[]")?;
+    symlink(&other, &history)?;
+    sandbox.run(&["gc"]);
+    assert!(blob.exists());
+    fs::remove_file(history)?;
+    fs::remove_file(blob)?;
+    fs::remove_dir(&store)?;
+    symlink(&sandbox.project, &store)?;
+    let outside = sandbox.project.join("a".repeat(64));
+    fs::write(&outside, "not a snapshot")?;
+    sandbox.run(&["gc"]);
+    assert!(outside.is_file());
+    Ok(())
+}
+
+#[test]
+fn gc_rejects_ambiguous_or_incomplete_history_before_trimming_or_sweeping() -> anyhow::Result<()> {
+    let (sandbox, _, store) = gc_fixture()?;
+    let history = store.join("history.json");
+    let candidate = store.join("a".repeat(64));
+    fs::write(&candidate, "pending")?;
+    fs::write(store.join("b".repeat(64)), "live")?;
+    let check = |original: &str| -> anyhow::Result<()> {
+        fs::write(&history, original)?;
+        let preview = sandbox.run(&["gc", "--dry-run"]);
+        assert!(!String::from_utf8_lossy(&preview.stdout).contains("Would remove"));
+        sandbox.run(&["gc"]);
+        assert_eq!(fs::read_to_string(&history)?, original);
+        assert!(candidate.exists());
+        Ok(())
+    };
+    check("{")?;
+    check(r#"[{"root":"/tmp","changes":{},"unknown":true}]"#)?;
+    check(r#"[{"root":"/tmp","changes":{"x":{}}}]"#)?;
+    check(r#"[{"root":"/tmp","changes":{"x":{"before":{"digest":"bad","mode":420}}}}]"#)?;
+    let extra = r#"{"root":"/tmp","changes":{}},"#.repeat(100);
+    let turns = |entries: &str| format!(r#"[{extra}{{"root":"/tmp","changes":{{{entries}}}}}]"#);
+    let change = |c: &str| json!({"before":{"digest":c.repeat(64),"mode":420}});
+    // Deserializing directly into a map would silently discard the first reference.
+    check(&turns(&format!(
+        r#""x":{},"x":{}"#,
+        change("a"),
+        change("b")
+    )))?;
+    check(&turns(&format!(r#""../x":{}"#, change("b"))))?;
+    check(&turns(&format!(r#""x":{}"#, change("c"))))?;
+    fs::hard_link(&history, sandbox.project.join("linked"))?;
+    check(&turns(""))
 }
 
 #[test]

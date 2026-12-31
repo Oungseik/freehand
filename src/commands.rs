@@ -117,6 +117,25 @@ fn gc(home: &Home, days: f64, dry: bool) -> Result<()> {
     ensure!(days.is_finite() && days >= 0., "--days must be nonnegative");
     let root = home.0.join("trash");
     ensure!(!root.is_symlink(), "Refusing a symlinked trash directory");
+    for entry in fs::read_dir(home.0.join("sessions"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue };
+        match home.collect_snapshots(id, dry) {
+            Ok(Some(report)) if report.checkpoints > 0 || report.blobs > 0 => println!(
+                "{id} · {} · old checkpoints: {}, unused snapshot blobs: {} ({} bytes)",
+                if dry { "Would remove" } else { "Removed" },
+                report.checkpoints,
+                report.blobs,
+                report.bytes,
+            ),
+            Err(e) => eprintln!("Skipped snapshots for {id}: {e}"),
+            _ => (),
+        }
+    }
     if !root.exists() {
         println!("Trash is empty.");
         return Ok(());

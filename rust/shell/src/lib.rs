@@ -4,7 +4,9 @@
 mod environment;
 mod snapshots;
 
-pub use snapshots::{Checkpoint, Snapshots, Turn as SnapshotSegment};
+pub use snapshots::{
+    Checkpoint, SnapshotCleanup, Snapshots, Turn as SnapshotSegment, collect_snapshots,
+};
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;

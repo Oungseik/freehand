@@ -198,3 +198,121 @@ fn missing_checkpoint_blocks_undo_without_disabling_new_turns() -> Result<()> {
     assert_eq!(fs::read_to_string(file)?, "keep");
     Ok(())
 }
+
+#[test]
+fn partial_downloads_and_growing_files_are_never_restored_as_deletions() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let root = work.path();
+    let snaps = Snapshots::new(session.path(), root);
+    fs::create_dir(root.join("package.DOWNLOAD"))?;
+    let partials = [
+        "video.Part",
+        "tmp.CRDOWNLOAD",
+        "data.download",
+        "package.DOWNLOAD/data",
+    ];
+    for name in partials {
+        fs::write(root.join(name), "in progress")?;
+    }
+    fs::write(root.join("growing"), "small")?;
+    let start = snaps.checkpoint(&Default::default())?;
+    for name in partials {
+        fs::write(root.join(name), "x")?;
+    }
+    fs::write(root.join("growing"), vec![0; 1_048_577])?;
+    fs::write(root.join("ordinary.part.txt"), "tracked")?;
+    snaps.finish(vec![snaps.capture(start)?], None)?;
+    assert_eq!(snaps.undo()?, [Path::new("ordinary.part.txt")]);
+    assert_eq!(fs::metadata(root.join("growing"))?.len(), 1_048_577);
+    for name in partials {
+        assert_eq!(fs::read_to_string(root.join(name))?, "x");
+    }
+    Ok(())
+}
+
+#[test]
+fn rolling_history_keeps_shared_versions_until_the_last_reference_is_undone() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let snaps = Snapshots::new(session.path(), work.path());
+    let path = work.path().join("choice");
+    let store = session.path().join(".state/snapshots");
+    fs::write(&path, "initial\n")?;
+    for name in ["first", "second"] {
+        let start = snaps.checkpoint(&Default::default())?;
+        fs::write(&path, format!("{name}\n"))?;
+        snaps.finish(vec![snaps.capture(start)?], Some(name.into()))?;
+    }
+    for i in 3..=100 {
+        snaps.finish(vec![], Some(i.to_string()))?;
+    }
+    assert!(snaps.has_prompt("first")?);
+    assert_eq!(store.read_dir()?.count(), 4); // Three versions and history.json.
+    snaps.finish(vec![], Some("101".into()))?;
+    let resumed = Snapshots::new(session.path(), work.path());
+    assert!(!resumed.has_prompt("first")?);
+    assert!(resumed.undo_from("first").is_err());
+    assert!(resumed.has_prompt("second")? && resumed.has_prompt("101")?);
+    assert!(resumed.diff(true, None)?.contains("-first\n+second"));
+    assert_eq!(store.read_dir()?.count(), 3);
+    resumed.undo_from("second")?;
+    assert_eq!(fs::read_to_string(&path)?, "first\n");
+    assert_eq!(store.read_dir()?.count(), 1);
+    assert!(resumed.undo().is_err());
+    Ok(())
+}
+
+#[test]
+fn publishing_a_split_turn_only_keeps_its_endpoints() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let snaps = Snapshots::new(session.path(), work.path());
+    let path = work.path().join("choice");
+    let store = session.path().join(".state/snapshots");
+    let mut segments = vec![];
+    for name in ["intermediate", "final"] {
+        let start = snaps.checkpoint(&Default::default())?;
+        fs::write(&path, name)?;
+        segments.push(snaps.capture_after(start, &segments)?);
+    }
+    snaps.finish(segments, Some("split".into()))?;
+    assert_eq!(store.read_dir()?.count(), 2);
+    assert!(snaps.diff(false, None)?.contains("+final"));
+    snaps.undo()?;
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn capture_rejects_damaged_or_linked_versions_before_reuse() -> Result<()> {
+    let work = tempdir()?;
+    let session = tempdir()?;
+    let snaps = Snapshots::new(session.path(), work.path());
+    let path = work.path().join("file");
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::write(&path, "one")?;
+    snaps.finish(vec![snaps.capture(start)?], None)?;
+    let store = session.path().join(".state/snapshots");
+    let history = store.join("history.json");
+    let original = fs::read(&history)?;
+    use sha2::{Digest, Sha256};
+    let blob = store.join(format!("{:x}", Sha256::digest(b"one")));
+
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::write(&path, "two")?;
+    fs::write(&blob, "bad")?; // Same length as the expected before-version.
+    assert!(snaps.capture(start).is_err());
+    assert_eq!(fs::read(&blob)?, b"bad");
+
+    fs::write(&blob, "one")?;
+    fs::hard_link(&blob, session.path().join("other"))?;
+    fs::write(&path, "one")?;
+    let start = snaps.checkpoint(&Default::default())?;
+    fs::write(&path, "two")?;
+    assert!(snaps.capture(start).is_err());
+    assert!(snaps.diff(false, None).is_err());
+    assert_eq!(fs::read(&history)?, original);
+    assert_eq!(fs::read(path)?, b"two");
+    Ok(())
+}

@@ -646,6 +646,7 @@ impl Controller {
             }
             "copy" => self.notice(copy(s, arg).await?),
             "diff" => {
+                let _lock = s.lock()?;
                 let path = (!matches!(arg, "" | "all")).then(|| Path::new(arg));
                 let diff = s.snapshots().diff(arg == "all", path)?;
                 self.notice(if diff.is_empty() {

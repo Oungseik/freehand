@@ -8,6 +8,10 @@
 - Report oversized requests (HTTP 413) without summarizing or removing images.
   Skip ordinary retries for explicit context limits and exhausted credit or quota.
   Temporary rate limits and server errors still back off and retry.
+- Keep the latest 100 interactive undo points per session, with no age limit.
+  Reclaim unused file versions and preview cleanup with `gc --dry-run`. Skip
+  partial downloads and disable undo for the whole turn if space is low or
+  changed file contents exceed 100 MiB across question waits.
 
 ## 0.2.0
 
