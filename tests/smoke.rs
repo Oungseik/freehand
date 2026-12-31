@@ -1131,16 +1131,240 @@ async fn invalid_conversation_preferences_keep_last_good_values_and_block_bash()
     tty.quit().await
 }
 
+fn question_result(request: &Value) -> Result<Value> {
+    Ok(serde_json::from_str(
+        request["input"][0]["output"].as_str().unwrap(),
+    )?)
+}
+
+#[tokio::test]
+async fn nonblocking_question_does_not_wait_for_external_editor() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    let mut cmd = issuer.cli(&sandbox);
+    cmd.env(
+        "EDITOR",
+        "bash -c 'echo editing-draft; read -r line' editor",
+    );
+    let mut tty = terminal::Terminal::start(cmd, 80, 21)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("Plan storage\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    socket.request().await?;
+    tty.send("\x07")?;
+    tty.expect_editor()?;
+    socket
+        .ask("first", false, json!([{"title":"Folder?"}]))
+        .await?;
+    let request = socket.request().await?;
+    assert_eq!(question_result(&request)?["status"], "pending");
+    socket
+        .ask("again", false, json!([{"title":"Folder?"}]))
+        .await?;
+    let duplicate = question_result(&socket.request().await?)?;
+    assert_eq!(duplicate["status"], "already_pending");
+    socket.answer("Independent work done").await?;
+    tty.send("\n")?;
+    tty.expect(&["Independent work done", "F2", "Folder?"])?;
+    tty.send("\x1bOR")?;
+    assert!(
+        socket.request().await?["input"]
+            .to_string()
+            .contains("Skipped.")
+    );
+    socket.answer("After editor").await?;
+    tty.expect(&["After editor", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn pending_questions_reuse_the_original_draft_and_deliver_once() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask(
+            "first",
+            false,
+            json!([{"title":"Format?"},{"title":"Name?"}]),
+        )
+        .await?;
+    let first = question_result(&socket.request().await?)?;
+    let id = &first["request_id"];
+    tty.expect(&["F2", "Format?"])?;
+    tty.send("\x1bOQCSV\rrep")?;
+    tty.expect(&["Name?", "rep", "Answer when ready"])?;
+    socket
+        .ask("repeat", false, json!([{"title":"Which format?"}]))
+        .await?;
+    let refused = question_result(&socket.request().await?)?;
+    assert_eq!(refused["status"], "already_pending");
+    assert_eq!(
+        refused["pending"],
+        json!([{"request_id":id,"questions":["Format?","Name?"]}])
+    );
+    socket.wait_for("wait", id).await?;
+    tty.expect(&["Waiting for you", "Name?", "rep"])?;
+    tty.send("ort.csv\r")?;
+    let request = socket.request().await?;
+    let result = question_result(&request)?;
+    assert_eq!(result["status"], "answered");
+    assert_eq!(result["request_id"], *id);
+    assert_eq!(
+        result["answers"],
+        json!([{"question":"Format?","answer":"CSV"},{"question":"Name?","answer":"report.csv"}])
+    );
+    assert!(!request["input"].to_string().contains("Reply to "));
+    socket.wait_for("stale", id).await?;
+    let stale = question_result(&socket.request().await?)?;
+    assert_eq!(stale["status"], "not_pending");
+    assert!(stale.get("answers").is_none());
+    socket.answer("Finished").await?;
+    tty.expect(&["Finished", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn early_question_reply_is_only_a_literal_message() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask("early", false, json!([{"title":"Destination?"}]))
+        .await?;
+    let first = question_result(&socket.request().await?)?;
+    let id = &first["request_id"];
+    tty.expect(&["F2", "Destination?"])?;
+    tty.send("\x1bOQ/output\r")?;
+    tty.expect(&["Queued for the next model call"])?;
+    socket.wait_for("late", id).await?;
+    let request = socket.request().await?;
+    let stale = question_result(&request)?;
+    assert_eq!(stale["status"], "not_pending");
+    assert_eq!(stale["request_id"], *id);
+    assert!(stale.get("answers").is_none());
+    assert_eq!(request["input"].to_string().matches("/output").count(), 1);
+    let reply = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["role"] == "user")
+        .unwrap();
+    assert_eq!(
+        reply["content"][0]["text"],
+        format!("Reply to {}:\nDestination?\n/output", id.as_str().unwrap())
+    );
+    socket.answer("Received").await?;
+    tty.expect(&["Received", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn appended_questions_preserve_focus_and_skip_only_the_waiting_group() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask("first", false, json!([{"title":"Name?"}]))
+        .await?;
+    let first = question_result(&socket.request().await?)?;
+    tty.expect(&["F2", "Name?"])?;
+    tty.send("\x1bOQpartial")?;
+    tty.expect(&["Answer when ready", "partial"])?;
+    // Do not silently add the non-overlapping portion of a mixed group.
+    socket
+        .question_call(
+            "mixed",
+            json!({"append":true,"questions":[{"title":"Name?"},{"title":"Color?"}]}),
+        )
+        .await?;
+    let mixed = question_result(&socket.request().await?)?;
+    assert_eq!(mixed["status"], "already_pending");
+    socket
+        .question_call(
+            "second",
+            json!({"append":true,"questions":[{"title":"Color?"}]}),
+        )
+        .await?;
+    let second = question_result(&socket.request().await?)?;
+    assert_eq!(second["status"], "pending");
+    assert_ne!(first["request_id"], second["request_id"]);
+    socket.wait_for("wait", &second["request_id"]).await?;
+    tty.send(" draft")?;
+    tty.expect(&["Name?", "partial draft"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["Waiting · Color?"])?;
+    tty.send("\x1bOR")?;
+    let skipped = question_result(&socket.request().await?)?;
+    assert_eq!(
+        skipped,
+        json!({"status":"skipped", "request_id":second["request_id"]})
+    );
+    tty.expect(&["Skipped · Color?", "F2", "Name?"])?;
+    socket.wait_for("finish", &first["request_id"]).await?;
+    tty.expect(&["Waiting · Name?"])?;
+    tty.send("\x1bOQ\r")?;
+    let result = question_result(&socket.request().await?)?;
+    assert_eq!(result["answers"][0]["answer"], "partial draft");
+    socket.answer("Both done").await?;
+    tty.expect(&["Both done", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn cancelling_a_wait_keeps_the_prior_turns_question_and_draft() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    socket
+        .ask("first", false, json!([{"title":"Where?"}]))
+        .await?;
+    let first = question_result(&socket.request().await?)?;
+    socket.answer("Next steps").await?;
+    tty.expect(&["Next steps", "F2", "Where?"])?;
+    tty.send("\x1bOQlocal\x1b")?;
+    tty.expect(&["Ask anything", "Where?"])?;
+    tty.send("Continue\r")?;
+    socket.request().await?;
+    socket.wait_for("wait", &first["request_id"]).await?;
+    tty.expect(&["Waiting · Where?"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["interrupted by the user", "F2", "Where?"])?;
+    tty.send("\x1bOQ")?;
+    tty.expect(&["Answer when ready", "local"])?;
+    tty.send("ly\r")?;
+    let request = socket.request().await?;
+    let input = request["input"].to_string();
+    assert_eq!(input.matches("locally").count(), 1);
+    assert!(input.contains(&format!(
+        "Reply to {}:",
+        first["request_id"].as_str().unwrap()
+    )));
+    socket.answer("Got it").await?;
+    tty.expect(&["Got it", "Ask anything"])?;
+    tty.quit().await
+}
+
 #[tokio::test]
 async fn questions_return_once_without_displacing_a_draft() -> Result<()> {
     let sandbox = Sandbox::new();
     let mut issuer = Issuer::new().await?;
     let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
     let request = socket.request().await?;
-    assert_eq!(
-        request["tools"][0]["tools"][1]["name"],
-        "request_user_input"
-    );
+    let tool = &request["tools"][0]["tools"][1];
+    assert_eq!(tool["name"], "request_user_input");
+    assert_eq!(tool["strict"], false);
+    let params = &tool["parameters"];
+    assert!(params.get("required").is_none());
+    assert_eq!(params["properties"]["request_id"]["type"], "string");
+    assert_eq!(params["properties"]["append"]["type"], "boolean");
     tty.send("Unsent draft")?;
     let questions = json!([{"title":"Storage?","options":["Local","Cloud"]},{"title":"Name?"}]);
     socket.ask("blocking", true, questions.clone()).await?;
@@ -1151,14 +1375,12 @@ async fn questions_return_once_without_displacing_a_draft() -> Result<()> {
     tty.expect(&["Unsent draft", "Name?"])?;
     tty.send("\x1bOQes\r")?;
     let answers = socket.request().await?;
-    let receipt: serde_json::Value =
-        serde_json::from_str(answers["input"][0]["output"].as_str().unwrap())?;
+    let receipt = question_result(&answers)?;
     assert_eq!(receipt["answers"][0]["answer"], "Cloud");
     assert_eq!(receipt["answers"][1]["answer"], "Notes");
     socket.ask("later", false, questions.clone()).await?;
     let pending = socket.request().await?;
-    let receipt: serde_json::Value =
-        serde_json::from_str(pending["input"][0]["output"].as_str().unwrap())?;
+    let receipt = question_result(&pending)?;
     assert_eq!(receipt["status"], "pending");
     socket.answer("Independent work complete").await?;
     tty.expect(&["Independent work complete", "F2", "Unsent draft"])?;
@@ -1230,8 +1452,10 @@ async fn blocking_questions_keep_manual_edits_out_of_undo() -> Result<()> {
     socket.bash("cp notes first").await?;
     socket.request().await?;
     socket
-        .ask("copy", true, json!([{"title":"Ready?"}]))
+        .ask("copy", false, json!([{"title":"Ready?"}]))
         .await?;
+    let pending = question_result(&socket.request().await?)?;
+    socket.wait_for("wait", &pending["request_id"]).await?;
     tty.expect(&["Waiting", "Ready?"])?;
     fs::write(&notes, "new notes")?;
     tty.send("\x1bOQyes\r")?;

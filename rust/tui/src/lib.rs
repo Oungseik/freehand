@@ -80,6 +80,7 @@ pub struct SessionChoice {
 #[derive(Debug)]
 pub enum Update {
     Ask(freehand_core::questions::Questions),
+    WaitForInput(String),
     DiscardTurnQuestions,
     Reset(View),
     FileRoots(Vec<PathBuf>),
@@ -133,7 +134,8 @@ pub enum Update {
 pub enum Action {
     Answer {
         session: String,
-        text: String,
+        id: String,
+        answers: Option<Vec<String>>,
     },
     Submit(Prompt),
     PreviewRewind {

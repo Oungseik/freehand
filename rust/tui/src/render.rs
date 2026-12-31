@@ -656,7 +656,7 @@ fn questions(frame: &mut Frame, area: Rect, q: &mut crate::questions::Pending, p
         q.answers.len() + 1,
         q.request.questions.len()
     );
-    let label = if q.request.blocking() {
+    let label = if q.request.blocking {
         "Waiting for you"
     } else {
         "Answer when ready"
@@ -893,7 +893,7 @@ impl State {
             } else {
                 "F2 · F3"
             };
-            let title = if q.request.blocking() && activity.width >= 60 {
+            let title = if q.request.blocking && activity.width >= 60 {
                 "Waiting · "
             } else {
                 ""

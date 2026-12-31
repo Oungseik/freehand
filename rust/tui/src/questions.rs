@@ -31,7 +31,7 @@ impl Pending {
 
 impl State {
     pub fn ask(&mut self, request: Questions) {
-        let pending = Pending {
+        self.questions.push_back(Pending {
             request,
             open: false,
             from_prior_turn: false,
@@ -39,12 +39,27 @@ impl State {
             selected: 0,
             custom: String::new(),
             top: Some(0),
-        };
-        // Prefer a blocking question, but don't switch under a person's hands.
-        if pending.request.blocking() && !self.questions.front().is_some_and(|q| q.open) {
-            self.questions.push_front(pending);
-        } else {
-            self.questions.push_back(pending);
+        });
+        self.prefer_waiting();
+    }
+
+    pub fn wait_for_input(&mut self, id: &str) {
+        // Enter may have removed the form while the wait update was in transit.
+        if let Some(q) = self.questions.iter_mut().find(|q| q.request.id == id) {
+            q.request.blocking = true;
+            self.prefer_waiting();
+        }
+    }
+
+    // Don't switch questions under a person's hands. Once the current form is
+    // closed or submitted, surface the one blocking progress, with its draft.
+    fn prefer_waiting(&mut self) {
+        if !self.questions.front().is_some_and(|q| q.open)
+            && let Some(index) = self.questions.iter().position(|q| q.request.blocking)
+            && index > 0
+        {
+            let waiting = self.questions.remove(index).unwrap();
+            self.questions.push_front(waiting);
         }
     }
 
@@ -53,7 +68,10 @@ impl State {
         let count = q.current().options.len();
         let ctrl = key.modifiers.contains(Mods::CONTROL);
         match key.code {
-            Esc | F(2) => q.open = !q.open,
+            Esc | F(2) => {
+                q.open = !q.open;
+                self.prefer_waiting();
+            }
             F(3) => return self.finish_questions(true),
             Char('c') if ctrl && self.busy.is_some() => return Effect::Send(Action::Cancel),
             Char('c') if ctrl => q.open = false,
@@ -100,12 +118,11 @@ impl State {
 
     fn finish_questions(&mut self, skip: bool) -> Effect {
         let q = self.questions.pop_front().unwrap();
-        match q.request.respond((!skip).then_some(q.answers)) {
-            Some(text) => Effect::Send(Action::Answer {
-                session: self.view.id.clone(),
-                text,
-            }),
-            None => Effect::None,
-        }
+        self.prefer_waiting();
+        Effect::Send(Action::Answer {
+            session: self.view.id.clone(),
+            id: q.request.id,
+            answers: (!skip).then_some(q.answers),
+        })
     }
 }

@@ -25,6 +25,9 @@ pub enum Event {
         #[serde(skip)]
         request: crate::questions::Questions,
     },
+    WaitForInput {
+        id: String,
+    },
     CompactionStart {
         reason: &'static str,
     },
@@ -142,10 +145,15 @@ impl<T: Into<String>> From<T> for Prompt {
     }
 }
 
+pub struct InteractiveInput<'a> {
+    pub prompts: &'a mut UnboundedReceiver<Prompt>,
+    pub questions: &'a crate::questions::Pending,
+}
+
 pub struct Run<'a> {
     pub client: &'a mut Client,
     pub cancel: &'a CancellationToken,
-    pub incoming: Option<&'a mut UnboundedReceiver<Prompt>>,
+    pub incoming: Option<InteractiveInput<'a>>,
     pub emit: &'a (dyn Fn(Event) + Send + Sync),
     pub resumed: bool,
 }
@@ -415,12 +423,12 @@ impl Session {
     ) -> Result<()> {
         // No await or hook runs between saving a tool result and the next iteration.
         // On first entry and after retries we still need to check for external edits.
-        let queued = run.incoming.as_ref().is_some_and(|r| !r.is_empty());
+        let queued = run.incoming.as_ref().is_some_and(|r| !r.prompts.is_empty());
         let changed = !just_saved || queued || remind;
         if changed {
             self.merge_edit(vec![], &[], Some(run), trace)?;
             if let Some(incoming) = &mut run.incoming {
-                while let Ok(prompt) = incoming.try_recv() {
+                while let Ok(prompt) = incoming.prompts.try_recv() {
                     let delivered = Event::Delivered {
                         text: prompt.text.clone(),
                         literal: prompt.literal,
@@ -760,7 +768,7 @@ impl Session {
                 return Ok(stopped());
             }
             if reply.calls.is_empty() && reply.incomplete.is_none() {
-                if run.incoming.as_ref().is_some_and(|r| !r.is_empty()) {
+                if run.incoming.as_ref().is_some_and(|r| !r.prompts.is_empty()) {
                     continue;
                 }
                 return Ok((
@@ -966,34 +974,38 @@ impl Session {
         journal: &mut Journal,
         undo: &mut Undo,
     ) -> Result<String> {
-        if call.name == "request_user_input" && self.interactive {
+        if call.name == "request_user_input"
+            && let Some(incoming) = &run.incoming
+        {
             let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
-            let description = args["questions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .take(3)
-                .filter_map(|q| q["title"].as_str())
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let request = if !self.questions_enabled() {
+                Err("request_user_input is disabled".into())
+            } else if let Some(reason) = &call.invalid {
+                Err(reason.clone())
+            } else {
+                incoming.questions.prepare(args)
+            };
+            let description = request
+                .as_ref()
+                .map(|r| r.description())
+                .unwrap_or_default();
             journal.start("", &description)?;
             self.meter.tool_calls += 1;
-            let result = match &call.invalid {
-                _ if !self.questions_enabled() => "request_user_input is disabled".into(),
-                Some(reason) => reason.clone(),
-                None => {
-                    let mut resume = args["wait"] == true && !matches!(undo.scan, Scan::Off);
+            let result = match request {
+                Err(e) => e,
+                Ok(request) => {
+                    let mut resume = request.waiting() && !matches!(undo.scan, Scan::Off);
                     if resume && let Err(e) = undo.close(self.snapshots()).await {
                         (run.emit)(Event::Notice {
                             text: format!("Undo unavailable for this turn: {e}"),
                         });
                         resume = false;
                     }
-                    let answer = crate::questions::ask(run, args).await;
+                    let answer = request.ask(run).await;
                     if resume {
                         undo.scan = Scan::start(self, run.cancel);
                     }
-                    answer.unwrap_or_else(|e| format!("request_user_input: {e}"))
+                    answer
                 }
             };
             journal.complete(&result, self.meter.bash_calls)?;

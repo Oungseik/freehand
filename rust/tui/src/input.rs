@@ -276,6 +276,7 @@ impl State {
     pub fn update(&mut self, update: Update) -> Effect {
         match update {
             Update::Ask(request) => self.ask(request),
+            Update::WaitForInput(id) => self.wait_for_input(&id),
             Update::DiscardTurnQuestions => self.questions.retain(|q| q.from_prior_turn),
             Update::FileRoots(roots) => {
                 self.view.file_roots = roots;
@@ -369,8 +370,9 @@ impl State {
                 self.busy = active.then(Instant::now);
                 if !active {
                     // Successful non-blocking questions may still be answered later.
-                    self.questions.retain(|q| !q.request.blocking());
                     for question in &mut self.questions {
+                        // Interrupting a later wait must not discard an earlier turn's draft.
+                        question.request.blocking = false;
                         question.from_prior_turn = true;
                     }
                     self.running = None;

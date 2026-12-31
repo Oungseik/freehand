@@ -1268,3 +1268,25 @@ fn session_picker_filters_notes_and_resumes_by_id_even_with_duplicate_titles() {
         Effect::Send(Action::Submit("/resume 20261228-120001-abc123".into()))
     );
 }
+
+#[test]
+fn late_wait_update_cannot_reopen_a_submitted_question() {
+    use freehand_core::questions::{Question, Questions};
+    let mut app = demo();
+    app.update(Update::Ask(Questions {
+        id: "first".into(),
+        questions: [Question {
+            title: "Where?".into(),
+            options: vec!["Local".into()],
+        }]
+        .into(),
+        blocking: false,
+    }));
+    press(&mut app, F(2));
+    assert!(matches!(
+        press(&mut app, Enter),
+        Effect::Send(Action::Answer { .. })
+    ));
+    app.update(Update::WaitForInput("first".into()));
+    assert!(app.questions.is_empty());
+}

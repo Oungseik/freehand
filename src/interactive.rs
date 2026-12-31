@@ -140,6 +140,7 @@ async fn copy(s: &Session, arg: &str) -> Result<String> {
 fn event(tx: &UnboundedSender<Update>, e: Event) {
     let update = match e {
         Event::Ask { request } => Update::Ask(request),
+        Event::WaitForInput { id } => Update::WaitForInput(id),
         Event::CompactionStart { .. } => Update::Notice("Summarizing earlier context…".into()),
         Event::CompactionFailed { error } => {
             Update::Notice(format!("Summary unavailable · {error}"))
@@ -212,6 +213,7 @@ struct Controller {
     session: Session,
     updates: UnboundedSender<Update>,
     actions: UnboundedReceiver<Action>,
+    questions: freehand_core::questions::Pending,
     client: Client,
 }
 
@@ -241,6 +243,9 @@ impl Controller {
                 next.config.workdir.display()
             )
         })?;
+        if next.id != self.session.id {
+            self.questions = Default::default();
+        }
         self.session = next;
         self.client.reset();
         self.update(Update::Reset(next_view));
@@ -292,11 +297,16 @@ impl Controller {
         let prompt = match action {
             Action::Quit => return Ok(true),
             Action::Submit(prompt) => prompt,
-            Action::Answer { session, text } if session == self.session.id => Prompt {
-                text,
-                literal: true,
-                ..Default::default()
-            },
+            Action::Answer {
+                session,
+                id,
+                answers,
+            } if session == self.session.id => {
+                let Some(prompt) = self.questions.respond(&id, answers) else {
+                    return Ok(false);
+                };
+                prompt
+            }
             Action::PreviewRewind {
                 number,
                 conversation,
@@ -339,6 +349,7 @@ impl Controller {
                     .transpose()?;
                 let (draft, count) = self.session.rewind(number, conversation, files.as_ref())?;
                 if let Some(settings) = settings {
+                    self.questions = Default::default();
                     self.client.invalidate_context();
                     self.update(Update::Rewound {
                         view: view(&self.session, false, &settings)?,
@@ -456,7 +467,10 @@ impl Controller {
                         Run {
                             client: &mut self.client,
                             cancel: &cancel,
-                            incoming: Some(&mut incoming),
+                            incoming: Some(freehand_core::engine::InteractiveInput {
+                                prompts: &mut incoming,
+                                questions: &self.questions,
+                            }),
                             emit: &emit,
                             resumed: true,
                         },
@@ -480,8 +494,10 @@ impl Controller {
                             cancel.cancel();
                         }
                         Some(Action::Cancel) => cancel.cancel(),
-                        Some(Action::Answer {session, text}) if session == id => {
-                            submit_while_busy(Prompt {text, literal:true, ..Default::default()}, !shell && !cancel.is_cancelled(), &queue, tx);
+                        Some(Action::Answer {session, id: question, answers}) if session == id => {
+                            if let Some(prompt) = self.questions.respond(&question, answers) {
+                                submit_while_busy(prompt, !shell && !cancel.is_cancelled(), &queue, tx);
+                            }
                         }
                         Some(Action::Submit(message)) => {
                             submit_while_busy(message, !shell && !cancel.is_cancelled(), &queue, tx);
@@ -491,7 +507,9 @@ impl Controller {
                 }
             }
         };
-        if cancel.is_cancelled() || !matches!(result, Ok(true)) {
+        let success = !cancel.is_cancelled() && matches!(result, Ok(true));
+        self.questions.finish_turn(success);
+        if !success {
             self.update(Update::DiscardTurnQuestions);
         }
         // Esc, errors and turn limits can all end work before the next model call.
@@ -793,6 +811,7 @@ pub async fn start(
         session,
         updates,
         actions,
+        questions: Default::default(),
         client: Client::default(),
     };
     let ui = tokio::spawn(freehand_tui::run(initial_view, tx, rx));

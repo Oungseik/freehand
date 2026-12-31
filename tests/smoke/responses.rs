@@ -89,9 +89,19 @@ impl Responses {
     }
 
     pub async fn ask(&mut self, id: &str, wait: bool, questions: Value) -> Result<()> {
+        self.question_call(id, json!({"wait":wait,"questions":questions}))
+            .await
+    }
+
+    pub async fn wait_for(&mut self, id: &str, request_id: &Value) -> Result<()> {
+        self.question_call(id, json!({"wait":true,"request_id":request_id}))
+            .await
+    }
+
+    pub async fn question_call(&mut self, id: &str, args: Value) -> Result<()> {
         self.complete(json!([{
             "type":"function_call", "namespace":"freehand", "name":"request_user_input", "call_id":id,
-            "arguments":json!({"wait":wait,"questions":questions}).to_string()
+            "arguments":args.to_string()
         }])).await
     }
 

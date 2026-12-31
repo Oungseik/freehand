@@ -225,9 +225,13 @@ When the agent asks a question, press **F2**. Choose with ↑ / ↓ or type your
 answer, then press Enter. **Esc** returns to your draft without losing partial
 answers. **F3** skips the entire set (up to three questions). The agent can keep
 working while you decide, or display **Waiting** if it needs your answer first.
-After a successful turn, you can still answer in the same session. The reply is a
-follow-up, and slash names in it stay literal even if you retry it from history.
-Failed or interrupted turns discard their own unanswered questions. Questions
+If the agent needs an answer later, the same question switches to **Waiting**
+without losing your draft. If you're answering another set, finish it or press
+**Esc** to see the waiting one. Your answer is sent once, either to the waiting
+agent or as a follow-up. Slash names in a follow-up stay literal even on retry.
+
+After a successful turn, you can still answer in the same session. Failed or
+interrupted turns discard only their own unanswered questions. Questions
 don't carry over to a different session or survive a restart.
 
 Copy a screenshot to the clipboard, then press **Ctrl-V** in the prompt. Freehand
