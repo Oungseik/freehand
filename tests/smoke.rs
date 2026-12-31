@@ -246,6 +246,26 @@ esac
 }
 
 #[tokio::test]
+async fn quick_unicode_drag_yanks_only_on_request() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.dir.path();
+    let mut tty = clipboard_terminal(&sandbox, command(&sandbox), "WAYLAND_DISPLAY", "wl-copy")?;
+    fs::write(bin.join("wl-copy"), "#!/bin/sh\ncat > \"$HOME/yanked\"\n")?;
+    tty.send("!!printf 'abc界e\u{301}👩‍💻尾!'\r")?;
+    tty.expect(&["[exit 0"])?;
+    // SGR mouse coordinates are one-based. The shell output starts after the gutter.
+    tty.send("draft\x1b[<0;9;4M\x1b[<0;14;4m")?;
+    tty.expect(&["VISUAL", "draft"])?;
+    assert!(!bin.join("yanked").exists());
+    tty.send("y")?;
+    tty.expect(&["Copied to clipboard", "NORMAL"])?;
+    assert_eq!(fs::read_to_string(bin.join("yanked"))?, "界e\u{301}👩‍💻尾");
+    tty.send("\x0a\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
 async fn output_selection_writes_plain_text_to_the_system_clipboard() -> Result<()> {
     let sandbox = Sandbox::new();
     let bin = sandbox.dir.path();

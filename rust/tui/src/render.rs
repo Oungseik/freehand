@@ -7,9 +7,11 @@ use ratatui::{
     layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
+use ratatui_textarea::{DataCursor, TextArea};
 use tui_markdown::{Options, StyleSheet};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
@@ -85,18 +87,96 @@ fn input_cursor(area: Rect, col: usize, row: usize) -> Option<Position> {
         .then(|| Position::new(area.x + col as u16, area.y + row as u16))
 }
 
-fn editor_cursor(
-    frame: &mut Frame,
-    area: Rect,
-    editor: &ratatui_textarea::TextArea,
-) -> Option<Position> {
+fn editor_size(editor: &TextArea, available: u16, previous_width: u16) -> (u16, u16) {
+    use ratatui::{buffer::Buffer, widgets::Widget};
+
+    // TextArea wraps by scalar. An emoji presentation selector can make a
+    // one-cell scalar into a two-cell glyph. Leave room for the extra cells.
+    let extra = editor
+        .lines()
+        .iter()
+        .filter(|line| line.len() >= usize::from(available) || line.contains('\t'))
+        .map(|line| {
+            let selectors = line.matches('\u{fe0f}').count();
+            // Crossing a tab stop can expand a single extra cell to a full tab.
+            if line.contains('\t') {
+                selectors * usize::from(editor.tab_length())
+            } else {
+                selectors
+            }
+        })
+        .max()
+        .unwrap_or(0)
+        .min(usize::from(available.div_ceil(2)));
+    let width = available - extra as u16;
+    if editor.lines().len() >= 10 {
+        return (width, 10);
+    }
+    // Use the editor's actual soft breaks, not a second wrap algorithm. Its
+    // map is refreshed on edits, but a new width is applied only on render.
+    if previous_width != width && !editor.is_empty() {
+        let area = Rect::new(0, 0, width, 1);
+        editor.render(area, &mut Buffer::empty(area));
+    }
+    // Rows beyond the end map to the last display row.
+    let last = editor.screen_to_data(9, 0);
+    let count = (0..9)
+        .take_while(|&i| editor.screen_to_data(i, 0) != last)
+        .count();
+    (width, count as u16 + 1)
+}
+
+fn editor_cursor(frame: &mut Frame, area: Rect, editor: &mut TextArea) -> Option<Position> {
     let caret = editor.screen_cursor();
-    let (top, left) = editor.scroll_offset();
-    let col = caret.col.saturating_sub(usize::from(left));
-    let row = caret.row.saturating_sub(usize::from(top));
-    let mut pos = input_cursor(area, col, row)?;
-    if caret.char.is_some_and(myanmar::is_myanmar_char) {
-        myanmar::restore_caret(frame.buffer_mut(), area, editor, caret.row, &mut pos);
+    let top = usize::from(editor.scroll_offset().0);
+    let mut pos = input_cursor(area, caret.col, caret.row.checked_sub(top)?)?;
+    let selection = editor.selection_range().filter(|(a, b)| a < b);
+    let highlight = editor.selection_style();
+    let tab = u16::from(editor.tab_length().max(1));
+    let mut previous = None;
+    for y in 0..area.height {
+        let index = top + usize::from(y);
+        let start = editor.screen_to_data(index, 0);
+        if previous == Some(start) {
+            break;
+        }
+        previous = Some(start);
+        let DataCursor(line, mut at) = start;
+        let text = &editor.lines()[line];
+        if text.is_ascii() || (index != caret.row && !text.contains('\u{fe0f}')) {
+            continue;
+        }
+        // TextArea puts the scalar under the caret in its own span. That can
+        // split a glyph and shift later cells. Preserve the editor's soft
+        // breaks, including conjuncts crossing a row boundary.
+        let DataCursor(_, end) = editor.screen_to_data(index, usize::MAX);
+        let fragment: String = text.chars().take(end).skip(at).collect();
+        if !fragment.graphemes(true).any(|g| g.chars().nth(1).is_some()) {
+            continue;
+        }
+        let row = row(area, y);
+        frame.render_widget(Clear, row);
+        let buf = frame.buffer_mut();
+        let mut x = row.x;
+        if index == caret.row {
+            pos.x = x;
+        }
+        for glyph in fragment.graphemes(true) {
+            let next = at + glyph.chars().count();
+            let selected = selection.is_some_and(|(a, b)| a < (line, next) && (line, at) < b);
+            let style = if selected { highlight } else { Style::new() };
+            if glyph == "\t" {
+                let width = (tab - (x - row.x) % tab).min(row.right() - x);
+                buf.set_style(Rect::new(x, row.y, width, 1), style);
+                x += width;
+            } else {
+                (x, _) = buf.set_stringn(x, row.y, glyph, usize::from(row.right() - x), style);
+            }
+            if index == caret.row && next <= editor.cursor().1 {
+                pos.x = x;
+            }
+            at = next;
+        }
     }
     Some(pos)
 }
@@ -533,7 +613,6 @@ fn menu_row_height(m: &Menu) -> usize {
 // Keep the selected title and ID in place while paging through a long match.
 fn session_detail<'a>(text: &'a str, width: u16, page: &mut usize, p: Palette) -> Line<'a> {
     use ratatui::buffer::CellWidth;
-    use unicode_segmentation::UnicodeSegmentation;
 
     if crate::output::width(text) + 2 <= usize::from(width) {
         *page = 0;
@@ -875,14 +954,8 @@ impl State {
             return None;
         }
         let width = usize::from(canvas.width - 2);
-        let count = self
-            .editor
-            .lines()
-            .iter()
-            .take(10)
-            .map(|line| line.width() / width + 1)
-            .sum::<usize>()
-            .min(10) as u16;
+        let (editor_width, count) =
+            editor_size(&self.editor, canvas.width - 2, self.scroll.editor_width);
         let input_height = count.min((area.height - 5 - image_row).max(1)) + 2 + image_row;
         // Don't let a short terminal or a multiline draft hide the preview.
         if (canvas.height < 11 || canvas.height < input_height + 6)
@@ -988,11 +1061,16 @@ impl State {
         let editor_area = Rect::new(
             inside.x + 2,
             inside.y + image_row,
-            inside.width.saturating_sub(2),
+            editor_width,
             inside.height.saturating_sub(image_row),
         );
+        self.scroll.editor_width = editor_width;
         frame.render_widget(&self.editor, editor_area);
-        let caret = editor_cursor(frame, editor_area, &self.editor);
+        let expanded = Rect {
+            width: canvas.width - 2,
+            ..editor_area
+        };
+        let caret = editor_cursor(frame, expanded, &mut self.editor);
         if self.scroll.output.is_none() && self.menu.as_ref().is_none_or(Menu::completing) {
             cursor = caret;
         }

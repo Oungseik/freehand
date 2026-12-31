@@ -8,45 +8,13 @@ use icu_properties::{
 };
 use ratatui::{
     buffer::{Buffer, Cell, CellDiffOption, CellWidth},
-    layout::{Position, Rect},
+    layout::Position,
 };
-use ratatui_textarea::{DataCursor, TextArea};
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::input::Scroll;
 
-pub(super) fn is_myanmar_char(c: char) -> bool {
+fn is_myanmar_char(c: char) -> bool {
     !c.is_ascii() && CodePointMapData::<Script>::new().get(c) == Script::Myanmar
-}
-
-// TextArea highlights the scalar under the caret as a separate span. Even
-// with cursor styling disabled this drops combining marks from the buffer.
-pub(super) fn restore_caret(
-    buf: &mut Buffer,
-    area: Rect,
-    editor: &TextArea,
-    row: usize,
-    pos: &mut Position,
-) {
-    // Word wrapping can split a conjunct. Only restore the part assigned to
-    // this display row, not the following row's consonant as well.
-    let DataCursor(line, start) = editor.screen_to_data(row, 0);
-    let DataCursor(_, end) = editor.screen_to_data(row, usize::MAX);
-    let fragment: String = editor.lines()[line].chars().take(end).skip(start).collect();
-    let Some((at, _)) = fragment.char_indices().nth(editor.cursor().1 - start) else {
-        return;
-    };
-    let Some((start, grapheme)) = fragment
-        .grapheme_indices(true)
-        .find(|(i, g)| i + g.len() > at)
-    else {
-        return;
-    };
-    let offset = fragment[start..at].cell_width();
-    if offset <= pos.x - area.x && grapheme.cell_width() <= area.right() - pos.x + offset {
-        pos.x -= offset;
-        buf[*pos].set_symbol(grapheme);
-    }
 }
 
 fn is_myanmar(cell: &Cell) -> bool {

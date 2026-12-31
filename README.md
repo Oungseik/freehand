@@ -175,6 +175,10 @@ Choose whether to load project instructions when prompted. Use `?` for shortcuts
 | `/search TEXT` | Find sessions by message text in this directory |
 | `/export [PATH]`, `/copy [N\|code]` | Save the conversation or copy a reply via wl-copy or xclip |
 
+In a draft, ← and → move by whole characters, including accented letters and
+joined emoji. Hold Shift to select them. Backspace and Delete remove the whole
+character in one step.
+
 For example, run `/bookmark Check the retry tests` before leaving a chat. Next time
 in the **same working directory**, use `/bookmarks` or `/bookmarks retry`. Type to
 narrow the list, then press **Enter** to resume from the latest turn. Parent and child

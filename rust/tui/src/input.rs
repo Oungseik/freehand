@@ -11,7 +11,8 @@ use crossterm::event::{
 };
 use freehand_core::{Attachment, Prompt};
 use ratatui::layout::{Position, Rect};
-use ratatui_textarea::{DataCursor, TextArea, WrapMode};
+use ratatui_textarea::{CursorMove, DataCursor, TextArea, WrapMode};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::output::Output;
 use crate::{Action, Entry, External, Update, View, files::FileIndex};
@@ -82,9 +83,10 @@ pub(crate) struct Scroll {
     pub saved: Option<Output>,
     pub body: Rect,
     pub input: Rect,
+    pub editor_width: u16,
     /// Each entry is a terminal cell that absorbed an extra layout column.
     pub joined: Vec<Position>,
-    dragging: bool,
+    drag_position: Option<Position>,
     pub headers: Vec<(Rect, ToolId)>,
     pub cursor_tool: Option<ToolId>,
     pub top: Option<usize>,
@@ -478,6 +480,75 @@ impl State {
         self.busy.is_some() || self.running.is_some()
     }
 
+    // TextArea moves and deletes one scalar at a time. Extend a deletion
+    // into a single selection so undo restores the entire grapheme.
+    fn edit(&mut self, key: KeyEvent) {
+        let DataCursor(row, col) = self.editor.cursor();
+        if !key.modifiers.contains(Mods::ALT)
+            && self.editor.selection_range().is_none_or(|(a, b)| a == b)
+        {
+            match (key.code, key.modifiers.contains(Mods::CONTROL)) {
+                (Backspace, false) | (Char('h'), true) => {
+                    self.finish_glyph(col.saturating_sub(1), false, true)
+                }
+                (Delete, false) | (Char('d'), true) => self.finish_glyph(col + 1, true, true),
+                _ => (),
+            }
+        }
+        if !self.editor.input(key) {
+            let DataCursor(r, c) = self.editor.cursor();
+            if (r, c) != (row, col) {
+                // Moving left onto the previous line can land just before a
+                // trailing combining mark, at the same cell as end-of-line.
+                let forward = if r == row {
+                    c > col
+                } else {
+                    r < row && col == 0
+                };
+                self.finish_glyph(c, forward, false);
+            }
+        }
+    }
+
+    fn finish_glyph(&mut self, col: usize, forward: bool, select: bool) {
+        let DataCursor(row, current) = self.editor.cursor();
+        let line = &self.editor.lines()[row];
+        if col == 0 || line.is_ascii() {
+            return;
+        }
+        let mut start = 0;
+        for glyph in line.graphemes(true) {
+            let end = start + glyph.chars().count();
+            if end == col {
+                return;
+            }
+            if end > col {
+                let at_end = forward && end == line.chars().count();
+                if select {
+                    self.editor.start_selection();
+                }
+                let to = if forward { end } else { start };
+                if at_end {
+                    self.editor.move_cursor(CursorMove::End);
+                } else if let (Ok(row), Ok(to)) = (row.try_into(), to.try_into()) {
+                    self.editor.move_cursor(CursorMove::Jump(row, to));
+                } else {
+                    // Jump takes u16 coordinates, unlike the underlying data cursor.
+                    let step = if forward {
+                        CursorMove::Forward
+                    } else {
+                        CursorMove::Back
+                    };
+                    for _ in 0..current.abs_diff(to) {
+                        self.editor.move_cursor(step);
+                    }
+                }
+                return;
+            }
+            start = end;
+        }
+    }
+
     pub fn draft(&self) -> String {
         self.editor.lines().join("\n")
     }
@@ -490,6 +561,7 @@ impl State {
     }
 
     pub fn replace_text(&mut self, text: &str) {
+        self.scroll.editor_width = 0;
         self.editor = TextArea::default();
         self.editor.set_wrap_mode(WrapMode::WordOrGlyph);
         self.editor.insert_str(text);
@@ -810,8 +882,9 @@ impl State {
 
     pub fn mouse(&mut self, event: MouseEvent) -> bool {
         let scroll = &mut self.scroll;
+        let previous = scroll.drag_position;
         if matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_)) {
-            scroll.dragging = false;
+            scroll.drag_position = None;
         }
         if self.view.trust.is_some()
             || self.menu.is_some()
@@ -828,7 +901,7 @@ impl State {
                     self.toggle_tool(id);
                 } else if scroll.body.contains(pos) {
                     let (row, col) = scroll.output_cell(pos);
-                    scroll.dragging = true;
+                    scroll.drag_position = Some(pos);
                     self.focus_output().click(row, col);
                 } else if scroll.input.contains(pos) && scroll.output.is_some() {
                     scroll.focus_input();
@@ -838,9 +911,13 @@ impl State {
                 self.flash = None;
                 return true;
             }
-            MouseEventKind::Drag(MouseButton::Left)
-                if scroll.dragging && !scroll.body.is_empty() =>
+            // The terminal may coalesce motion events, even the entire drag.
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+                if previous.is_some_and(|last| last != pos) && !scroll.body.is_empty() =>
             {
+                if matches!(event.kind, MouseEventKind::Drag(_)) {
+                    scroll.drag_position = Some(pos);
+                }
                 let (row, col) = scroll.output_cell(pos);
                 if let Some(output) = &mut scroll.output {
                     output.drag(row, col);
@@ -857,7 +934,7 @@ impl State {
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Effect {
-        self.scroll.dragging = false;
+        self.scroll.drag_position = None;
         if self
             .questions
             .front()
@@ -1074,7 +1151,7 @@ impl State {
             Up | Down if key.modifiers.is_empty() => {
                 // Navigate soft wraps and multiline drafts before leaving the editor.
                 let cursor = self.editor.cursor();
-                self.editor.input(key);
+                self.edit(key);
                 if self.editor.cursor() == cursor {
                     self.history(key.code == Up);
                 }
@@ -1092,7 +1169,7 @@ impl State {
             }
             _ => {
                 self.shortcuts = false;
-                self.editor.input(key);
+                self.edit(key);
                 self.suggest();
             }
         }

@@ -949,6 +949,165 @@ fn dragging_backwards_across_wrapped_output_leaves_a_keyboard_selection() {
 }
 
 #[test]
+fn drag_includes_the_release_glyph_across_soft_wraps_and_resize() {
+    use MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Up};
+    use ratatui::style::Modifier;
+    let mut app = demo();
+    app.update(Update::Append(Entry::Notice(
+        "1234567界e\u{301}👩‍💻語!".into(),
+    )));
+    app.paste("draft");
+    let mut tty = Terminal::new(TestBackend::new(14, 12)).unwrap();
+    let point = |kind, column, row| MouseEvent {
+        column,
+        ..mouse(kind, row)
+    };
+    for reverse in [false, true] {
+        tty.backend_mut().resize(14, 12);
+        tty.draw(|f| app.render(f)).unwrap();
+        // Both endpoints are the trailing cell of a double-width character.
+        let (from, to) = if reverse {
+            ((2, 2), (9, 1))
+        } else {
+            ((9, 1), (2, 2))
+        };
+        app.mouse(point(Down(Left), from.0, from.1));
+        tty.draw(|f| app.render(f)).unwrap();
+        if !reverse {
+            app.mouse(point(Drag(Left), 10, 1)); // e + combining accent
+            tty.draw(|f| app.render(f)).unwrap();
+        }
+        // A fast drag can arrive as just a press and a release.
+        app.mouse(point(Up(Left), to.0, to.1));
+        tty.draw(|f| app.render(f)).unwrap();
+        let pos = tty.get_cursor_position().unwrap();
+        assert_eq!((pos.x, pos.y), (to.0 - 1, to.1));
+        tty.backend_mut().resize(60, 12);
+        tty.draw(|f| app.render(f)).unwrap();
+        let buf = tty.backend().buffer();
+        for (col, glyph) in [
+            (9, "界"),
+            (11, "e\u{301}"),
+            (12, "👩‍💻"),
+            (14, "語"),
+            (16, "!"),
+        ] {
+            let cell = &buf[(col, 1)];
+            assert_eq!(cell.symbol(), glyph);
+            assert_eq!(cell.modifier.contains(Modifier::REVERSED), glyph != "!");
+        }
+        assert_eq!(keys(&mut app, "y"), Effect::Copy("界e\u{301}👩‍💻語".into()));
+    }
+    assert_eq!(app.draft(), "draft");
+}
+
+#[test]
+fn moving_the_draft_caret_keeps_graphemes_and_following_cells_intact() {
+    for glyph in ["e\u{301}", "👩‍💻", "👍🏻", "✈️", "🇯🇵"] {
+        let mut app = demo();
+        let text = format!("abcdefghij\n界{glyph}X");
+        app.paste(&text);
+        let mut tty = Terminal::new(TestBackend::new(14, 10)).unwrap();
+        press(&mut app, Left);
+        for expected in [5 + crate::output::width(glyph) as u16, 5] {
+            tty.draw(|f| app.render(f)).unwrap();
+            let pos = tty.get_cursor_position().unwrap();
+            let buf = tty.backend().buffer();
+            let at_x = 5 + crate::output::width(glyph) as u16;
+            assert_eq!(buf[(5, pos.y)].symbol(), glyph);
+            assert_eq!(buf[(at_x, pos.y)].symbol(), "X");
+            assert_eq!(pos.x, expected, "{glyph}");
+            press(&mut app, Left);
+        }
+        assert_eq!(app.draft(), text);
+    }
+}
+
+#[test]
+fn draft_selection_replacement_and_deletion_use_the_same_graphemes() {
+    let shift = |key| KeyEvent::new(key, KeyModifiers::SHIFT);
+    for glyph in ["e\u{301}", "👩‍💻", "👍🏻", "✈️", "🇯🇵", "👨‍👩‍👧‍👦"]
+    {
+        let text = format!("ab\t{glyph}X");
+        let mut app = demo();
+        app.paste(&text);
+        press(&mut app, Left);
+        app.key(shift(Left));
+        let mut tty = Terminal::new(TestBackend::new(24, 10)).unwrap();
+        tty.draw(|f| app.render(f)).unwrap();
+        let pos = tty.get_cursor_position().unwrap();
+        let cell = &tty.backend().buffer()[pos];
+        assert_eq!(cell.symbol(), glyph);
+        assert_eq!(Some(cell.bg), app.editor.selection_style().bg);
+        press(&mut app, Char('z'));
+        assert_eq!(app.draft(), "ab\tzX");
+
+        for delete in [Backspace, Delete] {
+            app.replace_text(&text);
+            press(&mut app, Left);
+            app.key(shift(Left));
+            app.key(shift(Right)); // Collapse the selection before deleting.
+            if delete == Delete {
+                press(&mut app, Left);
+            }
+            press(&mut app, delete);
+            assert_eq!(app.draft(), "ab\tX");
+            assert!(app.editor.undo());
+            assert_eq!(app.draft(), text);
+        }
+    }
+}
+
+#[test]
+fn draft_edits_preserve_trailing_marks_and_the_following_line() {
+    for len in [1, 65536] {
+        // TextArea's absolute jump only accepts u16 coordinates.
+        let prefix = "a".repeat(len);
+        let mut app = demo();
+        app.paste(&format!("{prefix}e\u{301}\nX"));
+        for _ in 0..3 {
+            press(&mut app, Left);
+        }
+        assert_eq!(app.editor.cursor(), (0, len));
+        press(&mut app, Delete);
+        assert_eq!(app.draft(), format!("{prefix}\nX"));
+    }
+}
+
+#[test]
+fn narrow_draft_keeps_wrapped_emoji_and_the_following_character_visible() {
+    for text in [
+        "111111👩‍💻X",
+        "11111111✈️X",
+        "✈️\t✈️\tX",
+        "✈️✈️✈️✈️✈️✈️X",
+        "11👨‍👩‍👧‍👦X",
+    ] {
+        let mut app = demo();
+        app.paste(text);
+        press(&mut app, Left);
+        let mut tty = Terminal::new(TestBackend::new(24, 15)).unwrap();
+        for width in [24, 14, 15, 24] {
+            tty.backend_mut().resize(width, 15);
+            tty.draw(|f| app.render(f)).unwrap();
+            let pos = tty.get_cursor_position().unwrap();
+            let buf = tty.backend().buffer();
+            assert_eq!(buf[pos].symbol(), "X", "{text:?} width={width}");
+            let visible = buf
+                .content()
+                .iter()
+                .map(|cell| cell.symbol().trim())
+                .collect::<String>();
+            assert!(
+                visible.contains(&text.replace('\t', "")),
+                "{text:?} width={width}"
+            );
+        }
+    }
+}
+
+#[test]
 fn yanks_keep_real_line_breaks_and_ignore_wraps_and_tool_gutters() {
     let mut app = demo();
     app.update(Update::Append(Entry::User {
