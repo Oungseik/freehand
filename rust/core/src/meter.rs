@@ -27,6 +27,8 @@ pub struct Meter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pending_compaction: Option<crate::session::PendingCompaction>,
     pub finish_summary: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) retryable: bool,
     #[serde(flatten)]
     pub(crate) extra: serde_json::Map<String, Value>,
     pub session_id: String,
@@ -53,6 +55,7 @@ impl Default for Meter {
             transcript_edit_pending: false,
             pending_compaction: None,
             finish_summary: None,
+            retryable: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -67,6 +70,16 @@ pub(crate) fn grouped(n: u64) -> String {
 }
 
 impl Meter {
+    pub(crate) fn retry_key(&self) -> Option<(String, u64, String)> {
+        (self.status == "error" && self.retryable).then(|| {
+            (
+                self.session_id.clone(),
+                self.turn,
+                self.transcript_sha.clone(),
+            )
+        })
+    }
+
     pub fn account(&mut self, usage: Usage) {
         self.input_tokens += usage.input_tokens;
         self.cached_tokens += usage.cached_tokens;

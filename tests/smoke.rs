@@ -1866,3 +1866,398 @@ async fn missing_bookmarked_project_does_not_replace_the_active_session() -> Res
     );
     Ok(())
 }
+
+fn only_session(sandbox: &Sandbox) -> Result<std::path::PathBuf> {
+    Ok(fs::read_dir(sandbox.home.join("sessions"))?
+        .next()
+        .unwrap()?
+        .path())
+}
+
+#[tokio::test]
+async fn unsaved_messages_keep_their_images_and_order() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    let mut tty = clipboard_terminal(
+        &sandbox,
+        issuer.cli(&sandbox),
+        "WAYLAND_DISPLAY",
+        "wl-paste",
+    )?;
+    let path = only_session(&sandbox)?;
+    let lock = fs::File::open(path.join(".state/session.lock"))?;
+    lock.lock()?;
+    fs::write(sandbox.dir.path().join("types"), "image/png")?;
+    fs::write(sandbox.dir.path().join("clipboard"), sandbox::png())?;
+    tty.send("first draft\x16\r")?;
+    tty.expect(&[
+        "Session busy",
+        "› first draft",
+        "[Image #1]",
+        "Restored unsent",
+    ])?;
+    drop(lock);
+    let blobs = path.join("image-blobs");
+    fs::write(&blobs, "not a directory")?;
+    tty.send("\r")?;
+    tty.expect(&["File exists", "› first draft", "[Image #1]"])?;
+    assert!(!path.join("messages.jsonl").exists());
+    fs::remove_file(&blobs)?;
+    let history = path.join("messages.jsonl");
+    let link = path.join("link");
+    fs::write(&history, "")?;
+    fs::hard_link(&history, &link)?;
+    tty.send("\r")?;
+    tty.expect(&["Invalid session history", "› first draft", "[Image #1]"])?;
+    assert_eq!(fs::read_dir(&blobs)?.count(), 0, "unpublished image leaked");
+    assert!(!path.join("task.md").exists());
+    assert!(read_json(&path.join("session.json"))?["title"].is_null());
+    fs::remove_file(link)?;
+    tty.send("\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let first = socket.request().await?;
+    let image = &first["input"][0]["content"][1]["image_url"];
+    assert_eq!(*image, format!("data:image/png;base64,{}", sandbox::PNG));
+
+    // The first follow-up commits; the second fails; the third is still in the queue.
+    fs::rename(&blobs, path.join("saved"))?;
+    fs::write(&blobs, "not a directory")?;
+    tty.send("saved follow-up\rsecond draft\x16\rthird draft\rtyping now")?;
+    tty.expect(&["Queued", "› typing now"])?;
+    socket.answer("First complete").await?;
+    tty.expect(&[
+        "First complete",
+        "saved follow-up",
+        "Kept unsent",
+        "› typing now",
+    ])?;
+    let log = fs::read_to_string(path.join("messages.jsonl"))?;
+    assert_eq!(log.matches("first draft").count(), 1);
+    assert_eq!(log.matches("saved follow-up").count(), 1);
+    assert!(!log.contains("second draft") && !log.contains("third draft"));
+    let saved = fs::read_to_string(path.join("transcript.json"))?;
+    assert_eq!(saved.matches("saved follow-up").count(), 1);
+    fs::remove_file(&blobs)?;
+    fs::rename(path.join("saved"), blobs)?;
+    tty.send("\x1b")?;
+    tty.expect(&["Press Esc again to clear"])?;
+    tty.send("\x1b")?;
+    tty.expect(&["› second draft", "[Image #1]"])?;
+    tty.send("\r")?;
+    let request = socket.request().await?;
+    assert_eq!(
+        request["input"].to_string().matches("second draft").count(),
+        1
+    );
+    socket.answer("Second complete").await?;
+    tty.expect(&["› third draft", "Second complete", "? shortcuts"])?;
+    tty.send("\r")?;
+    assert!(
+        socket.request().await?["input"]
+            .to_string()
+            .contains("third draft")
+    );
+    socket.answer("Third complete").await?;
+    tty.expect(&["Third complete", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn retry_resumes_only_the_failed_call_after_restart() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    fs::write(
+        sandbox.home.join("config.json"),
+        json!({
+            "request_max_retries":0, "hooks":{
+                "on_session_start":"echo start >> ../hooks", "post_turn":"echo end >> ../hooks",
+                "pre_bash":"echo pre >> ../hooks", "post_bash":"echo post >> ../hooks"
+            }
+        })
+        .to_string(),
+    )?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    tty.send("include details\r")?;
+    tty.expect(&["Queued"])?;
+    socket
+        .bash("echo once >> counter; echo result-marker")
+        .await?;
+    let failed = socket.request().await?;
+    assert!(failed["input"].to_string().contains("include details"));
+    socket
+        .send(json!({"type":"response.output_text.delta","delta":"discard me"}))
+        .await?;
+    socket
+        .send(json!({"type":"error","status":503,"error":{"message":"server detail"}}))
+        .await?;
+    tty.expect(&["server detail", "/retry", "Ask anything"])?;
+    tty.quit().await?;
+    let path = only_session(&sandbox)?;
+    let meta = path.join(".state/meta.json");
+    let before = read_json(&meta)?;
+    let rewind = &before["rewind"];
+    assert_eq!(rewind.as_array().unwrap().len(), 2);
+    let mut cmd = issuer.cli(&sandbox);
+    cmd.arg("-c");
+    let mut tty = terminal::Terminal::start(cmd, 75, 20)?;
+    tty.expect(&["Last request", "/retry", "Ask anything"])?;
+    tty.assert_absent("server detail");
+    tty.assert_absent("discard me");
+    tty.send("/retry\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let restored = socket.request().await?;
+    let items = restored["input"].as_array().unwrap();
+    assert_eq!(items.iter().filter(|v| v["role"] == "user").count(), 2);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|v| v["type"] == "function_call_output")
+            .count(),
+        1
+    );
+    assert!(items.ends_with(failed["input"].as_array().unwrap()));
+    assert!(!restored["input"].to_string().contains("discard me"));
+    socket.answer("Recovered answer").await?;
+    tty.expect(&["Recovered answer", "Ask anything"])?;
+    tty.send("/retry\r")?;
+    tty.expect(&["No failed request to retry"])?;
+    assert_eq!(
+        fs::read_to_string(sandbox.project.join("counter"))?,
+        "once\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.dir.path().join("hooks"))?,
+        "start\npre\npost\nend\n"
+    );
+    let after = read_json(&meta)?;
+    assert_eq!(after["rewind"], *rewind);
+    assert_eq!(after["turn"], 3);
+    assert_eq!(after["status"], "idle");
+    tty.send("/undo\r")?;
+    tty.expect(&["Restored 1 file"])?;
+    assert!(!sandbox.project.join("counter").exists());
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn retry_rejects_stale_sessions_and_reuses_the_saved_image() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    fs::write(
+        sandbox.home.join("config.json"),
+        r#"{"request_max_retries":0}"#,
+    )?;
+    issuer.login(&sandbox, true, None).await?;
+    let mut tty = clipboard_terminal(
+        &sandbox,
+        issuer.cli(&sandbox),
+        "WAYLAND_DISPLAY",
+        "wl-paste",
+    )?;
+    fs::write(sandbox.dir.path().join("types"), "image/png")?;
+    fs::write(sandbox.dir.path().join("clipboard"), sandbox::png())?;
+    tty.send("describe image\x16\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    let request = socket.request().await?;
+    socket
+        .send(json!({"type":"error","status":429,"error":{"message":"slow down"}}))
+        .await?;
+    tty.expect(&["slow down", "Use /retry", "Ask anything"])?;
+    let path = only_session(&sandbox)?;
+    let transcript = path.join("transcript.json");
+    let before = fs::read(&transcript)?;
+    let lock = fs::File::open(path.join(".state/session.lock"))?;
+    lock.lock()?;
+    tty.send("/retry\r")?;
+    tty.expect(&["Session busy", "Ask anything"])?;
+    drop(lock);
+    fs::write(&transcript, "[]")?;
+    tty.send("/retry\r")?;
+    tty.expect(&["Session changed", "Ask anything"])?;
+    assert_eq!(fs::read_to_string(&transcript)?, "[]");
+    fs::write(&transcript, before)?;
+    // Rejecting a different draft before publication must not consume /retry.
+    let blobs = path.join("image-blobs");
+    fs::rename(&blobs, path.join("saved"))?;
+    fs::write(&blobs, "not a directory")?;
+    tty.send("different draft\x16\r")?;
+    tty.expect(&["Restored unsent", "› different draft", "[Image #1]"])?;
+    fs::remove_file(&blobs)?;
+    fs::rename(path.join("saved"), &blobs)?;
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    fs::remove_file(sandbox.dir.path().join("clipboard"))?;
+    let blob = fs::read_dir(path.join("image-blobs"))?
+        .next()
+        .unwrap()?
+        .path();
+    fs::remove_file(&blob)?;
+    tty.send("/retry\r")?;
+    tty.expect(&["Saved image missing or damaged", "Ask anything"])?;
+    // Valid image framing alone is not enough: require the original content.
+    let mut changed = sandbox::png();
+    changed.push(0);
+    fs::write(&blob, changed)?;
+    tty.send("/retry\r")?;
+    tty.expect(&["Image snapshot changed", "Ask anything"])?;
+    fs::write(&blob, sandbox::png())?;
+    // A second terminal still displays the same failed request after the first advances.
+    let mut cmd = issuer.cli(&sandbox);
+    cmd.arg("-c");
+    let mut stale = terminal::Terminal::start(cmd, 83, 19)?;
+    stale.expect(&["Last request failed", "Ask anything"])?;
+    tty.send("/retry\r")?;
+    tty.expect(&["Esc stop"])?;
+    // Wait for the engine to process input while the handshake is still pending.
+    tty.send("later draft\r")?;
+    tty.expect(&["Queued for the next model call"])?;
+    fs::remove_file(&blob)?;
+    let mut socket = Responses::connect(&issuer).await?;
+    assert_eq!(socket.request().await?["input"], request["input"]);
+    socket.send(json!({"type":"error","status":429,"error":{"code":"insufficient_quota","message":"out of credits"}})).await?;
+    tty.expect(&["out of credits", "› later draft"])?;
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("/retry\r")?;
+    tty.expect(&["No failed request to retry"])?;
+    stale.send("/retry\r")?;
+    stale.expect(&["Session changed", "Ask anything"])?;
+    assert_eq!(read_json(&path.join(".state/meta.json"))?["turn"], 2);
+    assert_eq!(
+        fs::read_to_string(path.join("messages.jsonl"))?
+            .lines()
+            .count(),
+        1
+    );
+    stale.quit().await?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn rejected_commands_return_to_the_editor() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    fs::create_dir(sandbox.home.join("commands"))?;
+    fs::write(sandbox.home.join("commands/check.md"), "Check $ARGUMENTS")?;
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 90, 25)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("y")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("/retry extra\r")?;
+    tty.expect(&["Use /retry without text or images", "› /retry extra"])?;
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    fs::rename(&sandbox.project, sandbox.dir.path().join("moved"))?;
+    tty.send("/check before\r")?;
+    tty.expect(&["No such file", "› /check before"])?;
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn unpublished_draft_does_not_adopt_another_terminals_retry() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    fs::write(
+        sandbox.home.join("config.json"),
+        r#"{"request_max_retries":0}"#,
+    )?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    socket.request().await?;
+    let unavailable = json!({"type":"error","status":503,"error":{"message":"unavailable"}});
+    socket.send(unavailable.clone()).await?;
+    tty.expect(&["Use /retry", "Ask anything"])?;
+    let mut cmd = issuer.cli(&sandbox);
+    cmd.arg("-c");
+    let mut second = terminal::Terminal::start(cmd, 80, 22)?;
+    second.expect(&["Last request failed", "Ask anything"])?;
+    second.send("other terminal\r")?;
+    let mut socket = Responses::connect(&issuer).await?;
+    socket.request().await?;
+    socket.send(unavailable).await?;
+    second.expect(&["unavailable", "Ask anything"])?;
+    second.quit().await?;
+
+    let path = only_session(&sandbox)?;
+    let link = path.join("link");
+    fs::hard_link(path.join("messages.jsonl"), &link)?;
+    tty.send("unpublished\r")?;
+    tty.expect(&["Invalid session history", "› unpublished"])?;
+    tty.assert_absent("other terminal");
+    fs::remove_file(link)?;
+    tty.send("\x03")?;
+    tty.expect(&["Ask anything"])?;
+    tty.send("/retry\r")?;
+    tty.expect(&["No failed request to retry", "Ask anything"])?;
+    assert_eq!(read_json(&path.join(".state/meta.json"))?["turn"], 2);
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn retry_isolated_from_followups_even_across_auth_refresh() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    fs::write(
+        sandbox.home.join("config.json"),
+        r#"{"request_max_retries":0}"#,
+    )?;
+    let (mut tty, mut socket) = question_session(&sandbox, &mut issuer).await?;
+    let failed = socket.request().await?;
+    socket
+        .send(json!({"type":"error","status":503,"error":{"message":"unavailable"}}))
+        .await?;
+    tty.expect(&["Use /retry", "Ask anything"])?;
+    tty.send("/retry\r")?;
+    tty.expect(&["Esc stop"])?;
+    tty.send("later message\r")?;
+    tty.expect(&["Queued for the next model call"])?;
+    issuer.reject_and_refresh().await?;
+    let mut socket = Responses::connect(&issuer).await?;
+    assert_eq!(socket.request().await?["input"], failed["input"]);
+    socket.answer("Recovered").await?;
+    assert!(
+        socket.request().await?["input"]
+            .to_string()
+            .contains("later message")
+    );
+    socket.answer("Follow-up complete").await?;
+    tty.expect(&["Follow-up complete", "Ask anything"])?;
+    tty.quit().await
+}
+
+#[tokio::test]
+async fn task_preview_failure_does_not_strand_a_published_request() -> Result<()> {
+    let sandbox = Sandbox::new();
+    let mut issuer = Issuer::new().await?;
+    issuer.login(&sandbox, true, None).await?;
+    let mut tty = terminal::Terminal::start(issuer.cli(&sandbox), 80, 21)?;
+    tty.expect(&["Trust this folder?"])?;
+    tty.send("n")?;
+    tty.expect(&["Ask anything"])?;
+    let path = only_session(&sandbox)?;
+    fs::create_dir(path.join("task.md"))?;
+    tty.send("save once\r")?;
+    tty.expect(&["Could not save session details", "Esc stop"])?;
+    let mut socket = Responses::connect(&issuer).await?;
+    assert_eq!(
+        socket.request().await?["input"]
+            .to_string()
+            .matches("save once")
+            .count(),
+        1
+    );
+    socket.answer("Saved once").await?;
+    tty.expect(&["Saved once", "Ask anything"])?;
+    tty.assert_absent("Restored unsent");
+    assert_eq!(
+        fs::read_to_string(path.join("messages.jsonl"))?
+            .matches("save once")
+            .count(),
+        1
+    );
+    tty.quit().await
+}

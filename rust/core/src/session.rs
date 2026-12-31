@@ -97,7 +97,7 @@ fn digest(bytes: &[u8]) -> String {
 
 // A repeated save may skip a write only if the private file is still intact.
 // Hooks and tools can remove or replace either copy between saves.
-fn matches_file(path: &Path, data: &[u8]) -> bool {
+pub(crate) fn matches_file(path: &Path, data: &[u8]) -> bool {
     let Ok(meta) = path.symlink_metadata() else {
         return false;
     };
@@ -466,8 +466,20 @@ impl Session {
     }
 
     pub(crate) fn reload(&mut self) -> Result<bool> {
-        self.recover_tools()?;
-        self.load_snapshot(true)
+        self.reload_preserving(self.meter.retry_key())
+    }
+
+    // A background reload must never offer a retry from another terminal that
+    // wasn't shown in this view, even when loading the history itself fails.
+    pub(crate) fn reload_preserving(
+        &mut self,
+        retry: Option<(String, u64, String)>,
+    ) -> Result<bool> {
+        let result = self.recover_tools().and_then(|()| self.load_snapshot(true));
+        if result.is_err() || self.meter.retry_key() != retry {
+            self.meter.retryable = false;
+        }
+        result
     }
 
     fn load_snapshot(&mut self, preserve: bool) -> Result<bool> {
@@ -477,6 +489,13 @@ impl Session {
         let good = self.path.join(".state/transcript.last_good.json");
         let snapshot =
             transcript_snapshot(&self.path, &self.meter.transcript_sha, |p| fs::read(p))?;
+        if recovered
+            || snapshot
+                .as_ref()
+                .is_none_or(|s| s.restored || s.sha != self.meter.transcript_sha)
+        {
+            self.meter.retryable = false;
+        }
         self.items = match snapshot {
             Some(snapshot) => {
                 if snapshot.restored {
@@ -489,7 +508,8 @@ impl Session {
             }
             None => {
                 ensure!(
-                    !history.try_exists()? && self.meter.transcript_sha.is_empty(),
+                    (!history.try_exists()? || history.metadata()?.len() == 0)
+                        && self.meter.transcript_sha.is_empty(),
                     "Missing session transcript and recovery copy"
                 );
                 Vec::new()
@@ -514,6 +534,25 @@ impl Session {
         };
         self.recover_points();
         Ok(recovered && (!self.items.is_empty() || !self.history.is_empty()))
+    }
+
+    pub fn can_retry(&self) -> bool {
+        self.meter.status == "error" && self.meter.retryable
+    }
+
+    // Caller holds the lock. Don't reload a different terminal's failed request
+    // into this view, or adopt an external edit as the input to a retry.
+    pub(crate) fn check_retry(&self) -> Result<crate::images::RetryImages> {
+        ensure!(self.can_retry(), "No failed request to retry.");
+        let (saved, recovered) = read_meta(&self.path.join(".state"), false)?;
+        ensure!(
+            !recovered
+                && saved.retry_key() == self.meter.retry_key()
+                && !self.tools_pending()?
+                && digest(&fs::read(self.path.join("transcript.json"))?) == saved.transcript_sha,
+            "Session changed. Reopen it before retrying."
+        );
+        crate::images::retry_images(self)
     }
 
     pub fn lock(&self) -> Result<File> {
@@ -658,6 +697,7 @@ impl Session {
         self.meter.status = "idle".into();
         self.accept_context();
         self.meter.finish_summary = None;
+        self.meter.retryable = false;
         self.save()?;
         write(&self.path.join("messages.jsonl"), &messages)
     }
@@ -703,8 +743,12 @@ impl Session {
     }
 
     // The session lock covers the append and publication. A failed primary write
-    // must not leave an answer in history that the controller will offer again.
-    pub(crate) fn record_reply(&mut self, record: Record, delivered: impl FnOnce()) -> Result<()> {
+    // must not leave a message in history that the controller will offer again.
+    pub(crate) fn record_message(
+        &mut self,
+        record: Record,
+        delivered: impl FnOnce(),
+    ) -> Result<()> {
         let mut published = false;
         let result = self.append_record(&record).and_then(|(log, offset)| {
             let result = self.save_notifying(|| published = true);
@@ -930,8 +974,7 @@ fn item_record(item: &Value) -> Option<Record> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn only_primary_publication_commits_a_queued_reply() -> Result<()> {
+    fn empty_session() -> Result<(tempfile::TempDir, Session)> {
         let dir = tempfile::tempdir()?;
         let home = Home(dir.path().into());
         fs::create_dir(home.0.join("sessions"))?;
@@ -941,7 +984,74 @@ mod tests {
             &crate::Overrides::default(),
             false,
         )?;
-        let mut session = Session::create(&home, cfg, true)?;
+        Ok((dir, Session::create(&home, cfg, true)?))
+    }
+
+    #[test]
+    fn rejected_draft_only_removes_its_own_new_blobs() -> Result<()> {
+        use crate::{Attachment, images::DraftImages};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (_dir, session) = empty_session()?;
+        let root = session.path.join("image-blobs");
+        let image = Attachment::new(
+            STANDARD.decode("R0lGODlhAQABAPAAAAAAAAAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==")?,
+        )?;
+        let mut first = DraftImages::default();
+        let url = first.store(&session, &image)?;
+        let path = root.join(url.strip_prefix("freehand-image:").unwrap());
+        first.commit();
+        drop(first);
+        let saved = fs::read(&path)?;
+        // A rejected follow-up reuses the first prompt's still-needed attachment.
+        assert_eq!(DraftImages::default().store(&session, &image)?, url);
+        assert_eq!(fs::read(&path)?, saved);
+        fs::remove_file(&path)?;
+        let mut draft = DraftImages::default();
+        draft.store(&session, &image)?;
+        draft.store(&session, &image)?;
+        drop(draft);
+        assert!(!path.exists());
+        let mut draft = DraftImages::default();
+        draft.store(&session, &image)?;
+        write(&path, b"replacement")?;
+        drop(draft);
+        assert_eq!(fs::read(path)?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn first_failed_transcript_write_leaves_a_reusable_session() -> Result<()> {
+        let (_dir, mut session) = empty_session()?;
+        let transcript = session.path.join("transcript.json");
+        fs::create_dir(&transcript)?;
+        session.mark_prompt(None);
+        session.append_work(vec![freehand_openai::user("draft")]);
+        let draft = Record::User {
+            text: "draft".into(),
+            literal: false,
+            images: 0,
+        };
+        assert!(
+            session
+                .record_message(draft.clone(), || panic!("not saved"))
+                .is_err()
+        );
+        fs::remove_dir(transcript)?;
+        session.reload()?;
+        assert!(session.history.is_empty() && session.items.is_empty());
+        session.mark_prompt(None);
+        session.append_work(vec![freehand_openai::user("draft")]);
+        session.record_message(draft.clone(), || {})?;
+        session.reload()?;
+        assert_eq!(session.history, [draft]);
+        assert_eq!(session.items.len(), 1);
+        assert_eq!(session.meter.rewind.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn only_primary_publication_commits_a_queued_reply() -> Result<()> {
+        let (_dir, mut session) = empty_session()?;
         let log = session.path.join("messages.jsonl");
         let transcript = session.path.join("transcript.json");
         let meta = session.path.join(".state/meta.json");
@@ -963,7 +1073,7 @@ mod tests {
                 literal: true,
                 images: 0,
             };
-            assert!(session.record_reply(record, || delivered += 1).is_err());
+            assert!(session.record_message(record, || delivered += 1).is_err());
             assert_eq!(delivered, expected);
             assert_eq!(session.items.len(), expected);
             assert_eq!(session.meter.rewind.len(), expected);

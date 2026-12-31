@@ -114,6 +114,13 @@ impl Terminal {
         self.wait_for(parts, true)
     }
 
+    pub(super) fn assert_absent(&self, text: &str) {
+        assert!(
+            !self.parser.screen().contents().contains(text),
+            "Unexpected terminal text: {text}"
+        );
+    }
+
     fn assert_restored(&self) -> Result<()> {
         assert_eq!(format!("{:?}", tcgetattr(&self.slave)?), self.original);
         Ok(())

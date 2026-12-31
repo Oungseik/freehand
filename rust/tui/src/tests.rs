@@ -653,6 +653,19 @@ fn narrow_trust_and_busy_keyboard_controls() {
 }
 
 #[test]
+fn rejected_command_waits_behind_a_newer_draft() {
+    let mut app = demo();
+    app.paste("new draft");
+    app.attach(gif(0)).unwrap();
+    app.update(Update::Prefill("/check before".into()));
+    assert_eq!(app.draft(), "new draft");
+    assert!(screen(&mut app, 80, 24).contains("[Image #1]"));
+    ctrl(&mut app, 'c');
+    assert_eq!(app.draft(), "/check before");
+    assert!(!screen(&mut app, 80, 24).contains("[Image #1]"));
+}
+
+#[test]
 fn model_picker_retains_draft_and_applies_theme() {
     let mut app = demo();
     app.update(Update::Prefill("draft".into()));

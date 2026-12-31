@@ -1,11 +1,13 @@
-use crate::{Config, Session, directory, write};
+use crate::{Config, Session, directory, persist};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::Read,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
 };
 
@@ -24,9 +26,34 @@ impl Attachment {
         mime(&bytes)?;
         Ok(Self(bytes))
     }
+}
 
-    pub(crate) fn store(&self, session: &Session) -> Result<String> {
-        image_url(session, &self.0, None)
+// Roll back only blobs created by this unpublished draft. Keep the descriptor
+// until publication so a replacement at the same name is never our cleanup target.
+#[derive(Default)]
+pub(crate) struct DraftImages(Vec<(PathBuf, File)>);
+
+impl DraftImages {
+    pub(crate) fn store(&mut self, session: &Session, image: &Attachment) -> Result<String> {
+        image_url(session, &image.0, None, Some(self))
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for DraftImages {
+    fn drop(&mut self) {
+        for (path, file) in &self.0 {
+            if let Ok(saved) = file.metadata()
+                && let Ok(current) = path.symlink_metadata()
+                && saved.dev() == current.dev()
+                && saved.ino() == current.ino()
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -170,12 +197,17 @@ fn snapshot(s: &Session, url: &str, expand: bool) -> Result<Option<String>> {
     let limit = s.config.image_limit();
     let mut data = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
-    image_url(s, &data, expand.then_some(url)).map(Some)
+    image_url(s, &data, expand.then_some(url), None).map(Some)
 }
 
 // Store new bytes as a private, content-addressed snapshot. Only expand an
 // existing snapshot for the wire after checking it still matches its reference.
-fn image_url(s: &Session, data: &[u8], existing: Option<&str>) -> Result<String> {
+fn image_url(
+    s: &Session,
+    data: &[u8],
+    existing: Option<&str>,
+    draft: Option<&mut DraftImages>,
+) -> Result<String> {
     ensure!(
         data.len() as u64 <= s.config.image_limit(),
         "Image is too large"
@@ -190,13 +222,56 @@ fn image_url(s: &Session, data: &[u8], existing: Option<&str>) -> Result<String>
     let root = s.path.join("image-blobs");
     directory(&root)?;
     let path = root.join(id);
-    if !path.exists() {
-        write(&path, data)?;
+    if !crate::session::matches_file(&path, data) {
+        let new = path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let file = persist(&path, data)?;
+        if new && let Some(draft) = draft {
+            draft.0.push((path, file));
+        }
     }
     Ok(reference)
 }
 
+pub(crate) type RetryImages = HashMap<String, String>;
+
+// Pin each verified image until the replay finishes. Building a request after
+// a slow connection or token refresh must not read a different file.
+pub(crate) fn retry_images(s: &Session) -> Result<RetryImages> {
+    let mut images = RetryImages::new();
+    for part in s
+        .items
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+    {
+        if part["type"] == "input_image"
+            && let Some(url) = image_ref(part)
+            && !images.contains_key(url)
+            && let Some(data) = snapshot(s, url, true)
+                .context("Saved image missing or damaged. Restore it before retrying.")?
+        {
+            images.insert(url.to_owned(), data);
+        }
+    }
+    Ok(images)
+}
+
+fn image_ref(part: &Value) -> Option<&str> {
+    part["image_url"].as_str().or_else(|| part["path"].as_str())
+}
+
 pub fn convert(s: &Session, items: &mut [Value], expand: bool) -> bool {
+    convert_with(items, |url| snapshot(s, url, expand))
+}
+
+pub(crate) fn expand_retry(images: &RetryImages, items: &mut [Value]) -> bool {
+    convert_with(items, |url| Ok(images.get(url).cloned()))
+}
+
+fn convert_with(items: &mut [Value], resolve: impl Fn(&str) -> Result<Option<String>>) -> bool {
     let parts = items
         .iter_mut()
         .filter(|item| item["role"] == "user")
@@ -207,10 +282,10 @@ pub fn convert(s: &Session, items: &mut [Value], expand: bool) -> bool {
         if part["type"] != "input_image" {
             continue;
         }
-        let Some(url) = part["image_url"].as_str().or_else(|| part["path"].as_str()) else {
+        let Some(url) = image_ref(part) else {
             continue;
         };
-        match snapshot(s, url, expand) {
+        match resolve(url) {
             Ok(None) => (),
             Err(e) => {
                 complete = false;

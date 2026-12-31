@@ -89,12 +89,15 @@ fn open_lock(path: &Path, create: bool) -> Result<File> {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    persist(path, bytes).map(drop)
+}
+
+fn persist(path: &Path, bytes: &[u8]) -> Result<File> {
     let mut tmp =
         tempfile::NamedTempFile::new_in(path.parent().context("Missing parent directory")?)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    Ok(())
+    Ok(tmp.persist(path)?)
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>> {

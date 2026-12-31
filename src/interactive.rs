@@ -25,7 +25,7 @@ fn view(s: &Session, ask: bool, settings: &Value) -> Result<View> {
     for &(k, d) in COMMANDS {
         cmds.insert(k.into(), d.into());
     }
-    let history = s
+    let mut history: Vec<_> = s
         .history
         .iter()
         .map(|entry| match entry {
@@ -54,6 +54,20 @@ fn view(s: &Session, ask: bool, settings: &Value) -> Result<View> {
             },
         })
         .collect();
+    // Saved diagnostics may include provider text, local paths or credentials.
+    let failure = match s.meter.status.as_str() {
+        "error" if s.can_retry() => {
+            Some("Last request failed. Use /retry to continue from the saved conversation.")
+        }
+        "error" => Some("Last turn failed. Review the conversation before continuing."),
+        "context_full" => {
+            Some("Last turn ran out of context. Shorten the history or start a new session.")
+        }
+        _ => None,
+    };
+    if let Some(message) = failure {
+        history.push(Entry::Notice(message.into()));
+    }
     Ok(View {
         id: s.id.clone(),
         cwd: s.config.workdir.display().to_string(),
@@ -411,11 +425,25 @@ impl Controller {
             if matches!(cmd, "quit" | "exit") {
                 return Ok(true);
             }
+            if cmd == "retry" {
+                if !args.trim().is_empty() || !prompt.images.is_empty() {
+                    self.update(Update::Prefill(prompt));
+                    bail!("Use /retry without text or images.");
+                }
+                return self.work(None).await;
+            }
             if self.slash(cmd, args.trim()).await? {
                 return Ok(false);
             }
             let s = &self.session;
-            if !Project::discover(&s.home, &s.config.workdir)?
+            let project = match Project::discover(&s.home, &s.config.workdir) {
+                Ok(project) => project,
+                Err(error) => {
+                    self.update(Update::Prefill(prompt));
+                    return Err(error);
+                }
+            };
+            if !project
                 .commands(s.config.project_instructions)
                 .contains_key(&cmd.to_lowercase())
             {
@@ -426,31 +454,24 @@ impl Controller {
                 return Ok(false);
             }
         }
-        if (prompt.literal || !text.starts_with('!'))
-            && let Some(problem) = auth::problem(&self.session.home)?
-        {
-            self.notice(problem);
-            if prompt.reply_id.is_none() {
-                self.update(Update::Prefill(prompt));
-            }
-            return Ok(false);
-        }
-        self.update(Update::Busy(true));
-        let result = self.work(prompt).await;
-        self.update(Update::Busy(false));
-        result
+        self.work(Some(prompt)).await
     }
 
-    async fn work(&mut self, prompt: Prompt) -> Result<bool> {
+    async fn work(&mut self, mut pending: Option<Prompt>) -> Result<bool> {
+        self.update(Update::Busy(true));
         let cancel = CancellationToken::new();
         let (queue, mut incoming) = unbounded_channel();
         let tx = &self.updates;
         let s = &mut self.session;
         let id = s.id.clone();
         let mut closing = false;
-        let shell = !prompt.literal && prompt.text.starts_with('!');
+        let shell = pending
+            .as_ref()
+            .is_some_and(|p| !p.literal && p.text.starts_with('!'));
         let future = async {
             if shell {
+                // A local command might already have run. Never offer to replay it.
+                let prompt = pending.take().unwrap();
                 let line = &prompt.text[1..];
                 let share = !line.starts_with('!');
                 let cmd = line.strip_prefix('!').unwrap_or(line).trim();
@@ -471,7 +492,7 @@ impl Controller {
                 let emit = |e| event(tx, e);
                 let (status, summary) = s
                     .submit(
-                        prompt,
+                        &mut pending,
                         Run {
                             client: &mut self.client,
                             cancel: &cancel,
@@ -486,6 +507,11 @@ impl Controller {
                     .await?;
                 if !matches!(status, Status::Done | Status::Replied) {
                     let _ = tx.send(Update::Notice(summary));
+                    if s.can_retry() {
+                        let _ = tx.send(Update::Notice(
+                            "Use /retry to continue from the saved conversation.".into(),
+                        ));
+                    }
                     return Ok(false);
                 }
             }
@@ -521,9 +547,13 @@ impl Controller {
             self.update(Update::DiscardTurnQuestions);
         }
         // Esc, errors and turn limits can all end work before the next model call.
+        if let Some(prompt) = pending {
+            unsent(&self.updates, prompt);
+        }
         while let Ok(prompt) = incoming.try_recv() {
             unsent(&self.updates, prompt);
         }
+        self.update(Update::Busy(false));
         result?;
         Ok(closing)
     }
@@ -547,7 +577,7 @@ impl Controller {
                 "!command shares output  ·  !!command keeps it private  ·  @ completes paths\n",
                 "/add-dir PATH  /remove-dir [PATH]  ·  /skill anywhere in a prompt\n",
                 "/model  /effort  /fast  /theme  /login  /logout  /skills  /status  /mcp\n",
-                "/init  /review  /context  /diff [all|PATH]  /undo  /copy [N|code]\n",
+                "/init  /review  /context  /diff [all|PATH]  /undo  /retry  /copy [N|code]\n",
                 "/bookmark [NOTE]  /unbookmark  /bookmarks [--all] [TEXT]  /search TEXT\n",
                 "/new  /resume  /rewind  /rename NAME  /fork  /export [PATH]  /quit"
             )),

@@ -378,16 +378,18 @@ impl Session {
 
     fn add_message(
         &mut self,
-        prompt: Prompt,
+        pending: &mut Option<Prompt>,
         snapshot: Option<String>,
         settings: &Value,
         run: Option<&Run<'_>>,
     ) -> Result<()> {
+        let prompt = pending.as_ref().expect("message to publish");
         let text = &prompt.text;
+        let mut staged = images::DraftImages::default();
         let images = prompt
             .images
             .iter()
-            .map(|image| image.store(self))
+            .map(|image| staged.store(self, image))
             .collect::<Result<Vec<_>>>()?;
         let first = self.history.is_empty();
         let project = context::Project::discover(&self.home, &self.config.workdir)?;
@@ -396,14 +398,9 @@ impl Session {
             .then(|| project.expand(trusted, text))
             .flatten()
             .unwrap_or_else(|| text.to_owned());
+        let title = first.then(|| Self::prompt_title(text).to_owned());
         let message = if first {
-            let message = project.context(trusted, settings)? + &expanded;
-            self.rename(Self::prompt_title(text))?;
-            write(
-                &self.path.join("task.md"),
-                format!("{message}\n").as_bytes(),
-            )?;
-            message
+            project.context(trusted, settings)? + &expanded
         } else {
             expanded
         };
@@ -414,44 +411,51 @@ impl Session {
             literal: prompt.literal,
             images: prompt.images.len(),
         };
-        let Some(Run {
-            incoming: Some(incoming),
-            emit,
-            ..
-        }) = run
-        else {
-            return self.record(record);
-        };
-        let delivered = || {
-            emit(Event::Delivered {
-                text: prompt.text,
-                literal: prompt.literal,
-                images: prompt.images.len(),
+        self.record_message(record, || {
+            staged.commit();
+            let prompt = pending.take().unwrap();
+            if let Some(Run {
+                incoming: Some(incoming),
+                emit,
+                ..
+            }) = run
+            {
+                if let Some(id) = prompt.reply_id {
+                    incoming.questions.delivered(&id);
+                }
+                emit(Event::Delivered {
+                    text: prompt.text,
+                    literal: prompt.literal,
+                    images: prompt.images.len(),
+                });
+            }
+        })?;
+        // Don't publish a rejected draft in session listings or task.md.
+        if let Some(title) = title
+            && let Err(error) = self.rename(&title).and_then(|()| {
+                write(
+                    &self.path.join("task.md"),
+                    format!("{message}\n").as_bytes(),
+                )
             })
-        };
-        if let Some(id) = prompt.reply_id {
-            self.record_reply(record, || {
-                incoming.questions.delivered(&id);
-                delivered();
-            })
-        } else {
-            self.record(record)?;
-            delivered();
-            Ok(())
+            && let Some(run) = run
+        {
+            (run.emit)(Event::Notice {
+                text: format!("Could not save session details: {error}"),
+            });
         }
+        Ok(())
     }
 
     fn begin_turn(
         &mut self,
         run: &mut Run<'_>,
         trace: &mut Trace,
-        just_saved: bool,
+        pending: &mut Option<Prompt>,
+        changed: bool,
         remind: bool,
     ) -> Result<()> {
-        // No await or hook runs between saving a tool result and the next iteration.
-        // On first entry and after retries we still need to check for external edits.
-        let queued = run.incoming.as_ref().is_some_and(|r| !r.prompts.is_empty());
-        let changed = !just_saved || queued || remind;
+        let mut save_transcript = changed;
         if changed {
             self.merge_edit(vec![], &[], Some(run), trace)?;
             while let Some(prompt) = run
@@ -459,7 +463,10 @@ impl Session {
                 .as_mut()
                 .and_then(|i| i.prompts.try_recv().ok())
             {
-                self.add_message(prompt, None, &Value::Null, Some(run))?;
+                *pending = Some(prompt);
+                self.add_message(pending, None, &Value::Null, Some(run))?;
+                // Each queued message already published the transcript.
+                save_transcript = remind;
             }
             if remind {
                 self.note(include_str!("../data/reminder.md"));
@@ -470,7 +477,7 @@ impl Session {
             .turn
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("Turn counter overflow"))?;
-        if changed {
+        if save_transcript {
             self.save()?;
         } else {
             self.save_meta()?;
@@ -481,13 +488,29 @@ impl Session {
         Ok(())
     }
 
-    pub async fn submit(&mut self, prompt: Prompt, mut run: Run<'_>) -> Result<(Status, String)> {
+    /// The caller retains the current draft until its transcript is published.
+    /// Starting without a draft explicitly retries the last failed model call.
+    pub async fn submit(
+        &mut self,
+        pending: &mut Option<Prompt>,
+        mut run: Run<'_>,
+    ) -> Result<(Status, String)> {
         let _lock = self.lock()?;
         self.config.validate()?;
         if let Some(error) = auth::problem(&self.home)? {
             anyhow::bail!(error);
         }
-        ensure!(!prompt.is_empty(), "Empty message");
+        let replay = if let Some(prompt) = pending.as_ref() {
+            ensure!(!prompt.is_empty(), "Empty message");
+            None
+        } else {
+            ensure!(
+                run.incoming.is_some(),
+                "Retry requires an interactive session"
+            );
+            Some(self.check_retry()?)
+        };
+        let retry = replay.is_some();
         // Only the terminal accepts queued input. A session can be resumed
         // from either interface, regardless of its creation settings.
         self.interactive = run.incoming.is_some();
@@ -508,30 +531,43 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
-        if self.reload()? {
+        if !retry && self.reload()? {
             (run.emit)(Event::Notice {
                 text: "Recovered session counters from local records. Historical usage totals may be incomplete.".into(),
             });
         }
         let mut trace = Trace::open(&self.home, &self.id)?;
-        self.merge_edit(vec![], &[], Some(&mut run), &mut trace)?;
         let snapshot = run
             .incoming
             .as_ref()
             .map(|_| uuid::Uuid::new_v4().simple().to_string());
-        let reply = prompt.reply_id.is_some() && self.interactive;
-        self.meter.status = "running".into();
-        self.add_message(prompt, snapshot.clone(), &settings, Some(&run))?;
-        if !reply {
-            self.save()?;
+        if !retry {
+            self.merge_edit(vec![], &[], Some(&mut run), &mut trace)?;
         }
-        let _ = hooks::invoke(self, "on_session_start", json!({}), run.cancel).await;
+        let previous_retry = self.meter.retry_key();
+        self.meter.status = "running".into();
+        self.meter.finish_summary = None;
+        self.meter.retryable = false;
+        if !retry {
+            if let Err(error) = self.add_message(pending, snapshot.clone(), &settings, Some(&run)) {
+                // An unpublished draft didn't supersede the previous failed request.
+                if pending.is_some() {
+                    self.reload_preserving(previous_retry)?;
+                }
+                return Err(error);
+            }
+            let _ = hooks::invoke(self, "on_session_start", json!({}), run.cancel).await;
+        }
+        let bash_before = self.meter.bash_calls;
         let mut undo = Undo {
             scan: Scan::start(self, run.cancel),
             segments: Vec::new(),
         };
-        let result = self.run_loop(&mut run, &mut trace, &mut undo).await;
+        let result = self
+            .run_loop(&mut run, &mut trace, &mut undo, pending, replay)
+            .await;
         if let Some(id) = snapshot
+            && (!retry || self.meter.bash_calls > bash_before)
             && let Err(e) = undo.finish(self.snapshots(), id).await
         {
             (run.emit)(Event::Notice {
@@ -547,13 +583,15 @@ impl Session {
         .into();
         self.meter.finish_summary = (status != Status::Replied).then(|| summary.clone());
         self.save_meta()?;
-        let _ = hooks::invoke(
-            self,
-            "post_turn",
-            json!({"status":status,"summary":summary}),
-            run.cancel,
-        )
-        .await;
+        if !retry {
+            let _ = hooks::invoke(
+                self,
+                "post_turn",
+                json!({"status":status,"summary":summary}),
+                run.cancel,
+            )
+            .await;
+        }
         Ok((status, summary))
     }
 
@@ -562,6 +600,8 @@ impl Session {
         run: &mut Run<'_>,
         trace: &mut Trace,
         undo: &mut Undo,
+        pending: &mut Option<Prompt>,
+        mut retry: Option<images::RetryImages>,
     ) -> Result<(Status, String)> {
         let tools = context::tools(self);
         let start = self.meter.turn;
@@ -590,7 +630,13 @@ impl Session {
                 && silence > 0
                 && reminders < 3
                 && (silence >= 5 || last_update.elapsed().as_secs() >= 60);
-            self.begin_turn(run, trace, just_saved, remind)?;
+            // The first retry must send exactly the saved items, before any new
+            // follow-up, edit, reminder or automatic summary can change them.
+            let replay = retry.take();
+            // A saved tool result needs no rescan unless something new is pending.
+            let queued = run.incoming.as_ref().is_some_and(|r| !r.prompts.is_empty());
+            let changed = replay.is_none() && (!just_saved || queued || remind);
+            self.begin_turn(run, trace, pending, changed, remind)?;
             just_saved = false;
             if remind {
                 reminders += 1;
@@ -603,7 +649,7 @@ impl Session {
                 auth = auth::access_with_retry(&self.home, refresh, Some(&mut retries),
                     |p| progress(run.emit, None, p)) => auth?,
             };
-            if self.meter.pending_compaction.is_none() && !refresh {
+            if self.meter.pending_compaction.is_none() && !refresh && replay.is_none() {
                 self.compact(false, &access, run, trace).await?;
             }
             if run.cancel.is_cancelled() {
@@ -616,7 +662,10 @@ impl Session {
                 session_id: &self.meter.session_id,
                 prompt: &prompt,
                 items: &self.items,
-                expand_images: Some(&|items| images::convert(self, items, true)),
+                expand_images: Some(&|items| match &replay {
+                    Some(images) => images::expand_retry(images, items),
+                    None => images::convert(self, items, true),
+                }),
                 tools: &tools,
             };
             let mut partial = String::new();
@@ -646,6 +695,7 @@ impl Session {
                 }
                 Some(Err(e)) if e.needs_refresh() && !refresh && partial.is_empty() => {
                     self.meter.turn -= 1;
+                    retry = replay;
                     refresh = true;
                     continue;
                 }
@@ -701,7 +751,20 @@ impl Session {
                     self.save()?;
                     continue;
                 }
-                Some(reply) => reply?,
+                Some(Err(e)) => {
+                    self.meter.retryable = self.interactive
+                        && matches!(
+                            e,
+                            ModelError::Connection(_)
+                                | ModelError::Interrupted(_)
+                                | ModelError::Http {
+                                    status: 429 | 500..=599,
+                                    ..
+                                }
+                        );
+                    return Err(e.into());
+                }
+                Some(Ok(reply)) => reply,
             };
             refresh = false;
             repaired = false;
@@ -1129,17 +1192,17 @@ impl Session {
             self.reload()?;
             self.read_edit()?;
             let text = format!("I ran this command:\n$ {command}\n{result}");
+            self.meter.retryable = false;
             self.add_message(
-                Prompt {
+                &mut Some(Prompt {
                     text,
                     literal: true,
                     ..Default::default()
-                },
+                }),
                 None,
                 &self.home.settings()?,
                 None,
             )?;
-            self.save()?;
         }
         Ok(result)
     }

@@ -111,6 +111,13 @@ in-flight request. In `--json` output a `reconnect` event includes `attempt`,
 `wait_ms` and `reason`; discard provisional text for that request. `reconnected`
 means the socket is ready, not that a reply has arrived.
 
+If automatic retries run out after a connection failure, temporary rate limit
+or server error, the terminal offers `/retry`. It works after reopening the
+session too. Freehand uses the saved conversation, including images and tool
+results, without adding the prompt again or rerunning earlier commands or
+turn hooks. A new reply can request new tools. Retry is unavailable after a
+cancellation, a transcript change or an interrupted tool execution.
+
 ### Moving from the multi-provider build
 
 Run `freehand login` to authorize the account. The previous `login --default` command
@@ -293,10 +300,11 @@ original conversation. Usage totals, traces and command logs are not erased.
 File options appear only for prompts with their own snapshot. Queued messages,
 older sessions and prompts copied into a fork may have no file snapshot.
 
-Messages submitted during a request are queued for the next model call. If the
-turn ends before delivery, unsent messages and images return to the editor for
-review. Send or clear your current draft to see the next one. They stay in memory
-only and are never resent automatically.
+Messages submitted during a request are queued for the next model call. If a
+message cannot be saved, or the turn ends before delivery, its text and images
+return to the editor. This includes the first message of a session. Send or clear
+your current draft to see the next one. Unsent drafts stay in memory only and are
+never resent automatically.
 
 The initial undo scan runs alongside the model request. A turn without Bash records
 an empty rewind point without waiting for the scan or running a second one. Before

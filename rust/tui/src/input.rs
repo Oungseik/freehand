@@ -402,8 +402,10 @@ impl State {
             }
             Update::Notice(text) => self.view.history.push(Entry::Notice(text)),
             Update::Theme(theme) => self.view.theme = theme,
-            Update::Prefill(prompt) => self.prefill(prompt),
-            Update::Unsent(prompt) => {
+            Update::Prefill(prompt) if self.editor.is_empty() && self.images.is_empty() => {
+                self.prefill(prompt);
+            }
+            Update::Prefill(prompt) | Update::Unsent(prompt) => {
                 let notice = if self.editor.is_empty() && self.images.is_empty() {
                     self.prefill(prompt);
                     "Restored unsent message. Press Enter to send."

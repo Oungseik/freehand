@@ -25,6 +25,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mcp", "List configured MCP servers"),
     ("context", "Edit transcript in $EDITOR"),
     ("rewind", "Go back to an earlier prompt · Esc Esc"),
+    ("retry", "Retry the last failed model request"),
     ("resume", "Pick a session or enter its ID"),
     ("bookmark", "Bookmark this session with an optional note"),
     ("unbookmark", "Remove this session’s bookmark and note"),

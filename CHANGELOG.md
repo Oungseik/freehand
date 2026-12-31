@@ -17,6 +17,9 @@
   the working tree grows beyond the 64 MiB capture limit.
 - Apply global `request_user_input` and `progress_updates` settings before each
   terminal turn, including on resume. Changes never interrupt an active turn.
+- Restore unsaved terminal messages and images to the editor. Show failed turns
+  on resume and offer `/retry` for temporary model failures without repeating
+  prompts or commands.
 
 ## 0.2.0
 

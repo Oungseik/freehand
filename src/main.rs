@@ -360,7 +360,7 @@ async fn headless(session: &mut Session, task: &str, json: bool, resumed: bool) 
     }
     let (status, summary) = session
         .submit(
-            task.into(),
+            &mut Some(task.into()),
             Run {
                 client: &mut client,
                 cancel: &cancel,
