@@ -521,6 +521,51 @@ fn discarded_text_clears_only_the_provisional_reply() {
 }
 
 #[test]
+fn activity_timer_shows_minutes_after_the_first_minute() {
+    let mut app = demo();
+    for (secs, expected) in [(59, "59s"), (60, "1m 00s"), (125, "2m 05s")] {
+        app.busy = Some(std::time::Instant::now() - Duration::from_secs(secs));
+        let visible = screen(&mut app, 36, 11);
+        assert!(visible.contains(&format!("Working   {expected}")));
+        assert!(visible.contains("Esc stop"));
+    }
+}
+
+#[test]
+fn narrow_bash_activity_keeps_the_timer_and_stop_hint_when_they_fit() {
+    let mut app = demo();
+    app.update(Update::ToolStart {
+        command: "cargo check".into(),
+        description: "Check workspace".into(),
+        output: None,
+    });
+    app.busy = Some(std::time::Instant::now() - Duration::from_secs(125));
+    assert!(screen(&mut app, 14, 11).contains("2m 05s"));
+    for (width, secs, timer) in [
+        (24, 125, "2m 05s"),
+        (34, 125, "2m 05s"),
+        (36, 600, "10m 00s"),
+    ] {
+        app.busy = Some(std::time::Instant::now() - Duration::from_secs(secs));
+        let visible = screen(&mut app, width, 11);
+        assert!(
+            visible.contains("Running Bash") && visible.contains(timer),
+            "{visible}"
+        );
+        if width >= 34 {
+            assert!(visible.contains("Esc stop"), "{visible}");
+        }
+    }
+    press(&mut app, BackTab);
+    app.busy = Some(std::time::Instant::now() - Duration::from_secs(125));
+    let output = screen(&mut app, 36, 11);
+    assert!(
+        output.contains("2m 05s") && output.contains("Ctrl-C stop"),
+        "{output}"
+    );
+}
+
+#[test]
 fn tool_state_stream_interrupt_and_finish() {
     let mut app = demo();
     app.update(Update::Append(Entry::User {

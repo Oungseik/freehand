@@ -1105,6 +1105,11 @@ impl State {
             } else {
                 "Writing"
             };
+            let stop = if self.scroll.output.is_some() {
+                "Ctrl-C stop"
+            } else {
+                "Esc stop"
+            };
             let line = if let Some((since, wait, attempt)) = self.reconnect {
                 let secs = wait
                     .saturating_sub(since.elapsed())
@@ -1120,15 +1125,22 @@ impl State {
                 }
                 line
             } else {
-                Line::from(vec![
-                    format!("{glyph}  {label}").fg(p.accent),
-                    format!("   {}s", elapsed.as_secs()).fg(p.dim),
-                ])
-            };
-            let stop = if self.scroll.output.is_some() {
-                "Ctrl-C stop"
-            } else {
-                "Esc stop"
+                let secs = elapsed.as_secs();
+                let timer = if secs < 60 {
+                    format!("{secs}s")
+                } else {
+                    format!("{}m {:02}s", secs / 60, secs % 60)
+                };
+                let room = usize::from(activity.width).saturating_sub(timer.width());
+                let mut prefix = format!("{glyph}  {label}   ");
+                // Tighten spacing before pair drops the stop hint. Never clip the timer.
+                if prefix.width() + stop.width() + 2 > room {
+                    prefix = format!("{glyph} {label} ");
+                }
+                if prefix.width() > room {
+                    prefix = format!("{glyph} ");
+                }
+                Line::from(vec![prefix.fg(p.accent), timer.fg(p.dim)])
             };
             pair(frame, activity, line, Line::from(stop).fg(p.dim));
         } else if self.scroll.top.is_some() && self.scroll.output.is_none() {
