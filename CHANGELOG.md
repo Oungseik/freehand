@@ -1,30 +1,53 @@
 # Freehand for Linux changelog
 
-## Unreleased
+## 0.2.2
 
-- When a reply fills the context window, discard partial text and tool calls
-  instead of replaying them. Try one recovery summary when possible, otherwise
-  stop with `context_full`. A `discard_text` event clears provisional `--json` text.
-- Report oversized requests (HTTP 413) without summarizing or removing images.
-  Skip ordinary retries for explicit context limits and exhausted credit or quota.
-  Temporary rate limits and server errors still back off and retry.
-- Keep the latest 100 interactive undo points per session, with no age limit.
-  Reclaim unused file versions and preview cleanup with `gc --dry-run`. Skip
-  partial downloads and disable undo for the whole turn if space is low or
-  changed file contents exceed 100 MiB across question waits.
-- Preview and confirm file changes in `/rewind`. Keep `/undo` one-step. Both
-  check only affected paths, so unrelated files no longer block a restore when
-  the working tree grows beyond the 64 MiB capture limit.
-- Apply global `request_user_input` and `progress_updates` settings before each
-  terminal turn, including on resume. Changes never interrupt an active turn.
-- Restore unsaved terminal messages and images to the editor. Show failed turns
-  on resume and offer `/retry` for temporary model failures without repeating
-  prompts or commands.
+### Conversations and terminal
+
+- Save a session with `/bookmark [NOTE]`. Use `/bookmarks` to find it in the
+  current directory or `/bookmarks --all` to look across directories. Search
+  messages with `/search TEXT`. Scripts can use `freehand sessions --bookmarked`
+  and `freehand search TEXT`.
+- Order sessions by your last prompt, not the last reply. Repeated searches reuse
+  unchanged message logs in memory.
+- Review and edit multiple answers before sending them together. Esc keeps your
+  partial answers. If the agent starts waiting for a pending question, you can
+  finish the same form without answering twice.
+- Keep accented letters and joined emoji intact when editing or selecting text.
+  Highlight prompts in the output pane without copying the decoration. Show
+  minutes and seconds for longer tasks and exit cleanly on terminal disconnect.
 - Attach a clipboard image when the terminal sends an empty paste in the prompt.
   Keep selected text intact and report missing clipboard helpers, timeouts and
   unsupported formats separately.
-- Add an optional [JSON Schema](docs/config.schema.json) for completion and
-  validation when editing global settings.
+- Apply global `request_user_input` and `progress_updates` settings before each
+  terminal turn, including on resume. Changes never interrupt an active turn.
+  Use the optional [JSON Schema](docs/config.schema.json) for editor completion
+  and validation.
+
+### Recovery and model requests
+
+- Return unsent messages and images to the editor and keep them separate from
+  rewound history. Drafts stay in memory only. Use `/retry` after temporary model
+  failures, even on resume, without duplicating prompts or rerunning commands.
+- When a reply fills the context window, discard partial text and tool calls
+  instead of replaying them. Try one recovery summary when possible, otherwise
+  stop with `context_full`. A `discard_text` event clears provisional `--json`
+  text for that request.
+- Report oversized requests (HTTP 413) without summarizing or removing images.
+  Skip ordinary retries for explicit context limits and exhausted credit or quota.
+  Temporary rate limits and server errors still back off and retry.
+- Send Astra instructions once per WebSocket conversation chain instead of
+  repeating them on every continuation.
+
+### File restore and cleanup
+
+- Preview and confirm file changes in `/rewind`. Keep `/undo` one-step. Both
+  check only affected paths, so unrelated files no longer block a restore when
+  the working tree grows beyond the 64 MiB capture limit.
+- Keep the latest 100 interactive undo points per session, with no age limit.
+  Reclaim unused file versions and preview cleanup with `freehand gc --dry-run`.
+  Skip partial downloads and disable undo for the whole turn if space is low or
+  changed file contents exceed 100 MiB across question waits.
 
 ## 0.2.0
 

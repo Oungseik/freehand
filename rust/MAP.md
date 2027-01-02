@@ -14,21 +14,20 @@ workspace uses the original prompt and mode-specific Bash arguments. See [decisi
 
 ## Upstream reference
 
-Rust Freehand 0.2.0 was reviewed against [Microsoft FreeHand v0.2.0 (`51617ce`)](https://github.com/microsoft/FreeHand/tree/51617ce7b2dd50bf6e340a920ecb166b28b30683)
-from 2026-12-26. Matching version numbers identify the upstream baseline, not full
+Rust Freehand 0.2.2 was reviewed against [Microsoft FreeHand v0.2.2 (`3650ace`)](https://github.com/microsoft/FreeHand/tree/3650ace04a9d71e786bea5e60e77171f7be65fb5)
+from 2026-12-30. Matching version numbers identify the upstream baseline, not full
 feature parity. Historical research notes retain the revision they examined.
 
-This release adopts background checkpoints, inline skill mentions, additional
-`@` search directories, reasoning continuity and interactive questions. The terminal
-offers `request_user_input` alongside Bash; scripts keep the Bash-only schema. The
-current interface determines the tool schema and context estimate on every
-submission, including after a resume. See the [Linux changelog](../CHANGELOG.md).
+This release adopts context recovery, file rewind previews, multi-question
+review and global conversation preferences. The Linux terminal also supports
+bookmarks, message search and `/retry`. Scripts keep the Bash-only tool schema.
+See the [Linux changelog](../CHANGELOG.md).
 
 To review new features, run these commands in the Microsoft FreeHand checkout.
 Fetching updates `origin/main` without changing the working tree.
 
 ```sh
-base=51617ce7b2dd50bf6e340a920ecb166b28b30683
+base=3650ace04a9d71e786bea5e60e77171f7be65fb5
 git fetch origin
 git log --oneline "$base"..origin/main
 git diff --stat "$base" origin/main -- src/freehand tests
@@ -101,6 +100,9 @@ not cold disk reads.
   wheel scrolling. The output pane supports Vim-style navigation and selection;
   drag to select text, then press `y` to copy.
 - Undo restores eligible working files only. It leaves the Git index and transcript
-  intact. See the [snapshot limits](../README.md#terminal).
+  intact. The Linux CLI keeps the last 100 interactive undo points without an age
+  limit. Headless runs do not capture files. See the [snapshot limits](../README.md#terminal).
+- Garbage collection removes unused snapshot data and expired trash. Preview it
+  with `freehand gc --dry-run`.
 - Model sync updates unavailable defaults. Statistics aggregate lifetime totals for sessions active
-  in the time window. Garbage collection only deletes marked trash entries.
+  in the time window.

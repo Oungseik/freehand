@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "freehand"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-core"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-openai"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-shell"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "glob",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-tui"
-version = "0.2.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "crossterm",
