@@ -1,6 +1,6 @@
 mod myanmar;
 
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 use ratatui::{
     Frame,
@@ -23,6 +23,8 @@ use crate::{
 #[derive(Clone, Copy)]
 struct Palette {
     accent: Color,
+    prompt_bg: Color,
+    prompt_fg: Color,
     dim: Color,
     rule: Color,
     shell: Color,
@@ -41,6 +43,8 @@ impl Palette {
         let color = |dark, day| Color::from_u32(if light { day } else { dark });
         Self {
             accent: color(0xa48bff, 0x6b3ff2),
+            prompt_bg: color(0x2c2843, 0xeeeaff),
+            prompt_fg: color(0xeeeaff, 0x2c2843),
             dim: color(0x9c9ca1, 0x66666b),
             rule: color(0x55555c, 0xb4b4ae),
             shell: color(0xff4d8d, 0xd92a5e),
@@ -301,6 +305,31 @@ fn wrapped<'a>(text: impl Into<Text<'a>>) -> Paragraph<'a> {
     Paragraph::new(text).wrap(Wrap { trim: false })
 }
 
+// Keep a cell between the rule and the prompt. Reclaim the right inset in
+// narrow panes so even an image label can fit on one row.
+fn prompt_columns(width: u16) -> Range<u16> {
+    2..width - u16::from(width >= 24)
+}
+
+// Paint the full visible band, but return just the visible text area. A
+// scrolled prompt may have one or both of its padding rows off screen.
+fn prompt_band(frame: &mut Frame, area: Rect, p: Palette, first: bool, last: bool) -> Rect {
+    let columns = prompt_columns(area.width);
+    let buf = frame.buffer_mut();
+    buf.set_style(area, Style::new().bg(p.prompt_bg).fg(p.prompt_fg));
+    for y in area.y..area.bottom() {
+        buf[(area.x, y)].set_symbol("▍").set_fg(p.accent);
+    }
+    Rect {
+        x: area.x + columns.start,
+        y: area.y + u16::from(first),
+        width: columns.len() as u16,
+        height: area
+            .height
+            .saturating_sub(u16::from(first) + u16::from(last)),
+    }
+}
+
 #[derive(Default)]
 struct Message<'a> {
     body: Text<'a>,
@@ -416,16 +445,17 @@ fn message<'a>(
 ) -> Message<'a> {
     let text = match entry {
         Entry::User { text, images, .. } => {
-            let mut text = Text::raw(text.as_str());
+            let mut body = Text::default();
             if *images > 0 {
-                let labels = image_labels(*images, width.saturating_sub(2).into());
-                text.lines.insert(0, Line::from(labels).fg(p.accent));
+                let labels = image_labels(*images, prompt_columns(width).len());
+                body.push_line(Line::from(labels).fg(p.accent));
             }
-            if let Some(line) = text.lines.first_mut() {
-                line.spans.insert(0, "› ".fg(p.accent));
+            body.extend(text.lines());
+            if body.lines.is_empty() {
+                body.push_line("");
             }
             return Message {
-                body: text.bold(),
+                body: body.bold(),
                 gutter: Gutter::Prompt,
                 header: None,
             };
@@ -499,19 +529,34 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) ->
     let history = &state.view.history[..count];
     for (i, entry) in history.iter().enumerate().skip(scroll.ends.len()) {
         let msg = message(entry, i, p, width, tools);
+        let (columns, padding) = match msg.gutter {
+            Gutter::Prompt => (prompt_columns(area.width), 2),
+            _ => (0..area.width, 0),
+        };
+        let body_width = columns.len() as u16;
         if let Some(output) = &mut scroll.output {
-            output.append(&msg.body, msg.gutter, area.width);
+            output.append(&msg.body, msg.gutter, columns);
         }
-        total += wrapped(msg.body).line_count(area.width) + 1;
+        total += wrapped(msg.body).line_count(body_width) + padding + 1;
         scroll.ends.push(total);
     }
     if let Some(index) = scroll.jump.take() {
-        scroll.top = Some(
-            scroll.ends[..index.min(history.len())]
-                .last()
-                .copied()
-                .unwrap_or(0),
-        );
+        let mut start = scroll.ends[..index.min(history.len())]
+            .last()
+            .copied()
+            .unwrap_or(0);
+        // Keep the top of the band in view unless it would hide the first
+        // prompt text row. Attachment labels can themselves wrap.
+        if let Some(Entry::User { images, text, .. }) = history.get(index) {
+            let labels = if *images > 0 && !text.is_empty() {
+                let width = prompt_columns(area.width).len();
+                wrapped(image_labels(*images, width)).line_count(width as u16)
+            } else {
+                0
+            };
+            start += (2 + labels).saturating_sub(usize::from(area.height));
+        }
+        scroll.top = Some(start);
     }
     let mut live = Vec::new();
     for msg in [
@@ -525,14 +570,18 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) ->
     .flatten()
     {
         if let Some(output) = &mut scroll.output {
-            output.append(&msg.body, msg.gutter, area.width);
+            output.append(&msg.body, msg.gutter, 0..area.width);
         }
         let widget = msg.widget();
         total += widget.paragraph.line_count(area.width) + 1;
         scroll.ends.push(total);
         live.push(widget);
     }
-    scroll.bottom = total.saturating_sub(usize::from(area.height));
+    // In very short panes, show the last text row rather than only the
+    // message spacer and (for a prompt) bottom padding.
+    let ends_in_prompt = live.is_empty() && matches!(history.last(), Some(Entry::User { .. }));
+    let min_tail = if ends_in_prompt { 3 } else { 2 };
+    scroll.bottom = total.saturating_sub(usize::from(area.height).max(min_tail));
     scroll.page = area.height.saturating_sub(2).max(1) as isize;
     if follow.is_some() {
         scroll.top = None;
@@ -561,16 +610,30 @@ fn conversation(frame: &mut Frame, area: Rect, state: &mut State, p: Palette) ->
         if offset >= usize::from(area.height) {
             break;
         }
+        let mut skipped = top.saturating_sub(start);
         let lines = height
-            .saturating_sub(1 + top.saturating_sub(start))
+            .saturating_sub(1 + skipped)
             .min(usize::from(area.height) - offset);
-        let bounds = Rect::new(area.x, area.y + offset as u16, area.width, lines as u16);
+        let mut bounds = Rect::new(area.x, area.y + offset as u16, area.width, lines as u16);
         let msg = if let Some(entry) = history.get(i) {
-            message(entry, i, p, width, tools).widget()
+            let msg = message(entry, i, p, width, tools);
+            if matches!(msg.gutter, Gutter::Prompt) {
+                bounds = prompt_band(
+                    frame,
+                    bounds,
+                    p,
+                    skipped == 0,
+                    skipped + lines + 1 == height,
+                );
+                skipped = skipped.saturating_sub(1);
+                if state.kitty {
+                    scroll.prompt_bodies.push(bounds);
+                }
+            }
+            msg.widget()
         } else {
             std::mem::take(&mut live[i - history.len()])
         };
-        let skipped = top.saturating_sub(start);
         if let Some((id, header)) = msg.header {
             // Only the visible, wrapped title toggles. Leave output and spacers alone.
             let rows = wrapped(header).line_count(area.width);
@@ -940,6 +1003,7 @@ impl State {
         self.scroll.body = Rect::default();
         self.scroll.input = Rect::default();
         self.scroll.headers.clear();
+        self.scroll.prompt_bodies.clear();
         self.scroll.cursor_tool = None;
         let p = Palette::resolve(&self.view.theme);
         let area = frame.area();

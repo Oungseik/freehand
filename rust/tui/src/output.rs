@@ -32,9 +32,27 @@ struct MarkdownLink {
     destination: Range<usize>,
 }
 
+enum Padding {
+    Top,
+    Bottom,
+}
+
+#[derive(Default)]
 struct Row {
     bytes: Range<usize>,
     indent: usize,
+    // Visual padding occupies a screen row but has no bytes or cursor stop.
+    padding: Option<Padding>,
+}
+
+impl Row {
+    fn padding(at: usize, edge: Padding) -> Self {
+        Self {
+            bytes: at..at,
+            padding: Some(edge),
+            ..Self::default()
+        }
+    }
 }
 
 // Messages before the cursor may fold. Even inside one message, reformatting a
@@ -235,14 +253,14 @@ impl Output {
         }
     }
 
-    pub fn append(&mut self, body: &Text, gutter: Gutter, limit: u16) {
+    pub fn append(&mut self, body: &Text, gutter: Gutter, columns: Range<u16>) {
         if matches!(gutter, Gutter::Prompt) {
             self.prompts.push(self.starts.len());
+            self.rows.push(Row::padding(self.text.len(), Padding::Top));
         }
         self.starts.push(self.text.len());
         for (n, line) in body.lines.iter().enumerate() {
             let (skip, take) = match gutter {
-                Gutter::Prompt if n == 0 => (1, usize::MAX),
                 Gutter::Tool { first_span } => (if n == 0 { first_span } else { 1 }, 1),
                 _ => (0, usize::MAX),
             };
@@ -283,19 +301,24 @@ impl Output {
             }
             self.text.push_str(&raw[content.clone()]);
             self.text.push('\n');
-            wrap(&raw, limit.into(), |bytes| {
+            wrap(&raw, columns.len(), |bytes| {
                 let start = bytes.start.clamp(content.start, content.end);
                 let end = bytes.end.clamp(content.start, content.end);
                 self.rows.push(Row {
-                    indent: width(&raw[bytes.start..start.max(bytes.start)]),
+                    indent: usize::from(columns.start)
+                        + width(&raw[bytes.start..start.max(bytes.start)]),
                     bytes: base + start - content.start..base + end - content.start,
+                    ..Row::default()
                 });
             });
         }
         let end = self.text.len();
+        if matches!(gutter, Gutter::Prompt) {
+            self.rows.push(Row::padding(end, Padding::Bottom));
+        }
         self.rows.push(Row {
             bytes: end..end,
-            indent: 0,
+            ..Row::default()
         });
         self.text.push('\n');
     }
@@ -405,7 +428,7 @@ impl Output {
             let row = visible
                 .iter()
                 .rfind(|r| !self.text[r.bytes.clone()].trim().is_empty());
-            self.cursor = row.or_else(|| visible.first()).map_or(0, |r| r.bytes.start);
+            self.cursor = row.map_or_else(|| self.at_column(top, 0), |r| r.bytes.start);
         }
         self.initialized = true;
         // A live tool tail or Markdown table may have changed since the last paint.
@@ -429,6 +452,9 @@ impl Output {
             .skip(top)
             .take(area.height.into())
         {
+            if row.padding.is_some() {
+                continue;
+            }
             let screen_y = area.y + (y - top) as u16;
             let col = |offset: usize| {
                 let offset = offset.clamp(row.bytes.start, row.bytes.end);
@@ -466,8 +492,18 @@ impl Output {
         let col = *self
             .column
             .get_or_insert_with(|| row.indent + width(&self.text[row.bytes.start..self.cursor]));
-        let target = self.row(self.cursor).saturating_add_signed(delta);
-        self.cursor = self.at_column(target.min(self.last()), col);
+        let mut target = self
+            .row(self.cursor)
+            .saturating_add_signed(delta)
+            .min(self.last());
+        if self.rows[target].padding.is_some() {
+            target = if target == 0 {
+                1
+            } else {
+                target.saturating_add_signed(delta.signum())
+            };
+        }
+        self.cursor = self.at_column(target, col);
     }
 
     pub fn click(&mut self, row: usize, col: usize) {
@@ -484,9 +520,16 @@ impl Output {
         }
     }
 
-    fn at_column(&self, row: usize, col: usize) -> usize {
-        let Some(row) = self.rows.get(row) else {
+    fn at_column(&self, y: usize, col: usize) -> usize {
+        let Some(row) = self.rows.get(y) else {
             return self.cursor;
+        };
+        // A click or drag into padding stops at the prompt boundary, never
+        // the separator after it. Use the same grapheme stops as a text hit.
+        let (row, col) = match row.padding {
+            Some(Padding::Top) => (&self.rows[y + 1], 0),
+            Some(Padding::Bottom) => (&self.rows[y - 1], usize::MAX),
+            None => (row, col),
         };
         let mut at = row.bytes.start;
         let mut x = row.indent;

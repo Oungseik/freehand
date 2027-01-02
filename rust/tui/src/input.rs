@@ -82,6 +82,8 @@ pub(crate) struct Scroll {
     // or the user scrolls elsewhere. Only one of output and saved is populated.
     pub saved: Option<Output>,
     pub body: Rect,
+    /// Inset text bounds for Kitty’s handling of marks across soft wraps.
+    pub prompt_bodies: Vec<Rect>,
     pub input: Rect,
     pub editor_width: u16,
     /// Each entry is a terminal cell that absorbed an extra layout column.

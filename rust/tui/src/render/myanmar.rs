@@ -39,18 +39,28 @@ fn append_mark(base: &mut Cell, mark: &Cell) {
 pub(super) fn kitty_cells(buf: &mut Buffer, scroll: &mut Scroll, cursor: &mut Option<Position>) {
     let area = buf.area;
     let mut wrapped: Option<&mut Cell> = None;
-    for (y, row) in (area.y..).zip(buf.content.chunks_mut(usize::from(area.width.max(1)))) {
+    for (y, mut row) in (area.y..).zip(buf.content.chunks_mut(usize::from(area.width.max(1)))) {
         let previous = wrapped.take();
         let Some(mut src) = row.iter().position(is_myanmar) else {
             continue;
         };
         let mut dst = src;
         let mut last = None;
+        let mut blank = Cell::default();
         let mut bounds = scroll.body;
         if (scroll.input.y..scroll.input.bottom()).contains(&y) {
             bounds = scroll.input;
             bounds.x += 2; // The draft starts after the prompt.
             bounds.width = bounds.width.saturating_sub(2);
+        } else if let Some(&prompt) = scroll
+            .prompt_bodies
+            .iter()
+            .find(|r| (r.y..r.bottom()).contains(&y))
+        {
+            // Shift only the prompt text, keeping its background and right padding.
+            bounds = prompt;
+            blank.set_bg(row[src].bg);
+            row = &mut row[..usize::from(bounds.right() - area.x)];
         }
 
         // A spacing vowel can wrap independently of its base. Kitty ignores
@@ -95,7 +105,7 @@ pub(super) fn kitty_cells(buf: &mut Buffer, scroll: &mut Scroll, cursor: &mut Op
             }
             dst += 1;
         }
-        row[dst..].fill_with(Default::default);
+        row[dst..].fill(blank);
         if let Some(last) = last {
             wrapped = Some(&mut row[last]);
         }

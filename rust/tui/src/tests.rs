@@ -1341,6 +1341,152 @@ fn output_starts_on_the_last_visible_row_not_the_end_of_scrollback() {
 }
 
 #[test]
+fn prompt_rule_spans_padding_and_wrapped_text_without_affecting_selection() {
+    for theme in ["dark", "light"] {
+        let mut app = demo();
+        app.view.theme = theme.into();
+        let text = "one two three four five six\nnext";
+        app.update(Update::Append(Entry::User {
+            text: text.into(),
+            images: 0,
+            literal: false,
+        }));
+        app.update(Update::Append(Entry::Assistant("reply".into())));
+        let mut tty = Terminal::new(TestBackend::new(30, 14)).unwrap();
+        tty.draw(|f| app.render(f)).unwrap();
+        let buf = tty.backend().buffer();
+        let tint = buf[(3, 2)].bg;
+        assert_ne!(buf[(3, 6)].bg, tint); // Spacer
+        assert_ne!(buf[(3, 7)].bg, tint); // Reply
+        for (y, first) in [(1, " "), (2, "o"), (3, "s"), (4, "n"), (5, " ")] {
+            assert_eq!(buf[(1, y)].symbol(), "▍");
+            assert_eq!(buf[(1, y)].fg, buf[(1, 0)].fg); // Freehand violet
+            assert_eq!(buf[(3, y)].symbol(), first);
+            assert_eq!(buf[(3, y)].bg, tint);
+            assert_eq!(buf[(28, y)].bg, tint);
+        }
+
+        // Click the second character on a soft wrap and resize mid-selection.
+        app.mouse(MouseEvent {
+            column: 4,
+            ..mouse(MouseEventKind::Down(MouseButton::Left), 3)
+        });
+        tty.draw(|f| app.render(f)).unwrap();
+        let pos = tty.get_cursor_position().unwrap();
+        assert_eq!(tty.backend().buffer()[pos].symbol(), "i");
+        keys(&mut app, "Vj");
+        tty.backend_mut().resize(18, 14);
+        tty.draw(|f| app.render(f)).unwrap();
+        assert_eq!(keys(&mut app, "y"), Effect::Copy(text.into()));
+    }
+}
+
+#[test]
+fn prompt_padding_never_hides_the_last_line_or_traps_the_output_cursor() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::User {
+        text: "one\ntwo".into(),
+        images: 0,
+        literal: false,
+    }));
+    for height in [7, 8, 9] {
+        let view = screen(&mut app, 30, height);
+        assert!(view.contains("▍ two"), "{view}");
+    }
+
+    app.update(Update::Append(Entry::Assistant("reply".into())));
+    press(&mut app, BackTab);
+    screen(&mut app, 30, 16);
+    // Only the existing message separator is a stop between prompt and reply.
+    assert_eq!(keys(&mut app, "kkyy"), Effect::Copy("two".into()));
+    assert_eq!(keys(&mut app, "jjyy"), Effect::Copy("reply".into()));
+    assert_eq!(
+        keys(&mut app, "ggVGy"),
+        Effect::Copy("one\ntwo\n\nreply".into())
+    );
+}
+
+#[test]
+fn dragging_across_prompt_padding_copies_only_the_prompt_in_either_direction() {
+    let text = "hello\nworld 👩‍💻";
+    for (from, to) in [(1, 4), (4, 1)] {
+        let mut app = demo();
+        app.update(Update::Append(Entry::User {
+            text: text.into(),
+            images: 0,
+            literal: false,
+        }));
+        app.update(Update::Append(Entry::Assistant("reply".into())));
+        screen(&mut app, 30, 15);
+        app.mouse(mouse(MouseEventKind::Down(MouseButton::Left), from));
+        screen(&mut app, 30, 15);
+        app.mouse(mouse(MouseEventKind::Up(MouseButton::Left), to));
+        screen(&mut app, 30, 15);
+        assert_eq!(keys(&mut app, "y"), Effect::Copy(text.into()));
+    }
+}
+
+#[test]
+fn clicking_bottom_padding_keeps_the_cursor_visible_and_follows_the_reply() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::User {
+        text: "hello".into(),
+        images: 0,
+        literal: false,
+    }));
+    app.update(Update::Busy(true));
+    let mut tty = Terminal::new(TestBackend::new(30, 8)).unwrap();
+    tty.draw(|f| app.render(f)).unwrap();
+    // Just the prompt text and its bottom padding fit.
+    app.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2));
+    tty.draw(|f| app.render(f)).unwrap();
+    assert!(tty.backend().cursor_visible());
+    let pos = tty.get_cursor_position().unwrap();
+    assert_eq!(tty.backend().buffer()[pos].symbol(), "o");
+    app.update(Update::Delta("one\n\ntwo\n\nthree".into()));
+    let view = screen(&mut app, 30, 8);
+    assert!(view.contains("three"), "{view}");
+}
+
+#[test]
+fn find_prioritizes_prompt_text_over_padding_and_attachments_in_short_panes() {
+    for (images, width, height) in [(0, 30, 7), (1, 30, 7), (1, 30, 8), (1, 30, 9), (10, 14, 7)] {
+        let mut app = demo();
+        app.update(Update::Append(Entry::User {
+            text: "needle".into(),
+            images,
+            literal: false,
+        }));
+        app.update(Update::Append(Entry::Assistant("reply".into())));
+        screen(&mut app, width, height);
+        ctrl(&mut app, 'f');
+        keys(&mut app, "needle");
+        press(&mut app, Enter);
+        let view = screen(&mut app, width, height);
+        assert!(view.contains("▍ needle"), "{view}");
+        if height >= 8 {
+            assert!(view.contains("▍ [Image #1]"), "{view}");
+        }
+        if height == 9 {
+            assert_eq!(view.lines().nth(1), Some(" ▍"));
+        }
+    }
+}
+
+#[test]
+fn image_only_prompt_fits_on_one_row_in_the_smallest_pane() {
+    let mut app = demo();
+    app.update(Update::Append(Entry::User {
+        text: String::new(),
+        images: 1,
+        literal: false,
+    }));
+    app.update(Update::Append(Entry::Assistant("reply".into())));
+    let view = screen(&mut app, 14, 12);
+    assert!(view.contains("▍\n ▍ [Image #1]\n ▍\n\n reply"), "{view}");
+}
+
+#[test]
 fn output_brackets_jump_between_user_prompts_without_wrapping() {
     let mut app = demo();
     app.update(Update::Append(Entry::User {
@@ -1364,16 +1510,16 @@ fn output_brackets_jump_between_user_prompts_without_wrapping() {
     screen(&mut app, 36, 14);
 
     keys(&mut app, "[");
-    assert!(screen(&mut app, 36, 14).contains("› Second"));
+    assert!(screen(&mut app, 36, 14).contains("▍ Second"));
     // Even from the second line of a prompt, [ moves to the previous message.
     assert_eq!(keys(&mut app, "j[yy"), Effect::Copy("First [topic]".into()));
-    assert!(screen(&mut app, 36, 14).contains("› First [topic]"));
+    assert!(screen(&mut app, 36, 14).contains("▍ First [topic]"));
     assert_eq!(keys(&mut app, "[wvi[y"), Effect::Copy("topic".into()));
 
     keys(&mut app, "]");
     let jumped = screen(&mut app, 36, 14);
     assert!(
-        jumped.contains("› Second") && jumped.contains("latest reply"),
+        jumped.contains("▍ Second") && jumped.contains("latest reply"),
         "{jumped}"
     );
     assert_eq!(keys(&mut app, "]v$y"), Effect::Copy("Second".into()));
@@ -1599,6 +1745,15 @@ fn kitty_keeps_a_spacing_vowel_with_its_base_at_a_soft_wrap() {
     // At 13 layout columns the final vowel falls on the next row.
     let text = screen(&mut app, 15, 12);
     assert!(text.contains("မြန်မာစာမင်္ဂလာပါ\n X"), "{text}");
+
+    // The same wrap inside a compact prompt starts two cells farther right.
+    app.update(Update::Append(Entry::User {
+        text: "မြန်မာစာမင်္ဂလာပါX".into(),
+        images: 0,
+        literal: false,
+    }));
+    let text = screen(&mut app, 17, 14);
+    assert!(text.contains("▍ မြန်မာစာမင်္ဂလာပါ\n ▍ X"), "{text}");
 }
 
 #[test]
